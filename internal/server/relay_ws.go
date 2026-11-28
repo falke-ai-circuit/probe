@@ -131,6 +131,12 @@ type virtualConn struct {
 	// and read to stamp the relayed row's e2e.sealed. The mirror is a byte
 	// pipe: sealed only describes the bytes, it never re-encrypts them.
 	sealed bool
+	// P25-22: classified records that a DATA frame has proved the channel's
+	// posture. A channel whose identity arrived in channel_open is registered
+	// before any data byte is seen, so sealed stays false-and-unmeasured until
+	// the first frame authenticates — this flag is how that first frame still
+	// stamps the row. Guarded by session.channelsMu like agentID.
+	classified bool
 }
 
 // WriteJSON writes a JSON value as a framed message on the relay's
@@ -491,14 +497,19 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 			ref := relayE2ERefusal(wire, derr)
 			s.refuseRelayChannel(session, chanID, ref)
 			log.Printf("[server] relay %s channel %d: refused (%s): %s", reg.RelayID, chanID, ref.Code, ref.Reason)
-			// A channel that never classified has nothing to keep alive: drop
-			// the pending slot so no later frame can register through a
-			// refused opening (§5.3 rule 5: no ghost row).
+			// A refused channel keeps nothing (§5.3 rule 5: no ghost row). A
+			// channel that never registered just loses its pending slot; a
+			// channel whose identity arrived in channel_open (P25-22) was
+			// already registered on a control field that could prove nothing
+			// about its bytes — this frame is the first evidence, it failed,
+			// so the row is torn down with the slot.
 			session.channelsMu.Lock()
-			if vc.agentID == "" {
-				delete(session.channels, chanID)
-			}
+			registered := vc.agentID != ""
+			delete(session.channels, chanID)
 			session.channelsMu.Unlock()
+			if registered {
+				s.dropRelayedChannel(vc)
+			}
 			continue
 		}
 		if active {
@@ -514,85 +525,19 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 
 		// If this is a new channel with no agentID yet, the first message
 		// should be the agent's registration (AgentInfo in Result).
+		//
+		// P25-22: this is now the FALLBACK convention, not the only one. A
+		// producer that states the identity in channel_open (agent_info) has
+		// already registered here, so vc.agentID is set and the frame below is
+		// ordinary traffic. A producer that sends nothing keeps working exactly
+		// as before — third-party relays send channel_open + first frame.
 		if vc.agentID == "" {
 			var info protocol.AgentInfo
 			if env.Result != nil {
 				if err := json.Unmarshal(env.Result, &info); err == nil {
-					// Apply relay prefix: relay/{relay_id}/{agent_name}
-					agentID := info.Name
-					if agentID == "" {
-						agentID = fmt.Sprintf("relay-%s-ch%d", session.relayID, chanID)
-					}
-					// Prefix with relay path for topology visibility
-					agentID = fmt.Sprintf("relay/%s/%s", session.relayID, agentID)
-					// P21-04: a relayed client is subject to the same
-					// admission as a direct one. Asserted here, at the point
-					// the client would become live, not assumed from the
-					// transport.
-					if !s.admitInbound(agentID, true) {
-						log.Printf("[server] relayed agent %s: rate/concurrency limit refused (link %s)", agentID, session.relayID)
-						continue
-					}
-					// P15-12: the pending-channel → registered-channel
-					// identity flip is written under the session's
-					// channelsMu. Readers (relayChannelOwner, liveRelays,
-					// topology, the live peer row) walk the same channel
-					// objects under channelsMu.RLock; the unlocked write
-					// here is the vc.agentID data race the -race run on
-					// the P15-12 concurrency test caught.
-					session.channelsMu.Lock()
-					vc.agentID = agentID
-					// P27-02R (§2.4 rule 2): the channel's classification,
-					// written under the same lock as the identity flip.
-					vc.sealed = active
-					session.channelsMu.Unlock()
-					// P21-04: policy decides whether this relayed client is
-					// served here or carried further up OUR uplink. relay_all
-					// recurses; relay and local stop at this server — that is
-					// the whole difference between the two policies.
-					if s.forwardPolicyFor(agentID) == PolicyRelayAll {
-						link, ferr := s.forwardArrival(agentID, session.chain, func(p []byte) {
-							_ = vc.WriteMessage(websocket.TextMessage, p)
-						}, wire)
-						if ferr != nil {
-							s.refuseRelayChannel(session, chanID, ferr)
-							log.Printf("[server] relayed agent %s refused: %v", agentID, ferr)
-							continue
-						}
-						if link != nil {
-							vc.sink = func(p []byte) { _ = link.Send(p) }
-							vc.onClose = link.Close
-							log.Printf("[server] relayed agent %s re-forwarded upstream via %s", agentID, link.Via)
-							continue
-						}
-					}
-					s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities)
-					// P27-02R (spec §2.2/§2.4): the sealed classification this
-					// frame proved, stamped on the relayed row exactly as the
-					// direct path stamps it — wire-proved, never self-reported.
-					s.registry.MarkE2E(agentID, active)
-					s.sessions.CreateSession(agentID)
-					// P21-08: per-link counters, hooked where the agent is
-					// admitted on this link.
-					s.noteRelayedAgent(session, agentID)
-
-					// Register the virtual connection in the server's conn map
-					s.mu.Lock()
-					s.conns[agentID] = vc
-					s.connWriteMu[agentID] = &session.writeMu
-					s.mu.Unlock()
-
-					// P21-05: the routing truth for a relayed agent, keyed by
-					// the registry id AND the agent's published name (the id an
-					// operator can actually address). Written here, at
-					// registration, and dropped with the channel.
-					s.setRelayRoute(agentID, info.Name, session.relayID, chanID, vc)
-
-					if s.tokenTTL > 0 {
-						s.SetTokenExpiry(agentID, time.Now().Add(s.tokenTTL))
-					}
-
-					log.Printf("[server] relayed agent registered: %s (relay=%s, channel=%d)", agentID, session.relayID, chanID)
+					// P21-04/P27-02R: one admission/registration body, shared
+					// with the channel_open path so the two cannot drift.
+					s.registerRelayedAgent(session, chanID, vc, info, active, true, wire)
 					continue
 				}
 			}
@@ -601,8 +546,190 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 			continue
 		}
 
+		// P25-22: a channel whose identity came from channel_open is registered
+		// before any data byte arrives, so its posture was never proved. The
+		// first real frame is where that proof lands (§2.2 stamping stays
+		// wire-proved, never inherited from the control message).
+		s.stampRelayedClassification(session, vc, active)
+
+		// P25-22: a duplicated agent_info (identity in BOTH places) is
+		// idempotent — the channel is already registered under this id, so
+		// re-registering from the envelope would mint a second, unprefixed
+		// row. Ordinary traffic on a registered channel never re-registers.
+		if env.Type == "agent_info" && env.Result != nil {
+			log.Printf("[server] relay %s channel %d: duplicate agent_info for %s ignored (already registered)", reg.RelayID, chanID, vc.agentID)
+			continue
+		}
+
 		s.processAgentMessage(vc.agentID, env)
 	}
+}
+
+// registerRelayedAgent is the ONE registration path for a client behind a
+// relay (P25-22): the channel_open path and the first-frame fallback both call
+// it, so the admission, the identity flip, the re-forward decision, the
+// registry row, the conn map, the route and the token TTL cannot drift between
+// the two conventions.
+//
+// info is the agent's AgentInfo — from the channel_open field when the producer
+// stated it, from the first data frame otherwise. sealedProved says whether the
+// payload that carried info also PROVED the channel's posture by GCM auth: a
+// control-field identity proves nothing about the bytes that follow, so the row
+// is stamped later by stampRelayedClassification. wire is the bytes to hand a
+// further upstream hop as this channel's first frame.
+//
+// Returns the registered relay-prefixed id, or "" when the client was refused
+// (admission, re-forward refusal). forwarded reports that the channel now
+// belongs upstream and this server only carries it.
+func (s *Server) registerRelayedAgent(
+	session *relaySession, chanID uint32, vc *virtualConn,
+	info protocol.AgentInfo, active, sealedProved bool, wire []byte,
+) (agentID string, forwarded bool) {
+	// Apply relay prefix: relay/{relay_id}/{agent_name}
+	agentID = info.Name
+	if agentID == "" {
+		agentID = fmt.Sprintf("relay-%s-ch%d", session.relayID, chanID)
+	}
+	// Prefix with relay path for topology visibility
+	agentID = fmt.Sprintf("relay/%s/%s", session.relayID, agentID)
+
+	// P21-04: a relayed client is subject to the same admission as a direct
+	// one. Asserted here, at the point the client would become live, not
+	// assumed from the transport.
+	if !s.admitInbound(agentID, true) {
+		log.Printf("[server] relayed agent %s: rate/concurrency limit refused (link %s)", agentID, session.relayID)
+		return "", false
+	}
+
+	// P15-12: the pending-channel → registered-channel identity flip is written
+	// under the session's channelsMu. Readers (relayChannelOwner, liveRelays,
+	// topology, the live peer row) walk the same channel objects under
+	// channelsMu.RLock; the unlocked write here is the vc.agentID data race the
+	// -race run on the P15-12 concurrency test caught.
+	session.channelsMu.Lock()
+	vc.agentID = agentID
+	if sealedProved {
+		// P27-02R (§2.4 rule 2): the channel's classification, written under
+		// the same lock as the identity flip.
+		vc.sealed = active
+		vc.classified = true
+	}
+	session.channelsMu.Unlock()
+
+	// P21-04: policy decides whether this relayed client is served here or
+	// carried further up OUR uplink. relay_all recurses; relay and local stop
+	// at this server — that is the whole difference between the two policies.
+	if s.forwardPolicyFor(agentID) == PolicyRelayAll {
+		link, ferr := s.forwardArrival(agentID, session.chain, func(p []byte) {
+			_ = vc.WriteMessage(websocket.TextMessage, p)
+		}, wire)
+		if ferr != nil {
+			s.refuseRelayChannel(session, chanID, ferr)
+			log.Printf("[server] relayed agent %s refused: %v", agentID, ferr)
+			return "", false
+		}
+		if link != nil {
+			vc.sink = func(p []byte) { _ = link.Send(p) }
+			vc.onClose = link.Close
+			log.Printf("[server] relayed agent %s re-forwarded upstream via %s", agentID, link.Via)
+			return agentID, true
+		}
+	}
+	s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities)
+	if sealedProved {
+		// P27-02R (spec §2.2/§2.4): the sealed classification this frame
+		// proved, stamped on the relayed row exactly as the direct path stamps
+		// it — wire-proved, never self-reported.
+		s.registry.MarkE2E(agentID, active)
+	}
+	s.sessions.CreateSession(agentID)
+	// P21-08: per-link counters, hooked where the agent is admitted on this
+	// link.
+	s.noteRelayedAgent(session, agentID)
+
+	// Register the virtual connection in the server's conn map
+	s.mu.Lock()
+	s.conns[agentID] = vc
+	s.connWriteMu[agentID] = &session.writeMu
+	s.mu.Unlock()
+
+	// P21-05: the routing truth for a relayed agent, keyed by the registry id
+	// AND the agent's published name (the id an operator can actually
+	// address). Written here, at registration, and dropped with the channel.
+	s.setRelayRoute(agentID, info.Name, session.relayID, chanID, vc)
+
+	if s.tokenTTL > 0 {
+		s.SetTokenExpiry(agentID, time.Now().Add(s.tokenTTL))
+	}
+
+	log.Printf("[server] relayed agent registered: %s (relay=%s, channel=%d)", agentID, session.relayID, chanID)
+	return agentID, false
+}
+
+// stampRelayedClassification records the posture a channel's first DATA frame
+// proved (P25-22). A channel registered from channel_open has an identity but
+// no measured classification yet; this is where e2e.sealed is stamped, once,
+// from wire evidence — the control message never supplies it.
+func (s *Server) stampRelayedClassification(session *relaySession, vc *virtualConn, active bool) {
+	session.channelsMu.Lock()
+	if vc.classified || vc.agentID == "" {
+		session.channelsMu.Unlock()
+		return
+	}
+	vc.sealed = active
+	vc.classified = true
+	agentID := vc.agentID
+	session.channelsMu.Unlock()
+	s.registry.MarkE2E(agentID, active)
+}
+
+// dropRelayedChannel tears down everything a registered relay channel owns on
+// THIS server: the conn map entries, the route, the link's per-agent counters,
+// the registry row, the session and the token expiry. It is the single teardown
+// (P25-22 extracted it from channel_close so a channel refused after
+// registration cannot leave a ghost row behind).
+func (s *Server) dropRelayedChannel(vc *virtualConn) {
+	agentID := vc.agentID
+	if agentID == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.conns, agentID)
+	delete(s.connWriteMu, agentID)
+	s.mu.Unlock()
+	// P21-05: the socket is gone, so the route must be too. A stale route may
+	// never answer for a closed channel.
+	s.dropRelayRoute(agentID)
+	vc.session.link.agentGone(agentID)
+	s.registry.Unregister(agentID)
+	s.sessions.RemoveSession(agentID)
+	s.ClearTokenExpiry(agentID)
+	if vc.onClose != nil {
+		vc.onClose()
+	}
+}
+
+// agentInfoFromControl decodes the channel_open "agent_info" field. The field
+// carries the agent's AgentInfo ENVELOPE (P25-22: the forwarder marshals the
+// first frame it already holds), so the envelope's Result is the AgentInfo. A
+// producer that puts a bare AgentInfo in the field is accepted too — the
+// decode is tried both ways and never guessed: unreadable means unreadable.
+func agentInfoFromControl(raw json.RawMessage) (protocol.AgentInfo, bool) {
+	var info protocol.AgentInfo
+
+	var env protocol.Envelope
+	if err := json.Unmarshal(raw, &env); err == nil && env.Result != nil {
+		if err := json.Unmarshal(env.Result, &info); err == nil {
+			return info, true
+		}
+		return protocol.AgentInfo{}, false
+	}
+
+	// Bare AgentInfo (no envelope wrapper).
+	if err := json.Unmarshal(raw, &info); err == nil && info.Name != "" {
+		return info, true
+	}
+	return protocol.AgentInfo{}, false
 }
 
 // handleRelayControl processes control messages (channel_open, channel_close).
@@ -638,23 +765,65 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 			return
 		}
 		// A new agent connected behind the relay.
-		// The agent's first message (AgentInfo) will come as the first
-		// data frame on this channel. For now, create a placeholder
-		// and wait for the agent's registration message.
-		// Actually — the relay sends channel_open BEFORE the agent sends
-		// its AgentInfo. The agent's first message will arrive as a
-		// framed payload on this channel. We need to intercept it to
-		// get the agent ID.
-		// For now, create a pending virtual conn and handle the first
-		// message specially in the main loop.
+		//
+		// P25-22: the channel slot is created either way. If the producer
+		// stated the agent's identity on the wire (ctrl.AgentInfo, the field
+		// ControlMessage has always carried for channel_open), the channel is
+		// registered HERE and its first data frame is ordinary traffic. If the
+		// producer sent nothing, the slot stays pending and the main loop's
+		// first-frame path registers it — the old convention, unchanged.
 		vc := &virtualConn{
 			channelID: ctrl.ChannelID,
 			session:   session,
-			agentID:   "", // will be set when we get the agent's first message
+			agentID:   "", // set below, or by the first frame when the open carried no identity
 		}
 		session.channelsMu.Lock()
 		session.channels[ctrl.ChannelID] = vc
 		session.channelsMu.Unlock()
+
+		if len(ctrl.AgentInfo) > 0 {
+			// P25-22: the field is ControlMessage.AgentInfo — "the agent's
+			// AgentInfo envelope" — and the producers that fill it (the
+			// uplink forwarder, the relay's channel_open) put the ENVELOPE
+			// there, not a bare body. A bare body is accepted too, because a
+			// third-party producer may send it. Decoding only one shape is
+			// the silent failure this seam hides: a wrong shape parses
+			// cleanly into a zero AgentInfo and registers a made-up id.
+			info, ok := agentInfoFromControl(ctrl.AgentInfo)
+			if !ok {
+				// Identity was stated but unreadable: refuse the channel rather
+				// than fall through to a first-frame guess — a producer that
+				// speaks this field must speak it correctly.
+				ref := &ForwardRefusalError{
+					Code:   RefusalPolicyDenied,
+					Reason: "channel_open agent_info carries no decodable AgentInfo",
+				}
+				s.refuseRelayChannel(session, ctrl.ChannelID, ref)
+				log.Printf("[server] relay %s channel %d refused: %v", session.relayID, ctrl.ChannelID, ref)
+				session.channelsMu.Lock()
+				delete(session.channels, ctrl.ChannelID)
+				session.channelsMu.Unlock()
+				return
+			}
+			// The control field is not a data frame, so no posture was proved
+			// by it: active=false, sealedProved=false. The classification is
+			// stamped when the channel's first real frame authenticates.
+			agentID, forwarded := s.registerRelayedAgent(session, ctrl.ChannelID, vc, info, false, false, ctrl.AgentInfo)
+			if agentID == "" {
+				// Admission refused: no ghost slot may survive the refusal.
+				session.channelsMu.Lock()
+				delete(session.channels, ctrl.ChannelID)
+				session.channelsMu.Unlock()
+				return
+			}
+			if forwarded {
+				log.Printf("[server] relay %s: channel %d opened (agent %s, identity from channel_open, re-forwarded)", session.relayID, ctrl.ChannelID, agentID)
+			} else {
+				log.Printf("[server] relay %s: channel %d opened (agent %s, identity from channel_open)", session.relayID, ctrl.ChannelID, agentID)
+			}
+			return
+		}
+
 		log.Printf("[server] relay %s: channel %d opened", session.relayID, ctrl.ChannelID)
 
 	case "channel_close":
@@ -665,20 +834,7 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 		}
 		session.channelsMu.Unlock()
 		if vc != nil && vc.agentID != "" {
-			s.mu.Lock()
-			delete(s.conns, vc.agentID)
-			delete(s.connWriteMu, vc.agentID)
-			s.mu.Unlock()
-			// P21-05: the socket is gone, so the route must be too. A stale
-			// route may never answer for a closed channel.
-			s.dropRelayRoute(vc.agentID)
-			session.link.agentGone(vc.agentID)
-			s.registry.Unregister(vc.agentID)
-			s.sessions.RemoveSession(vc.agentID)
-			s.ClearTokenExpiry(vc.agentID)
-			if vc.onClose != nil {
-				vc.onClose()
-			}
+			s.dropRelayedChannel(vc)
 			log.Printf("[server] relay %s: channel %d closed (agent %s)", session.relayID, ctrl.ChannelID, vc.agentID)
 		} else {
 			log.Printf("[server] relay %s: channel %d closed (no agent registered)", session.relayID, ctrl.ChannelID)

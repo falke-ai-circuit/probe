@@ -529,16 +529,43 @@ func (r *Relay) upstreamWatcher() {
 	}
 }
 
+// agentInfoFromFirstFrame returns the caching channel's first frame as the
+// channel_open "agent_info" field when that frame IS the agent's AgentInfo
+// envelope (P25-22). It returns nil for anything else — an E2E-sealed hello is
+// ciphertext and cannot ride a plaintext control field, and a non-envelope
+// first message says nothing about identity. nil keeps the old convention.
+func agentInfoFromFirstFrame(first []byte) json.RawMessage {
+	if len(first) == 0 {
+		return nil
+	}
+	var env protocol.Envelope
+	if err := json.Unmarshal(first, &env); err != nil {
+		return nil
+	}
+	if env.Type != "agent_info" || env.Result == nil {
+		return nil
+	}
+	return json.RawMessage(first)
+}
+
 // reregisterChannels sends channel_open for all active channels after reconnect.
 func (r *Relay) reregisterChannels() {
 	channels := r.channels.All()
 	for _, ch := range channels {
-		// We don't have the original AgentInfo stored — send a minimal channel_open
-		// The server will request agent info from the agent itself
+		// P25-22: this comment used to read "we don't have the original
+		// AgentInfo stored — send a minimal channel_open". That is half true:
+		// FirstFrame IS the agent's AgentInfo envelope whenever the client's
+		// first message was one (P21-07 caches that message verbatim). Stating
+		// it on the wire makes re-registration independent of frame ordering,
+		// which is the difference between a recovering channel and a permanent
+		// zombie for a producer that never re-sends the envelope.
 		ctrl := ControlMessage{
 			Type:      "channel_open",
 			ChannelID: ch.ID,
 			RelayID:   r.cfg.RelayID,
+		}
+		if ai := agentInfoFromFirstFrame(ch.FirstFrame); ai != nil {
+			ctrl.AgentInfo = ai
 		}
 		frame, _ := MakeControlFrame(r.magic, ctrl)
 		r.upstreamMu.Lock()

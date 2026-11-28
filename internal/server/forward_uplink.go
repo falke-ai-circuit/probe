@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/falke-ai-circuit/probe/internal/protocol"
 	"github.com/gorilla/websocket"
 )
 
@@ -398,6 +399,28 @@ func (l *ForwardedLink) Close() {
 	l.f.writeMu.Unlock()
 }
 
+// agentInfoEnvelopeForOpen returns first as the channel_open "agent_info"
+// field when that frame IS the agent's AgentInfo envelope (P25-22): identity
+// then travels with the open instead of being inferred from frame order.
+//
+// It returns nil when first is empty, is not JSON (an E2E-sealed hello is
+// ciphertext — its identity evidence is GCM auth, not a control field), or is
+// some other envelope. A caller that sends nil keeps the old convention: the
+// upstream still learns the agent from the first data frame.
+func agentInfoEnvelopeForOpen(first []byte) json.RawMessage {
+	if len(first) == 0 {
+		return nil
+	}
+	var env protocol.Envelope
+	if err := json.Unmarshal(first, &env); err != nil {
+		return nil
+	}
+	if env.Type != "agent_info" || env.Result == nil {
+		return nil
+	}
+	return json.RawMessage(first)
+}
+
 // ForwardAgent registers one agent upstream and returns the link that carries
 // it. The chain is advanced by this hop before it is sent: a relay that
 // forwards into a server already in its own uplink chain is the cycle the
@@ -420,9 +443,28 @@ func (f *UplinkForwarder) ForwardAgent(req ForwardRegistration, first []byte) (*
 	c := f.conn
 	f.mu.Unlock()
 
-	open, _ := json.Marshal(map[string]interface{}{
+	// P25-22: identity is stated on the wire, not inferred from frame order.
+	// The agent's AgentInfo envelope is what the upstream registers from, so
+	// the channel_open carries it — the same envelope that follows as the
+	// first data frame (kept: a producer that sends nothing still works, and
+	// the receiving server keeps the first-frame path as its fallback).
+	// The field is omitted when the first frame is not a plaintext envelope
+	// (an E2E-sealed hello is ciphertext: not representable in a JSON control
+	// field, and its registration evidence belongs to GCM auth, not to a
+	// control message that was never sealed).
+	openMsg := map[string]interface{}{
 		"type": "channel_open", "channel_id": chID, "relay_id": f.linkID,
-	})
+	}
+	if ai := agentInfoEnvelopeForOpen(first); ai != nil {
+		openMsg["agent_info"] = ai
+	}
+	open, err := json.Marshal(openMsg)
+	if err != nil {
+		f.mu.Lock()
+		delete(f.links, chID)
+		f.mu.Unlock()
+		return nil, fmt.Errorf("forward: marshal channel_open: %w", err)
+	}
 	f.writeMu.Lock()
 	if err := c.WriteMessage(websocket.BinaryMessage, makeRelayFrame(f.magic, 0, open)); err != nil {
 		f.writeMu.Unlock()
