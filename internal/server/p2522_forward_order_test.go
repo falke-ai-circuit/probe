@@ -155,10 +155,47 @@ type p2522ordWSFrame struct {
 	payload []byte
 }
 
+// p2522ordHeaderHeads are the first tokens an HTTP/1.x message head can begin
+// with. A recorded peer connection opens with that peer's upgrade REQUEST — the
+// first bytes an upstream ever reads on a WebSocket connection — and
+// bytesReceived concatenates every accepted connection, so a head can appear
+// again mid-stream. Neither is a WebSocket frame and both must be stepped over.
+var p2522ordHeaderHeads = [][]byte{
+	[]byte("GET "), []byte("POST "), []byte("PUT "), []byte("HEAD "),
+	[]byte("DELETE "), []byte("OPTIONS "), []byte("HTTP/1.0 "), []byte("HTTP/1.1 "),
+}
+
+// p2522ordSkipHead reports the offset just past the "\r\n\r\n" that terminates
+// the HTTP head starting at i. skip says raw[i:] began such a head; incomplete
+// says a head started but its terminator has not been read yet (the peer is
+// still writing), which the caller must treat as a truncated tail.
+func p2522ordSkipHead(raw []byte, i int) (next int, skip, incomplete bool) {
+	rest := raw[i:]
+	head := false
+	for _, h := range p2522ordHeaderHeads {
+		if bytes.HasPrefix(rest, h) {
+			head = true
+			break
+		}
+		if len(rest) < len(h) && bytes.HasPrefix(h, rest) {
+			return i, false, true
+		}
+	}
+	if !head {
+		return i, false, false
+	}
+	end := bytes.Index(rest, []byte("\r\n\r\n"))
+	if end < 0 {
+		return i, false, true
+	}
+	return i + end + 4, true, false
+}
+
 // p2522ordWalkWS parses a raw server-inbound byte stream into complete WebSocket
 // messages. Client-to-server frames are masked, so the mask is applied. A
 // truncated tail (the peer is still writing) is returned as rest>0 rather than
-// treated as corruption.
+// treated as corruption. Any HTTP upgrade head on the stream — the handshake the
+// recorder captures before the frames — is skipped, never parsed as a frame.
 func p2522ordWalkWS(raw []byte) (frames []p2522ordWSFrame, rest int) {
 	i := 0
 	var frag []byte
@@ -166,6 +203,12 @@ func p2522ordWalkWS(raw []byte) (frames []p2522ordWSFrame, rest int) {
 	for {
 		if i+2 > len(raw) {
 			return frames, len(raw) - i
+		}
+		if next, skip, incomplete := p2522ordSkipHead(raw, i); incomplete {
+			return frames, len(raw) - i
+		} else if skip {
+			i = next
+			continue
 		}
 		b0, b1 := raw[i], raw[i+1]
 		fin := b0&0x80 != 0
@@ -233,19 +276,11 @@ func p2522ordWalkWS(raw []byte) (frames []p2522ordWSFrame, rest int) {
 // payload that followed on it — in the order the upstream read them.
 func p2522ordChannelWire(t *testing.T, raw []byte) (chanID uint32, open map[string]json.RawMessage, payloads [][]byte) {
 	t.Helper()
-	frames, _ := p2522ordWalkWS(raw)
 	var found bool
-	for _, f := range frames {
-		if f.opcode != 0x1 && f.opcode != 0x2 {
-			continue
-		}
-		_, ch, body, err := parseRelayFrame(f.payload)
-		if err != nil {
-			continue
-		}
-		if ch == 0 {
+	for _, d := range p2522ordDataFrames(raw) {
+		if d.ch == 0 {
 			var ctrl map[string]json.RawMessage
-			if json.Unmarshal(body, &ctrl) != nil {
+			if json.Unmarshal(d.body, &ctrl) != nil {
 				continue
 			}
 			var typ string
@@ -262,8 +297,8 @@ func p2522ordChannelWire(t *testing.T, raw []byte) (chanID uint32, open map[stri
 			}
 			continue
 		}
-		if found && ch == chanID {
-			payloads = append(payloads, body)
+		if found && d.ch == chanID {
+			payloads = append(payloads, d.body)
 		}
 	}
 	if !found {
@@ -280,6 +315,135 @@ func p2522ordEnvelopeType(t *testing.T, payload []byte) string {
 		t.Fatalf("payload on the forwarded channel is not a protocol envelope: %v (%q)", err, string(payload))
 	}
 	return env.Type
+}
+
+// p2522ordDataFrame is one relay data frame the upstream read: the channel it
+// names (0 = control) and its JSON body.
+type p2522ordDataFrame struct {
+	ch   uint32
+	body []byte
+}
+
+// p2522ordDataFrames walks raw ONCE and yields the relay data frames in wire
+// order. The extractor, the non-vacuity probe and the failure summary all read
+// the stream through this, so the three cannot disagree about what arrived.
+func p2522ordDataFrames(raw []byte) []p2522ordDataFrame {
+	frames, _ := p2522ordWalkWS(raw)
+	var out []p2522ordDataFrame
+	for _, f := range frames {
+		if f.opcode != 0x1 && f.opcode != 0x2 {
+			continue
+		}
+		_, ch, body, err := parseRelayFrame(f.payload)
+		if err != nil {
+			continue
+		}
+		out = append(out, p2522ordDataFrame{ch: ch, body: body})
+	}
+	return out
+}
+
+// p2522ordOpenChannel returns the channel id the first channel_open created.
+func p2522ordOpenChannel(frames []p2522ordDataFrame) (uint32, bool) {
+	for _, d := range frames {
+		if d.ch != 0 {
+			continue
+		}
+		var ctrl struct {
+			Type      string `json:"type"`
+			ChannelID uint32 `json:"channel_id"`
+		}
+		if json.Unmarshal(d.body, &ctrl) == nil && ctrl.Type == "channel_open" && ctrl.ChannelID != 0 {
+			return ctrl.ChannelID, true
+		}
+	}
+	return 0, false
+}
+
+// p2522ordWireHasForwardedPing reports whether raw already shows at least one
+// data payload after the channel_open from the channel that open created — the
+// non-vacuity signal for the competing-heartbeat test, read without asserting.
+func p2522ordWireHasForwardedPing(raw []byte) bool {
+	frames := p2522ordDataFrames(raw)
+	chanID, found := p2522ordOpenChannel(frames)
+	if !found {
+		return false
+	}
+	for _, d := range frames {
+		if d.ch != chanID {
+			continue
+		}
+		var env protocol.Envelope
+		if json.Unmarshal(d.body, &env) == nil && env.Type == protocol.TypePing {
+			return true
+		}
+	}
+	return false
+}
+
+// p2522ordAwaitForwardedPing waits, bounded, for a heartbeat to reach the
+// forwarded channel and returns the wire snapshot it was seen in. The forward
+// path is asynchronous, so a snapshot taken before the relay pushes the queued
+// frames is incomplete, not evidence of absence; on deadline it returns whatever
+// the wire holds and lets the caller's assertion name the truth.
+func p2522ordAwaitForwardedPing(t *testing.T, wire *p2522ordListener, within time.Duration) []byte {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		raw := wire.bytesReceived()
+		if p2522ordWireHasForwardedPing(raw) || !time.Now().Before(deadline) {
+			return raw
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// p2522ordWireSummary renders every channel on the wire with the envelope types
+// seen on it, in order. The non-vacuity guard is per-channel, so a failure has
+// to show whether the traffic it wanted went to a DIFFERENT channel — a second
+// open after a re-forward, say — rather than never arriving at all.
+func p2522ordWireSummary(raw []byte) string {
+	type chInfo struct {
+		ctrl  bool
+		types []string
+	}
+	var order []uint32
+	seen := map[uint32]*chInfo{}
+	get := func(ch uint32) *chInfo {
+		if seen[ch] == nil {
+			seen[ch] = &chInfo{}
+			order = append(order, ch)
+		}
+		return seen[ch]
+	}
+	for _, d := range p2522ordDataFrames(raw) {
+		if d.ch == 0 {
+			var ctrl struct {
+				Type      string `json:"type"`
+				ChannelID uint32 `json:"channel_id"`
+			}
+			if json.Unmarshal(d.body, &ctrl) == nil && ctrl.Type == "channel_open" {
+				get(ctrl.ChannelID).ctrl = true
+			}
+			continue
+		}
+		var env protocol.Envelope
+		typ := "<unparseable>"
+		if json.Unmarshal(d.body, &env) == nil {
+			typ = env.Type
+		}
+		c := get(d.ch)
+		c.types = append(c.types, typ)
+	}
+	var b strings.Builder
+	for i, ch := range order {
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		c := seen[ch]
+		fmt.Fprintf(&b, "ch%d(open=%v)=%v", ch, c.ctrl, c.types)
+	}
+	return b.String()
 }
 
 // p2522ordAssertWireOrder is W-1 + W-2 plus the zombie-log absence: the two
@@ -311,12 +475,26 @@ func p2522ordAssertWireOrder(t *testing.T, raw []byte, wantAgent string, logs fu
 		t.Fatalf("channel %d: channel_open carried no agent_info field, so the upstream can only learn the agent from frame order: %s",
 			chanID, p2522ordMarshal(open))
 	}
+	// The field carries the agent's ENVELOPE — the forwarder marshals the very
+	// first frame it holds (relay/mux.go: "the agent's AgentInfo envelope"), and
+	// the receiving server's agentInfoFromControl decodes it the same way. A
+	// producer that put a bare AgentInfo there is accepted too, exactly as the
+	// receiver accepts it; what is NOT accepted is an empty name.
 	var openInfo protocol.AgentInfo
-	if err := json.Unmarshal(open["agent_info"], &openInfo); err != nil {
-		t.Fatalf("channel %d: channel_open agent_info unreadable: %v (%s)", chanID, err, string(open["agent_info"]))
+	{
+		var env protocol.Envelope
+		if err := json.Unmarshal(open["agent_info"], &env); err == nil && env.Result != nil {
+			if err := json.Unmarshal(env.Result, &openInfo); err != nil {
+				t.Fatalf("channel %d: channel_open agent_info envelope Result unreadable: %v (%s)",
+					chanID, err, string(open["agent_info"]))
+			}
+		} else if err := json.Unmarshal(open["agent_info"], &openInfo); err != nil {
+			t.Fatalf("channel %d: channel_open agent_info unreadable: %v (%s)", chanID, err, string(open["agent_info"]))
+		}
 	}
 	if openInfo.Name != wantAgent {
-		t.Fatalf("channel %d: channel_open agent_info names %q, want %q", chanID, openInfo.Name, wantAgent)
+		t.Fatalf("channel %d: channel_open agent_info names %q, want %q (%s)",
+			chanID, openInfo.Name, wantAgent, p2522ordMarshal(open))
 	}
 
 	// The zombie line is the symptom, not the proof — asserted last, quoted.
@@ -461,10 +639,17 @@ func TestP2522_OrderToggleReregister(t *testing.T) {
 	p2104Wait(t, "upstream registration "+wantUpstream, func() bool {
 		return p2104RegistryHas(up, wantUpstream)
 	})
+	// The forward path is ASYNCHRONOUS and the upstream link appears before the
+	// first mirrored frame. Stopping the writer the instant registration is
+	// visible can therefore close the ping stream inside that gap, leaving the
+	// channel holding only the identity and making this test prove nothing —
+	// the measured flake ([agent_info] on one run, [agent_info ping ...] on the
+	// next). Keep heartbeats flowing until one is SEEN on the forwarded channel
+	// (bounded), then stop the writer and take the final snapshot.
+	raw := p2522ordAwaitForwardedPing(t, wire, 3*time.Second)
 	close(stop)
 	pings.Wait()
-
-	raw := wire.bytesReceived()
+	raw = wire.bytesReceived()
 	p2522ordAssertWireOrder(t, raw, name, logs)
 
 	// Non-vacuity: the heartbeat really did reach the forwarded channel, and it
@@ -477,8 +662,8 @@ func TestP2522_OrderToggleReregister(t *testing.T) {
 		}
 	}
 	if pingsOnChannel == 0 {
-		t.Fatalf("channel %d: no ping reached the forwarded channel after the identity, so this run did not exercise the competing-heartbeat path (payloads=%v)",
-			chanID, p2522ordPayloadTypes(t, payloads))
+		t.Fatalf("channel %d: no ping reached the forwarded channel after the identity, so this run did not exercise the competing-heartbeat path (payloads=%v; wire: %s)",
+			chanID, p2522ordPayloadTypes(t, payloads), p2522ordWireSummary(raw))
 	}
 	t.Logf("channel %d wire order: %v (%d pings followed the identity)", chanID, p2522ordPayloadTypes(t, payloads), pingsOnChannel)
 }
