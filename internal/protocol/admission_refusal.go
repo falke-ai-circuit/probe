@@ -46,6 +46,33 @@ func IsForwardRefusalCode(code string) bool {
 	return strings.HasPrefix(code, "FORWARD_")
 }
 
+// IsTerminalRefusalCode reports whether a refusal code is a POSTURE statement
+// rather than a transient admission decision: the peer is telling this client
+// that the shape of its configuration is not acceptable at this endpoint.
+//
+// P28-03: E2E_KEY_REQUIRED is the case that matters. Redialing cannot change
+// the answer — the client either speaks E2E or it does not — so the reconnect
+// loop must not treat the refusal as a fault to retry at zero delay. The whole
+// E2E_ family is posture by construction (the server either requires the key
+// or it does not), which is why the family prefix is the classifier.
+func IsTerminalRefusalCode(code string) bool {
+	return strings.HasPrefix(code, "E2E_")
+}
+
+// RefusalRemediation is the operator-facing fix for a terminal refusal, or ""
+// when the code is not one this build can name. It is carried into the agent's
+// log line so an exit-shaped posture refusal says what to change, not only that
+// something refused.
+func RefusalRemediation(code string) string {
+	switch {
+	case code == "E2E_KEY_REQUIRED":
+		return "enable end-to-end encryption on this client (config e2e_enabled=true, or --e2e) or point it at an endpoint whose posture accepts plaintext"
+	case IsTerminalRefusalCode(code):
+		return "the endpoint's encryption posture does not accept this client's configuration; fix the client posture rather than retrying"
+	}
+	return ""
+}
+
 // DetailInt reads an integer out of ErrorInfo.Detail. A detail value that
 // travelled over the wire decodes as float64; the normalisation lives here so
 // every caller does not re-derive it.

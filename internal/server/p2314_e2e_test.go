@@ -98,12 +98,12 @@ func TestP2314_PlaintextHelloRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected a refusal frame, got read error: %v", err)
 	}
-	var refusal map[string]string
+	var refusal protocol.Envelope
 	if err := json.Unmarshal(data, &refusal); err != nil {
 		t.Fatalf("refusal frame not JSON: %v (%q)", err, data)
 	}
-	if refusal["code"] != "E2E_KEY_REQUIRED" {
-		t.Fatalf("refusal code: got %q, want E2E_KEY_REQUIRED (%q)", refusal["code"], data)
+	if refusal.Error == nil || refusal.Error.Code != "E2E_KEY_REQUIRED" {
+		t.Fatalf("refusal code: got %+v, want E2E_KEY_REQUIRED (%q)", refusal.Error, data)
 	}
 	if _, err := srv.registry.GetHealth("p2314-plain"); err == nil {
 		t.Fatal("plaintext agent was registered on an e2e-active server — silent downgrade")
@@ -237,12 +237,12 @@ func TestP2314_PlaintextFrameAfterRegistrationRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected refusal frame, got: %v", err)
 	}
-	var refusal map[string]string
+	var refusal protocol.Envelope
 	if err := json.Unmarshal(data, &refusal); err != nil {
 		t.Fatalf("refusal not JSON: %v (%q)", err, data)
 	}
-	if !strings.Contains(refusal["code"], "E2E_KEY_REQUIRED") {
-		t.Fatalf("refusal code: got %q, want E2E_KEY_REQUIRED", refusal["code"])
+	if refusal.Error == nil || !strings.Contains(refusal.Error.Code, "E2E_KEY_REQUIRED") {
+		t.Fatalf("refusal code: got %+v, want E2E_KEY_REQUIRED", refusal.Error)
 	}
 }
 

@@ -222,6 +222,40 @@ const (
 	ErrPrimitiveRefused = "PRIMITIVE_REFUSED"
 )
 
+// DecodeEnvelope decodes one wire frame into an Envelope.
+//
+// P28-03: refusals written before this unit used a FLAT shape —
+// {"type":"error","code":"...","error":"..."} — which a struct-exact decode
+// rejects (`cannot unmarshal string into Go struct field Envelope.error of type
+// protocol.ErrorInfo`). The frame was then lost entirely: the agent answered
+// "invalid JSON" and redialed with no delay. The tolerant path below converts
+// only that legacy refusal shape; every other decode failure is still an error,
+// so malformed traffic does not get a second chance at being meaningful.
+//
+// New writers must emit the Envelope shape (Error *ErrorInfo). This exists for
+// a not-yet-upgraded peer on either side of a rolling upgrade.
+func DecodeEnvelope(raw []byte) (Envelope, error) {
+	var env Envelope
+	err := json.Unmarshal(raw, &env)
+	if err == nil {
+		return env, nil
+	}
+	var flat struct {
+		ID    string `json:"id"`
+		Type  string `json:"type"`
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}
+	if ferr := json.Unmarshal(raw, &flat); ferr == nil && flat.Type == "error" && flat.Code != "" {
+		return Envelope{
+			ID:    flat.ID,
+			Type:  "error",
+			Error: &ErrorInfo{Code: flat.Code, Message: flat.Error},
+		}, nil
+	}
+	return Envelope{}, err
+}
+
 // Envelope is the top-level message wrapper.
 type Envelope struct {
 	ID     string          `json:"id"`
