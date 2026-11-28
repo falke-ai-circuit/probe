@@ -200,7 +200,11 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// strict/shared-token case). Fail closed: never register a client the
 	// posture says must be encrypted.
 	if msgType == websocket.TextMessage && s.e2eMgr != nil && s.e2eMgr.IsActive() {
-		log.Printf("[server] e2e: refusing plaintext agent hello (posture on) — E2E_KEY_REQUIRED")
+		// P28-01: bounded log (one line per peer per 30s window + one summary
+		// line carrying the suppressed count). The refusal itself is unchanged
+		// and unconditional — a plaintext client in a reconnect loop used to
+		// turn this refusal into 1,600 log lines/s and a filled disk.
+		plaintextHelloRefusals.refused(helloRefusalClass, r.RemoteAddr)
 		writeForwardRefusal(conn, "E2E_KEY_REQUIRED", fmt.Errorf("server requires end-to-end encryption; agent sent a plaintext hello (E2E_KEY_REQUIRED)"))
 		conn.Close()
 		return
@@ -391,7 +395,9 @@ func (s *Server) handleMessages(agentID string, conn *websocket.Conn) {
 		// failure on a binary frame is logged and dropped: a broken key is
 		// an error, not a pass-through.
 		if s.e2eMgr != nil && s.e2eMgr.IsActive() && msgType == websocket.TextMessage {
-			log.Printf("[server] e2e: plaintext frame from %s on an e2e-active server — refusing (E2E_KEY_REQUIRED)", agentID)
+			// P28-01: same bound as the hello refusal (separate class/budget,
+			// per peer, summary per window). Refusal + payload unchanged.
+			plaintextFrameRefusals.refused(frameRefusalClass, conn.RemoteAddr().String(), agentID)
 			ref := &ForwardRefusalError{Code: "E2E_KEY_REQUIRED", AgentID: agentID, Reason: "server requires e2e; agent sent plaintext after registration"}
 			_ = conn.WriteMessage(websocket.TextMessage, forwardRefusalPayload(ref))
 			continue
