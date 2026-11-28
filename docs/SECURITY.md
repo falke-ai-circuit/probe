@@ -64,6 +64,19 @@ codes the spec text defines:
   When R3/R4 land, the M-4 downgrade path must emit
   `E2E_SHARED_TOKEN_DOWNGRADE` and the strict server must emit
   `E2E_KEY_REQUIRED` exactly as named here.
+- Operator runbook — the posture pairing rule (P25-20). Both ends must agree
+  on the posture: an e2e-ON client against an e2e-OFF server is refused, and
+  the refusal says so. The server cannot tell a sealed hello from relay
+  framing without the key, so it names the probable cause rather than
+  classifying: the rejection logs `[server] posture-mismatch: e2e posture
+  mismatch — a sealed (e2e-ON) client is dialing a server with e2e OFF ...;
+  fix: enable e2e on the server (--e2e=true) or disable it on the client
+  (--e2e=false)`, answers a typed `forward_refused` frame carrying
+  `E2E_POSTURE_MISMATCH` and the same remediation, and closes with WebSocket
+  status 1008 (policy violation) and the reason `E2E posture mismatch: sealed
+  client vs e2e-OFF server; fix: server --e2e=true or client --e2e=false`.
+  The reverse pairing is refused the other way (`E2E_KEY_REQUIRED`, §2
+  above). Pair like with like: default-on server means default-on client.
 
 ## 3. Token rotation — restart resilience supersedes the P19-04 grace text (P19-06)
 

@@ -193,7 +193,54 @@ func (vc *virtualConn) Close() error {
 const (
 	refusalE2EKeyRequired   = "E2E_KEY_REQUIRED"
 	refusalE2EDecryptFailed = "E2E_DECRYPT_FAILED"
+	// P25-20: a binary first frame that is not valid relay framing, on a
+	// server whose e2e posture is OFF, is named for what it almost always is.
+	refusalE2EPostureMismatch = "E2E_POSTURE_MISMATCH"
 )
+
+// postureMismatchDetail is the operator-facing half of the P25-20 diagnostic:
+// the probable cause plus the remediation, in one sentence.
+const postureMismatchDetail = "e2e posture mismatch — a sealed (e2e-ON) client is dialing a server with e2e OFF, and sealed bytes cannot be distinguished from relay framing without the key; fix: enable e2e on the server (--e2e=true) or disable it on the client (--e2e=false)"
+
+// closeReasonPostureMismatch is the typed close reason (code 1008,
+// ClosePolicyViolation) written before the socket goes away. A close frame's
+// payload is capped at 125 bytes (gorilla maxControlFramePayloadSize), so this
+// text is the short form of postureMismatchDetail — the long form goes to the
+// log and to the typed refusal frame below.
+const closeReasonPostureMismatch = "E2E posture mismatch: sealed client vs e2e-OFF server; fix: server --e2e=true or client --e2e=false"
+
+// refusePostureMismatch names the probable cause of a rejected binary first
+// frame (P25-20). The relay path still accepts exactly what it accepted before
+// — this runs ONLY on the three rejections that used to answer 1006 with no
+// explanation. Three surfaces, all saying the same thing:
+//
+//   - a log line prefixed `[server] posture-mismatch:` (the diagnostic an
+//     operator reads in the server log, kept alongside the old detail line);
+//   - the typed forward_refused control frame on channel 0 (the protocol
+//     channel this path already uses for its other refusals), carrying
+//     E2E_POSTURE_MISMATCH and the full reason;
+//   - a real WebSocket close frame, code 1008, so the dialing client stops
+//     reporting nothing but 1006.
+func (s *Server) refusePostureMismatch(conn *websocket.Conn, magic byte, cause string) {
+	log.Printf("[server] posture-mismatch: %s (%s)", postureMismatchDetail, cause)
+
+	payload, _ := json.Marshal(map[string]string{
+		"type":   "forward_refused",
+		"code":   refusalE2EPostureMismatch,
+		"reason": postureMismatchDetail + " (" + cause + ")",
+	})
+	if err := conn.WriteMessage(websocket.BinaryMessage, makeRelayFrame(magic, 0, payload)); err != nil {
+		log.Printf("[server] posture-mismatch: typed refusal frame not delivered: %v", err)
+	}
+	// Close handshake: a status code reaches the client, an abrupt Close()
+	// does not. Failure here is not fatal — the socket still gets closed.
+	_ = conn.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.ClosePolicyViolation, closeReasonPostureMismatch),
+		time.Now().Add(2*time.Second),
+	)
+	conn.Close()
+}
 
 // relayE2ERefusal types a channel payload that failed GCM auth under an active
 // E2E posture (spec P27-01 §2.4 rule 2). Classification is by evidence, never
@@ -220,17 +267,29 @@ func relayE2ERefusal(payload []byte, cause error) *ForwardRefusalError {
 // handleRelayConnection processes a WebSocket connection that has been
 // identified as a relay (first message was BinaryMessage).
 func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
+	// P25-20: the posture of THIS server, measured once, appended to every
+	// posture-mismatch diagnostic below — the message must not claim "server
+	// e2e off" on a server whose posture is on.
+	posture := "server e2e=off"
+	if s.e2eMgr != nil && s.e2eMgr.IsActive() {
+		posture = "server e2e=on"
+	}
+
 	// Parse the first frame (relay registration)
 	magic, chanID, payload, err := parseRelayFrame(firstData)
 	if err != nil {
 		log.Printf("[server] relay frame parse error: %v", err)
-		conn.Close()
+		// P25-20: a first frame too short to be relay framing is not a relay
+		// at all; name the probable cause instead of closing with a bare 1006.
+		s.refusePostureMismatch(conn, 0, posture+"; frame was too short to carry relay framing: "+err.Error())
 		return
 	}
 
 	if chanID != 0 {
 		log.Printf("[server] expected relay registration on channel 0, got channel %d", chanID)
-		conn.Close()
+		// P25-20: the old line above stays as the secondary detail; this one
+		// names the cause and the fix.
+		s.refusePostureMismatch(conn, magic, fmt.Sprintf("%s; channel-0 guard read bytes [1:5] as channel %d", posture, chanID))
 		return
 	}
 
@@ -243,13 +302,13 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 	}
 	if err := json.Unmarshal(payload, &reg); err != nil {
 		log.Printf("[server] relay registration parse error: %v", err)
-		conn.Close()
+		s.refusePostureMismatch(conn, magic, posture+"; channel-0 payload is not JSON relay framing: "+err.Error())
 		return
 	}
 
 	if reg.Type != "relay_register" {
 		log.Printf("[server] expected relay_register, got %s", reg.Type)
-		conn.Close()
+		s.refusePostureMismatch(conn, magic, fmt.Sprintf("%s; channel-0 JSON is not a relay_register (type=%q)", posture, reg.Type))
 		return
 	}
 
