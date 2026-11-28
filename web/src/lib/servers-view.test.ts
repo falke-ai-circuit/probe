@@ -258,7 +258,9 @@ describe('buildUplinkPayload — B-2: the form posts the documented API shape', 
     expect(error).toBeUndefined()
     expect(payload).toEqual({
       id: 'ovh-edge',
-      upstream: 'wss://10.10.10.1:7701',
+      // P27-04R/F2: the peer endpoint is /ws — the bare authority is not
+      // connectable (`409 websocket: bad handshake`), so the form supplies it.
+      upstream: 'wss://10.10.10.1:7701/ws',
       token: 'tok-secret',
       enabled: true,
       uplink: false,
@@ -267,6 +269,26 @@ describe('buildUplinkPayload — B-2: the form posts the documented API shape', 
     // schedule_* must be ABSENT (not empty strings) for non-scheduled types.
     expect(payload && 'schedule_start' in payload).toBe(false)
     expect(payload && 'schedule_end' in payload).toBe(false)
+  })
+
+  // P27-04R/F2 — the produced URL must be connectable as typed. The reviewer
+  // measured, same upstream/token/server: `ws://…:17702` → 409 bad handshake,
+  // `ws://…:17702/ws` → 200 connected. A path the operator typed is NOT
+  // rewritten; only the missing default is added.
+  it('F2: appends /ws when no path is typed, preserves a typed path', () => {
+    expect(buildUplinkPayload(form()).payload?.upstream).toBe('wss://10.10.10.1:7701/ws')
+    expect(buildUplinkPayload(form({ scheme: 'ws' })).payload?.upstream).toBe('ws://10.10.10.1:7701/ws')
+    // A path typed into the host field is re-ordered behind the port.
+    expect(buildUplinkPayload(form({ host: '10.10.10.1/downstream' })).payload?.upstream)
+      .toBe('wss://10.10.10.1:7701/downstream')
+    // Explicit /ws is not doubled.
+    expect(buildUplinkPayload(form({ host: '10.10.10.1/ws' })).payload?.upstream)
+      .toBe('wss://10.10.10.1:7701/ws')
+    // "/" is the root, i.e. "no path supplied" — falls back to the endpoint.
+    expect(buildUplinkPayload(form({ host: '10.10.10.1/' })).payload?.upstream)
+      .toBe('wss://10.10.10.1:7701/ws')
+    // A pasted query is refused rather than silently dropped.
+    expect(buildUplinkPayload(form({ host: '10.10.10.1/ws?t=1' })).error).toContain('URL-safe')
   })
 
   it('scheduled carries the HH:MM pair; always-on omits it', () => {

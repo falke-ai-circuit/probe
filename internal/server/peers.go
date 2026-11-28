@@ -339,6 +339,13 @@ func (pm *peerManager) registerRuntime(rec defaultPeerRecord) *peerRuntime {
 // ---------------------------------------------------------------------------
 
 // dialDiscipline resolves the effective discipline for a running peer.
+//
+// LOCK CONTRACT (P27-04R/F1): this helper takes pm.mu itself, so a caller
+// must NOT already hold it — Go mutexes are not reentrant and the recursion
+// is a permanent, silent deadlock rather than a panic. Inside a region that
+// holds pm.mu, read the discipline off the runtime already in hand
+// (`rt.cfg.effectiveUplinkType()`), which is what the spawn-loop drop path
+// now does.
 func (pm *peerManager) dialDiscipline(id string) string {
 	pm.mu.Lock()
 	rt := pm.peers[id]
@@ -600,11 +607,27 @@ func (pm *peerManager) spawnLoop(id string) {
 		// Transport drop after having been up → retrying (§4) — EXCEPT a
 		// manual link, which must never auto-redial (spec §3.3): it lands
 		// unreachable with no retry loop behind it.
-		if pm.dialDiscipline(id) == uplinkTypeManual {
-			pm.transition(id, peerStateUnreachable, linkStateDetail{Reason: detailManualNoAutoRedial})
-			pm.srv.auditPeer(id, "peer.state_changed", "", map[string]any{
-				"from": peerStateConnected, "to": peerStateUnreachable, "reason": detailManualNoAutoRedial})
-			return // NEVER redial a manual uplink
+		//
+		// P27-04R (F1): pm.mu is HELD here. The discipline is therefore read
+		// off `rt.cfg` (a value method on the record already in hand) rather
+		// than pm.dialDiscipline(id), and the state+audit are written inline
+		// rather than through pm.transition(id, …). Both of those helpers
+		// lock pm.mu themselves, and Go mutexes are not reentrant — calling
+		// either one here wedged the process permanently (the observably
+		// dead surface: /api/v1/servers, /api/v1/health, /api/v1/peers).
+		if rt.cfg.effectiveUplinkType() == uplinkTypeManual {
+			// Same no-op predicate transition() applies, written inline: an
+			// unchanged state+detail emits no audit event.
+			if rt.state != peerStateUnreachable || rt.detail.Reason != detailManualNoAutoRedial {
+				rt.state = peerStateUnreachable
+				rt.detail = linkStateDetail{Reason: detailManualNoAutoRedial}
+				pm.mu.Unlock()
+				pm.srv.auditPeer(id, "peer.state_changed", "", map[string]any{
+					"from": peerStateConnected, "to": peerStateUnreachable, "reason": detailManualNoAutoRedial})
+				return // NEVER redial a manual uplink
+			}
+			pm.mu.Unlock()
+			return
 		}
 		rt.state = peerStateRetrying
 		rt.detail = linkStateDetail{}

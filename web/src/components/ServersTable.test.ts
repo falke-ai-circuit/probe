@@ -218,7 +218,8 @@ describe('B-2 (wire half) — the form payload is the body api.createPeer sends'
     expect(seenBody).toEqual(payload)
     expect(seenBody).toEqual({
       id: 'ovh-edge',
-      upstream: 'wss://10.10.10.1:7701',
+      // P27-04R/F2: /ws is the endpoint the form supplies when no path is typed.
+      upstream: 'wss://10.10.10.1:7701/ws',
       token: 'tok-secret',
       enabled: true,
       uplink: false,

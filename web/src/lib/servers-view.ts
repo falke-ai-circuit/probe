@@ -290,6 +290,12 @@ export interface UplinkForm {
 }
 
 export const PEER_ID_RE = /^[A-Za-z0-9._-]{1,64}$/
+/**
+ * DEFAULT_UPLINK_PATH is the endpoint a PROBE server serves its downstream
+ * websocket on (`internal/server/server.go`: `mux.HandleFunc("/ws", …)`; the
+ * relay does the same in `relay.go`). A peer URL without it cannot upgrade.
+ */
+export const DEFAULT_UPLINK_PATH = '/ws'
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/
 
 /**
@@ -300,15 +306,42 @@ const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/
  * as the spec writes them. Returns an error instead of a half-valid body: the
  * server's typed refusals (PEER_ID_INVALID, PEER_UPSTREAM_INVALID,
  * PEER_SCHEDULE_INVALID) are not worth a round-trip to discover.
+ *
+ * The produced `upstream` must be CONNECTABLE AS TYPED (P27-04R/F2). A PROBE
+ * server serves its downstream websocket only at `/ws`, so a bare
+ * `scheme://host:port` upgrades nothing and the operator gets
+ * `409 websocket: bad handshake` on a URL the form itself produced. Rule:
+ *   - no path supplied  → append `/ws` (the peer contract's endpoint);
+ *   - a path supplied   → keep it verbatim, only the missing default is added.
+ * A path typed into the host field is re-ordered into the path position
+ * (`host/seg` → `scheme://host:port/seg`), never left glued before the port.
  */
 export function buildUplinkPayload(f: UplinkForm): { payload?: Record<string, unknown>; error?: string } {
   const id = f.id.trim()
   if (!PEER_ID_RE.test(id)) return { error: 'id must match [A-Za-z0-9._-]{1,64}' }
 
-  const host = f.host.trim()
+  const hostRaw = f.host.trim()
+  if (!hostRaw) return { error: 'host is required' }
+  if (hostRaw.includes('://')) return { error: 'host must not include a scheme — pick wss/ws instead' }
+  if (/\s/.test(hostRaw)) return { error: 'host must not contain spaces' }
+
+  // Split an optional operator-supplied path off the host field: the port must
+  // land between the authority and the path, or the URL parses as garbage.
+  const slash = hostRaw.indexOf('/')
+  const host = (slash === -1 ? hostRaw : hostRaw.slice(0, slash)).trim()
+  const typedPath = (slash === -1 ? '' : hostRaw.slice(slash).trim())
   if (!host) return { error: 'host is required' }
-  if (host.includes('://')) return { error: 'host must not include a scheme — pick wss/ws instead' }
-  if (/\s/.test(host)) return { error: 'host must not contain spaces' }
+  if (host.includes('/')) return { error: 'host must not contain a path — put it after the host, e.g. host/ws' }
+  // Exactly one path segment run of URL-safe characters; a query or fragment in
+  // this field is almost always a pasted URL and silently dropping it would
+  // hand the operator a link to a different endpoint.
+  //
+  // "/" is the root = "no path supplied" and normalises to the endpoint BEFORE
+  // validation, so it is not reported as malformed.
+  const path = typedPath === '' || typedPath === '/' ? DEFAULT_UPLINK_PATH : typedPath
+  if (path !== DEFAULT_UPLINK_PATH && !/^(?:\/[A-Za-z0-9._~%\-]+)+\/?$/.test(path)) {
+    return { error: 'path must be URL-safe, e.g. /ws — no query, fragment or spaces' }
+  }
 
   const portNum = Number(f.port.trim())
   if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
@@ -324,7 +357,7 @@ export function buildUplinkPayload(f: UplinkForm): { payload?: Record<string, un
 
   const payload: Record<string, unknown> = {
     id,
-    upstream: `${f.scheme}://${host}:${portNum}`,
+    upstream: `${f.scheme}://${host}:${portNum}${path}`,
     token: f.token,
     enabled: true,
     uplink: f.uplink,
