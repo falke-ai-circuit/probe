@@ -265,6 +265,11 @@ type Agent struct {
 	// success-path backoff reset would turn a full relay into a hot reconnect
 	// loop — the frame would name the reason and then be re-sent forever.
 	policyRefused bool
+	// P28-03: true when the last policy refusal was TERMINAL — a posture
+	// statement (E2E_KEY_REQUIRED and its family) that redialing cannot
+	// change. The reconnect loop applies a floor to these instead of the
+	// ordinary first-attempt delay.
+	policyRefusalTerminal bool
 	plat           platform.Platform
 
 	// openDisplay opens the display a window-scoped input request resolves
@@ -474,13 +479,25 @@ func (a *Agent) runOutbound() error {
 		a.authRefusals = 0 // P19-04: a live session resets the refusal bound
 		a.mu.Unlock()
 		a.handleConnection(conn)
-		// P22-03: an admission refusal arrives on a socket that upgraded, so
-		// the success path above zeroed the backoff. Reinstate it: a full
-		// relay must not become a hot reconnect loop.
-		if a.takePolicyRefused() {
+		// P22-03 / P28-03: an admission or posture refusal arrives on a socket
+		// that upgraded, so the success path above zeroed the backoff.
+		// Reinstate it — and for a TERMINAL refusal (the peer's encryption
+		// posture does not accept this client) apply a floor: redialing cannot
+		// change the answer, so the only correct loop is a slow one until an
+		// operator fixes the client's posture. Before P28-03 the refusal frame
+		// was undecodable, this branch never ran, and the client redialed at
+		// zero delay (~1,600 dials/s measured).
+		if refused, terminal := a.takePolicyRefused(); refused {
 			a.backoffAttempt++
 			backoff := a.computeBackoff()
-			log.Printf("retrying in %v (refused by policy, not a connection fault)", backoff)
+			if terminal {
+				if backoff < terminalRefusalBackoffFloor {
+					backoff = terminalRefusalBackoffFloor
+				}
+				log.Printf("retrying in %v (terminal policy refusal — redialing cannot change the answer; fix this client's posture)", backoff)
+			} else {
+				log.Printf("retrying in %v (refused by policy, not a connection fault)", backoff)
+			}
 			select {
 			case <-a.stopped:
 				return nil
@@ -502,6 +519,14 @@ func (a *Agent) runOutbound() error {
 		}
 	}
 }
+
+// terminalRefusalBackoffFloor is the minimum reconnect delay after a TERMINAL
+// policy refusal (P28-03). The refusal is a posture statement — the client is
+// speaking plaintext at an endpoint that requires E2E — so redialing cannot
+// change the answer. The client keeps retrying (a server-side posture toggle is
+// live, per P22-06) but at a rate that cannot become a flood. 30s = at most two
+// dials a minute; the ordinary backoff path is untouched.
+const terminalRefusalBackoffFloor = 30 * time.Second
 
 // computeBackoff returns an exponential backoff duration with jitter.
 // Formula: min * 2^(attempt-1) capped at max, plus random jitter.
@@ -636,8 +661,13 @@ func (a *Agent) handleConnection(conn *websocket.Conn) {
 				}
 				msg = plain
 			}
-			var env protocol.Envelope
-			if err := json.Unmarshal(msg, &env); err != nil {
+			// P28-03: decode through the tolerant reader. A refusal written by
+			// a not-yet-upgraded peer is a FLAT {"type","code","error"} frame
+			// that a struct-exact decode rejects; losing it here is what made
+			// the reconnect loop redial at zero delay. DecodeEnvelope converts
+			// only that legacy refusal shape.
+			env, derr := protocol.DecodeEnvelope(msg)
+			if derr != nil {
 				resp := protocol.NewError("", protocol.ErrInvalidParams, "invalid JSON")
 				a.writeMessage(conn, resp)
 				continue
@@ -773,7 +803,21 @@ var cmdTable = map[string]func(*Agent, protocol.Envelope) protocol.Envelope{
 // ErrBadHandshake. The typed frame is only worth sending if this line says what
 // it was.
 func policyRefusalLine(env protocol.Envelope) (string, bool) {
-	if env.Type != "error" || env.Error == nil || !protocol.IsForwardRefusalCode(env.Error.Code) {
+	if env.Type != "error" || env.Error == nil {
+		return "", false
+	}
+	// P28-03: a posture refusal is its own class. It is not a FORWARD_*
+	// admission decision (nothing about the peer's capacity or policy is
+	// changing), so it is named separately and carries the remediation.
+	if protocol.IsTerminalRefusalCode(env.Error.Code) {
+		remediation := protocol.RefusalRemediation(env.Error.Code)
+		if remediation == "" {
+			remediation = "fix the client's posture; redialing cannot change the answer"
+		}
+		return fmt.Sprintf("[policy] terminal refusal: %s — %s; %s",
+			env.Error.Code, env.Error.Message, remediation), true
+	}
+	if !protocol.IsForwardRefusalCode(env.Error.Code) {
 		return "", false
 	}
 	limit, _ := env.Error.DetailInt("limit")
@@ -783,14 +827,18 @@ func policyRefusalLine(env protocol.Envelope) (string, bool) {
 }
 
 // takePolicyRefused reports (and clears) whether the last connection ended in a
-// policy refusal. runOutbound uses it to keep the reconnect backoff that an
-// admission refusal would otherwise reset.
-func (a *Agent) takePolicyRefused() bool {
+// policy refusal, and whether that refusal was terminal. runOutbound uses it to
+// keep the reconnect backoff that an admission refusal would otherwise reset,
+// and to size the delay: a terminal refusal gets a floor no ordinary backoff
+// can fall below.
+func (a *Agent) takePolicyRefused() (refused, terminal bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	v := a.policyRefused
+	refused = a.policyRefused
+	terminal = a.policyRefusalTerminal
 	a.policyRefused = false
-	return v
+	a.policyRefusalTerminal = false
+	return refused, terminal
 }
 
 func (a *Agent) handleCommand(conn *websocket.Conn, env protocol.Envelope) {
@@ -800,6 +848,7 @@ func (a *Agent) handleCommand(conn *websocket.Conn, env protocol.Envelope) {
 		log.Printf("%s", line)
 		a.mu.Lock()
 		a.policyRefused = true
+		a.policyRefusalTerminal = protocol.IsTerminalRefusalCode(env.Error.Code)
 		a.mu.Unlock()
 		return
 	}

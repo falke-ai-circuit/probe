@@ -113,12 +113,12 @@ func TestP2801_HelloFloodLogBounded(t *testing.T) {
 		if err != nil {
 			t.Fatalf("refusal read %d: %v", i, err)
 		}
-		var refusal map[string]string
+		var refusal protocol.Envelope
 		if err := json.Unmarshal(data, &refusal); err != nil {
 			t.Fatalf("refusal %d not JSON: %v (%q)", i, err, data)
 		}
-		if refusal["code"] != "E2E_KEY_REQUIRED" {
-			t.Fatalf("refusal %d code: got %q, want E2E_KEY_REQUIRED", i, refusal["code"])
+		if refusal.Error == nil || refusal.Error.Code != "E2E_KEY_REQUIRED" {
+			t.Fatalf("refusal %d code: got %+v, want E2E_KEY_REQUIRED", i, refusal.Error)
 		}
 		refused++
 	}
@@ -191,12 +191,12 @@ func TestP2801_FrameFloodLogBounded(t *testing.T) {
 		if err != nil {
 			t.Fatalf("refusal read %d: %v", i, err)
 		}
-		var refusal map[string]string
+		var refusal protocol.Envelope
 		if err := json.Unmarshal(data, &refusal); err != nil {
 			t.Fatalf("refusal %d not JSON: %v (%q)", i, err, data)
 		}
-		if !strings.Contains(refusal["code"], "E2E_KEY_REQUIRED") {
-			t.Fatalf("refusal %d code: got %q", i, refusal["code"])
+		if refusal.Error == nil || !strings.Contains(refusal.Error.Code, "E2E_KEY_REQUIRED") {
+			t.Fatalf("refusal %d code: got %+v", i, refusal.Error)
 		}
 		refused++
 	}

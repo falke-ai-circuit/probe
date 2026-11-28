@@ -37,6 +37,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/falke-ai-circuit/probe/internal/protocol"
 )
 
 const (
@@ -440,16 +442,29 @@ func (s *Server) forwardArrival(agentID string, chain Chain, deliver func([]byte
 
 // writeForwardRefusal tells a client why it was not admitted, in the protocol
 // envelope shape an agent already understands, then the caller closes.
+//
+// P28-03: this used to write a FLAT {"type","code","error"} frame. Envelope
+// declares `Error *ErrorInfo`, so a string in that slot made every refusal
+// undecodable: the agent's read loop fell into its "invalid JSON" branch,
+// handleCommand never ran, and the refusal was never classified — the client
+// redialed at zero delay (~1,600 dials/s measured). The frame now matches the
+// protocol of record.
 func writeForwardRefusal(conn *websocket.Conn, code string, err error) {
 	if conn == nil {
 		return
 	}
-	payload, _ := json.Marshal(map[string]string{
-		"type":  "error",
-		"code":  code,
-		"error": err.Error(),
+	conn.WriteMessage(websocket.TextMessage, refusalEnvelopePayload(code, err.Error()))
+}
+
+// refusalEnvelopePayload marshals a refusal as a protocol Envelope: Type
+// "error", Error{Code, Message}. The pure builder exists so the wire shape has
+// one author and a test can assert the exact bytes without a socket.
+func refusalEnvelopePayload(code, message string) []byte {
+	payload, _ := json.Marshal(protocol.Envelope{
+		Type:  "error",
+		Error: &protocol.ErrorInfo{Code: code, Message: message},
 	})
-	conn.WriteMessage(websocket.TextMessage, payload)
+	return payload
 }
 
 // forwardCounters instruments admission so parity between the direct and
@@ -499,14 +514,10 @@ func refFingerprint(fp string) string { return strings.TrimSpace(fp) }
 // forwardRefusalPayload marshals the one-frame refusal an agent/relay peer
 // understands. Shared by the direct path (writeForwardRefusal) and the
 // in-session path (handleMessages P23-14 refusal) so the wire shape has one
-// author.
+// author. P28-03: the shape is the protocol Envelope (nested Error), not the
+// flat map that no Envelope decode could accept.
 func forwardRefusalPayload(fr *ForwardRefusalError) []byte {
-	payload, _ := json.Marshal(map[string]string{
-		"type":  "error",
-		"code":  fr.Code,
-		"error": fr.Error(),
-	})
-	return payload
+	return refusalEnvelopePayload(fr.Code, fr.Error())
 }
 
 // refuseRelayRegistration answers a relay registration with one
