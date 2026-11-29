@@ -108,15 +108,24 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 	}
 	s.relayMu.RUnlock()
 
-	// Deterministic order (P30-01), and the order carries a decision: a
-	// forwarder link names itself "fwd-<chain id>" while a peer registers
-	// under its operator-facing id, so non-forwarder ids sort FIRST. The
-	// first registration of a machine becomes its canonical node, which is
-	// exactly the preference the brief names — the stable operator-facing id
-	// keeps the node and the forwarder id becomes its alias. Without this,
-	// "fwd-…" sorts before "radxa-e54c" by plain lexical order and the
-	// container id would win the node the operator reads.
+	// Deterministic order (P30-01), and the order carries a decision: the
+	// first registration of a machine becomes its canonical node, so the
+	// registration that OWNS A LISTENER must sort first — the stable
+	// operator-facing id keeps the node and a link with no listener of its
+	// own becomes its alias. Without this the container id could win the
+	// node the operator reads.
+	//
+	// P30-09: this used to rank by the "fwd-" prefix. That is a name, and
+	// --relay-id is free-form operator input, so a real listener named
+	// fwd-something sorted behind its own alias and lost the node. The
+	// ranking is behavioural now: listener first, then the id convention as
+	// a fallback for peers that declared no listener, then lexical for a
+	// stable total order.
 	sort.Slice(relays, func(i, j int) bool {
+		li, lj := sessionListens(relays[i]), sessionListens(relays[j])
+		if li != lj {
+			return li
+		}
 		fi, fj := isForwarderStyleID(relays[i].relayID), isForwarderStyleID(relays[j].relayID)
 		if fi != fj {
 			return !fi

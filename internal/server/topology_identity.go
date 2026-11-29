@@ -128,6 +128,14 @@ type TopologyNode struct {
 	// traffic is relayed to this server, false when it is local-only on the
 	// peer. nil elsewhere, so it never claims a meaning it does not have.
 	Forwarded *bool `json:"forwarded,omitempty"`
+
+	// ListenAddr is the listener this relay's own registration declared,
+	// carried on the node so the identity decision can be made
+	// behaviourally for a node built in an earlier pass of the same
+	// request (P30-09). It is NOT published: json:"-" keeps the endpoint's
+	// shape unchanged — the operator already reads the port in `modes`,
+	// and a second copy on the wire would be two truths to keep in sync.
+	ListenAddr string `json:"-"`
 }
 
 // TopologyEdge is one edge of GET /api/v1/topology.
@@ -147,9 +155,11 @@ type TopologyEdge struct {
 // identityClaim is what one registration asserts about the machine it runs on.
 type identityClaim struct {
 	// SelfID is the id this registration presents — the relay id the session
-	// is keyed by. It is the server identity the registration declares, and
-	// it is what decides whether an equal HostID is allowed to prove
-	// anything: a forwarder-style id owns no listener, a peer id does.
+	// is keyed by. It names the registration; it does not decide whether an
+	// equal HostID may prove a merge. That is decided by the listener the
+	// registration declared (ListenAddr) — see hostIDMayProve. (P30-09: an
+	// earlier revision said the id's shape decided this, which is how a real
+	// listener named fwd-* was folded away.)
 	SelfID string
 	// ServerID is the peer's own declaration of which server it is. When it
 	// names an id already in the topology, the two registrations are one
@@ -165,6 +175,14 @@ type identityClaim struct {
 	// therefore not evidence of anything (see the file header).
 	TokenFP      string
 	TokenFPScope string
+	// ListenAddr is the address this registration declared it serves
+	// downstream, as sent in the registration metadata. It is the
+	// BEHAVIOURAL signal hostIDMayProve uses (P30-09): a registration that
+	// carries one owns a port, and equal HostID may not hide it. Empty is
+	// honest absence — a forwarder link has no listener to declare, and a
+	// relay too old to send the field has none to compare — which is why
+	// the naming fallback still exists for that case alone.
+	ListenAddr string
 }
 
 // hostIDMayProve decides whether two registrations that agree on HostID may be
@@ -175,21 +193,41 @@ type identityClaim struct {
 //
 // HostID is therefore only evidence in these two cases:
 //
-//   - one side is a forwarder-style link. A forwarder link is an outbound
-//     link FROM the same box: no independent listener, an id derived from
-//     that box, so it is the same thing as the peer registration that
-//     already names the machine. This is the fold P30-01 exists to make.
+//   - one side owns NO LISTENER. That is the doctrine stated behaviourally:
+//     an outbound link that owns no independent listener, so folding it into
+//     the peer registration that already names the machine hides no port.
+//     This is the fold P30-01 exists to make. The test is ownsListener —
+//     the ListenAddr the registration carried — NOT the shape of the id.
+//     (P30-09: the id spelling used to carry this and it was reachable-wrong.
+//     cmd/probe/relay.go --relay-id is free-form operator input that becomes
+//     the node id, so a listener operator-named "fwd-something" was folded
+//     away and lost its port. A name is not behaviour.)
 //   - neither side carries a distinct server identity at all, so no listener
 //     exists to hide. A registration's server identity is the ServerID it
-//     declares, else the id it registers under; a forwarder-style id carries
-//     none. Both sides non-forwarder with ids therefore always carry one,
-//     and the clause stays as the explicit statement of the safe remainder
-//     rather than as a path the tree takes today.
+//     declares, else the id it registers under. Both sides declaring their
+//     own id therefore never reach here, and the clause is the explicit
+//     statement of the safe remainder rather than a path the tree takes.
 //
 // Two registrations that each declare their own server identity and disagree
 // must never merge on HostID — that is precisely the case where the claim is
 // least valid, and the previous fall-through fired exactly there.
 func hostIDMayProve(claim identityClaim, node TopologyNode) bool {
+	// Behaviour first: a present listener on either side means that side is
+	// a real server with a port of its own, and no HostID equality may hide
+	// it. This is checked BEFORE any id shape, so a name can never override
+	// a listener.
+	selfListens := claim.Listens()
+	nodeListens := ownsListener(node)
+	if selfListens || nodeListens {
+		// Both own a listener: two ports, two nodes. One owns one: the
+		// other is an outbound link FROM this box, which is the fold.
+		return selfListens != nodeListens
+	}
+	// Neither side reports a listener. Where the wiring gives no behavioural
+	// signal at all (a peer too old to send listen_addr, or the in-process
+	// seams that build sessions without one), the naming convention is the
+	// only evidence left and survives as a FALLBACK — never as an override:
+	// it is unreachable whenever either side carried a listener, above.
 	if isForwarderStyleID(claim.SelfID) || isForwarderStyleID(node.ID) {
 		return true
 	}
@@ -201,6 +239,24 @@ func hostIDMayProve(claim identityClaim, node TopologyNode) bool {
 	// that is the server id the topology lists it by.
 	nodeServer := node.ID
 	return selfServer == "" && nodeServer == ""
+}
+
+// ownsListener reports whether a topology node's registration carried a
+// listen address, i.e. whether this peer serves its own downstream port. The
+// signal is read off the node itself (relayNodeFor stamps it from the
+// registration metadata), so the predicate works for a node built in an
+// earlier pass of the same request — mergeProof compares against nodes that
+// were already appended.
+func ownsListener(node TopologyNode) bool {
+	return strings.TrimSpace(node.ListenAddr) != ""
+}
+
+// Listens reports whether the registration behind this claim declared a
+// listener of its own. This is the behavioural half of hostIDMayProve; it is a
+// method so the predicate has one definition rather than a second, divergent
+// copy of the field comparison.
+func (c identityClaim) Listens() bool {
+	return strings.TrimSpace(c.ListenAddr) != ""
 }
 
 // mergeProof decides whether claim identifies the same machine as an existing
@@ -353,8 +409,19 @@ func claimForSession(rs *relaySession) identityClaim {
 	if rs.metadata != nil {
 		c.ServerID = rs.metadata.ServerID
 		c.HostID = rs.metadata.HostID
+		// P30-09: the declared listener travels with the claim because it
+		// is what decides whether an equal HostID may hide this peer.
+		c.ListenAddr = rs.metadata.ListenAddr
 	}
 	return c
+}
+
+// sessionListens reports whether a live session declared a downstream
+// listener of its own. Same evidence as ownsListener, read from the session
+// before its node is built: the canonical-id preference and the merge
+// direction both need it in that form.
+func sessionListens(rs *relaySession) bool {
+	return rs.metadata != nil && strings.TrimSpace(rs.metadata.ListenAddr) != ""
 }
 
 // sessionAdvertisement is one session's advertised children, read under the
@@ -410,6 +477,12 @@ func (s *Server) relayNodeFor(rs *relaySession, existing []TopologyNode) (Topolo
 	}
 	if rs.metadata != nil {
 		node.Modes = fmt.Sprintf("listen=%s", rs.metadata.ListenAddr)
+		// P30-09: the declared listener also travels on the node, because
+		// mergeProof compares a later session against nodes built earlier
+		// in the same request. Not published on the wire — the endpoint's
+		// shape is unchanged; `modes` already names the port to the
+		// operator.
+		node.ListenAddr = rs.metadata.ListenAddr
 		// P30-01 C: the peer's own version, from its registration. Empty is
 		// the honest answer for a peer too old to send one, and the operator
 		// reads that beside `advertises` to tell "too old" from "empty".
@@ -500,17 +573,28 @@ func (s *Server) relayNodeFor(rs *relaySession, existing []TopologyNode) (Topolo
 	if claim := claimForSession(rs); claim.ServerID != "" || claim.HostID != "" {
 		if canonical, confidence, proven := mergeProof(claim, existing); proven {
 			// Only merge when the canonical id is a node this session is
-			// not — and never merge a peer into a forwarder-style id.
+			// not, and keep the canonical direction behavioural: the node
+			// that owns a listener must stay the node.
 			for i := range existing {
 				if existing[i].ID != canonical || canonical == rs.relayID {
 					continue
 				}
-				if isForwarderStyleID(canonical) && !isForwarderStyleID(rs.relayID) {
-					// The existing node carries the container-id name and
-					// THIS session carries the operator-facing one: keep the
-					// operator-facing node and let the caller fold the other
-					// way. Reversing here would recreate the defect.
-					break
+				if !ownsListener(existing[i]) {
+					// The existing node owns no port. If THIS session
+					// declares one, the listener is the thing that must
+					// survive, so this session keeps its own node and the
+					// caller folds the other way. Reversing here would put
+					// the operator-facing id under a link with no port.
+					if sessionListens(rs) {
+						break
+					}
+					// Neither side declared a port: the wiring gave no
+					// behavioural signal, so the naming convention decides,
+					// and only in its own direction (a fwd-shaped canonical
+					// id yields to a peer id).
+					if isForwarderStyleID(canonical) && !isForwarderStyleID(rs.relayID) {
+						break
+					}
 				}
 				return node, children, i, confidence
 			}
@@ -528,6 +612,11 @@ func (s *Server) relayNodeFor(rs *relaySession, existing []TopologyNode) (Topolo
 // peer/relay registration id. A forwarder names itself "fwd-<chain id>"
 // (forward_policy.go forwardLinkIDLocked), so the prefix is the declared
 // convention, not a substring guess at a hostname.
+//
+// P30-09: this is NOT the merge test. It survives as the fallback for input
+// that carries no behavioural signal at all — see hostIDMayProve. It must
+// never be consulted while a listener is present on either side: --relay-id is
+// operator input, so "fwd-" is a name an operator can put on a real listener.
 func isForwarderStyleID(id string) bool {
 	return strings.HasPrefix(id, "fwd-")
 }
