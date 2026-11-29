@@ -239,10 +239,17 @@ func (s *Server) closeForwardPolicy(agentID string) (bool, error) {
 }
 
 // handleV1ForwardPolicySet validates and applies one POST /forward-policy
-// body. The policy row is persisted BEFORE the live attempt (a chain root or
-// a foreign piped link reports applied=false with a note, and the policy
-// takes effect at the client's next arrival); only an invalid action is a
-// 400. GET reads the same row back through GetForwardPolicy.
+// body. The policy row is PERSISTED to <store dir>/forward_policies.json
+// BEFORE the live attempt, and only if that write succeeds is it applied —
+// a chain root or a foreign piped link reports applied=false with a note and
+// the policy takes effect at the client's next arrival. An invalid action is a
+// 400; a failed write is a 500 that leaves the in-memory policy unchanged.
+// GET reads the same row back through GetForwardPolicy.
+//
+// P28-35: the pre-unit comment and log claimed "persisted" while the only
+// write was to an in-memory map, so an operator reading the log believed a
+// setting was durable that a restart reverted. "persisted" now appears only
+// after a successful write, and it names the path.
 func (s *Server) handleV1ForwardPolicySet(w http.ResponseWriter, agentID, action string) {
 	if !IsValidForwardAction(action) {
 		w.Header().Set("Content-Type", "application/json")
@@ -254,17 +261,44 @@ func (s *Server) handleV1ForwardPolicySet(w http.ResponseWriter, agentID, action
 		})
 		return
 	}
-	s.SetForwardPolicy(agentID, action)
+	if err := s.SetForwardPolicy(agentID, action); err != nil {
+		// The write failed: report it and change nothing. An API that answers
+		// success here is the defect this unit removes.
+		log.Printf("[forward] policy %s for %s NOT persisted, NOT applied: %v", action, agentID, err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"ok":       false,
+			"agent":    agentID,
+			"policy":   s.GetForwardPolicy(agentID),
+			"applied":  false,
+			"error":    fmt.Sprintf("policy %s not applied: %v", action, err),
+			"persisted": false,
+		})
+		return
+	}
+	persistedPath := s.ForwardPoliciesPath()
 	applied, terr := s.ToggleRelayPolicy(agentID, action)
 	if terr != nil {
-		log.Printf("[forward] policy %s for %s persisted; live apply deferred: %v", action, agentID, terr)
+		if persistedPath != "" {
+			log.Printf("[forward] policy %s for %s persisted to %s; live apply deferred: %v", action, agentID, persistedPath, terr)
+		} else {
+			log.Printf("[forward] policy %s for %s set IN MEMORY ONLY (no store dir); live apply deferred: %v", action, agentID, terr)
+		}
 	}
 	note := ""
 	switch {
 	case terr != nil:
-		note = "policy persisted; takes effect at next arrival: " + terr.Error()
+		if persistedPath != "" {
+			note = "policy persisted to " + persistedPath + "; takes effect at next arrival: " + terr.Error()
+		} else {
+			note = "policy set in memory only (no store dir configured, it will NOT survive a restart); takes effect at next arrival: " + terr.Error()
+		}
 	case applied:
 		note = "applied live: agent state updated without restart"
+		if persistedPath != "" {
+			note += "; persisted to " + persistedPath
+		}
 	case action == PolicyLocal:
 		note = "already local"
 	default:

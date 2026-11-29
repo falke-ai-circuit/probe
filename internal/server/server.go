@@ -212,6 +212,12 @@ type Server struct {
 	// have their traffic forwarded upstream. "local" = keep local only.
 	forwardMu       sync.RWMutex
 	forwardPolicies map[string]string // agentID → "local" | "relay" | "relay_all"
+	// P28-35: set when forward_policies.json could not be loaded at
+	// construction (malformed, unreadable, or carrying an unknown action).
+	// Start/StartTLS refuse to serve on it: a server that comes up with an
+	// empty policy map after a parse failure silently reverts every policy to
+	// `local`, which is the defect this unit removes.
+	forwardLoadErr error
 	// P22-06: the -forward-all default. When true, an agent with NO explicit
 	// policy behaves relay_all instead of local; explicit per-agent rows
 	// always win. Read through forwardDefaultAll, set at boot.
@@ -285,7 +291,7 @@ var startTime = time.Now()
 func NewServer(addr string, token string, registryPath string) *Server {
 	reg := NewRegistry(registryPath)
 	reg.StartStaleDetector()
-	return &Server{
+	s := &Server{
 		addr:            addr,
 		token:           token,
 		registry:        reg,
@@ -319,6 +325,16 @@ func NewServer(addr string, token string, registryPath string) *Server {
 		redactor:        NewRedactor(),
 		capsCache:       make(map[string]*capabilityInventory),
 	}
+	// P28-35: load persisted policies at CONSTRUCTION, before any caller can
+	// acquire a listener. A load failure is retained and turns into a loud
+	// refusal in Start/StartTLS: construction cannot return an error without
+	// breaking every existing caller, and the one outcome that must never
+	// happen is serving an empty map over a corrupt file.
+	if err := s.loadForwardPolicies(); err != nil {
+		s.forwardLoadErr = err
+		log.Printf("[forward] REFUSING to serve: %v", err)
+	}
+	return s
 }
 
 // NewServerWithRateLimit creates a new server with an explicit rate-limit
@@ -363,11 +379,46 @@ func (s *Server) SetVersion(v string) {
 // SetForwardPolicy sets the forwarding policy for an agent (Step 11: server-as-relay).
 // "relay" = forward this agent's traffic upstream through the relay.
 // "local" = keep this agent local only (do not forward upstream).
-func (s *Server) SetForwardPolicy(agentID string, action string) {
+//
+// P28-35: this is now the DURABLE setter. The row is written to
+// <store dir>/forward_policies.json BEFORE it is applied in memory, so a
+// setting the API reports as accepted is one a restart will read back. A
+// failed write returns an error and leaves the in-memory row untouched —
+// the alternative (apply, then discover the write failed) is exactly the
+// "succeeds now, vanishes on restart" defect this unit removes.
+//
+// Persistence is disabled (no store dir configured, e.g. a Server literal in
+// a test) rather than faked: the log says "in memory only" in that case.
+func (s *Server) SetForwardPolicy(agentID string, action string) error {
+	if !IsValidForwardAction(action) {
+		return fmt.Errorf("forward policy for %s: action must be 'local', 'relay' or 'relay_all', got %q", agentID, action)
+	}
+	path := s.forwardPoliciesPath()
 	s.forwardMu.Lock()
 	defer s.forwardMu.Unlock()
+	if s.forwardPolicies == nil {
+		s.forwardPolicies = make(map[string]string)
+	}
+	if path != "" {
+		// The candidate document is the map that WOULD result. Building it
+		// costs one map copy on an operator action and keeps the invariant
+		// simple: on disk and in memory agree, or the call failed.
+		candidate := make(map[string]string, len(s.forwardPolicies)+1)
+		for id, pol := range s.forwardPolicies {
+			candidate[id] = pol
+		}
+		candidate[agentID] = action
+		if err := s.saveForwardPoliciesLocked(path, candidate); err != nil {
+			return fmt.Errorf("forward policy %s for %s NOT applied: %w", action, agentID, err)
+		}
+	}
 	s.forwardPolicies[agentID] = action
-	log.Printf("[server] forward policy set: agent=%s action=%s", agentID, action)
+	if path != "" {
+		log.Printf("[server] forward policy persisted: agent=%s action=%s path=%s", agentID, action, path)
+	} else {
+		log.Printf("[server] forward policy set: agent=%s action=%s (in memory only: no store dir configured)", agentID, action)
+	}
+	return nil
 }
 
 // GetForwardPolicy returns the forwarding policy for an agent.
@@ -590,6 +641,12 @@ func (s *Server) registerRoutes() {
 
 // Start begins listening for WebSocket and HTTP connections.
 func (s *Server) Start() error {
+	if err := s.forwardLoadErr; err != nil {
+		// P28-35: a policy file we could not read is a refusal to serve, not a
+		// silent empty map. Coming up here would revert every policy to `local`
+		// while the operator believes the document still describes the fleet.
+		return fmt.Errorf("forward policy load failed, refusing to serve: %w", err)
+	}
 	s.mux = http.NewServeMux()
 	s.registerRoutes()
 
@@ -642,6 +699,11 @@ func (s *Server) Start() error {
 // client certificates (mTLS). certFile/keyFile override the server's stored
 // cert/key paths when non-empty.
 func (s *Server) StartTLS(certFile, keyFile string) error {
+	if err := s.forwardLoadErr; err != nil {
+		// P28-35: same refusal as Start — no listener, no TLS handshake, and
+		// the path is named in the error.
+		return fmt.Errorf("forward policy load failed, refusing to serve: %w", err)
+	}
 	if certFile != "" {
 		s.certFile = certFile
 	}
