@@ -256,9 +256,9 @@ func TestP3001_LocalOnlyClientIsVisible(t *testing.T) {
 	defer cleanup()
 
 	const (
-		peerID   = "radxa-e54c"
-		localID  = "local-only-sensor"
-		relayID  = "relayed-sensor"
+		peerID  = "radxa-e54c"
+		localID = "local-only-sensor"
+		relayID = "relayed-sensor"
 	)
 
 	rs := p3001AddSession(srv, peerID, &relayMetadata{ListenAddr: "", Version: "1.20.4", HostID: "radxa-host-01"})
