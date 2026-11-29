@@ -449,9 +449,25 @@ func (s *Server) forwardArrival(agentID string, chain Chain, deliver func([]byte
 // handleCommand never ran, and the refusal was never classified — the client
 // redialed at zero delay (~1,600 dials/s measured). The frame now matches the
 // protocol of record.
-func writeForwardRefusal(conn *websocket.Conn, code string, err error) {
+//
+// P28-11 (O2): mu is the write mutex that guards conn, passed EXPLICITLY
+// because ownership cannot be inferred from inside this helper and the Go mutex
+// is not reentrant. Contract: the caller passes the mutex only when it does NOT
+// hold it; nil means no other goroutine can write this socket. Call sites:
+//
+//   - plaintext-hello refusal (pre-registration): nil. The agent id is not
+//     parsed yet, the socket is not in s.conns, and no deliver closure exists.
+//   - arrival refusal: the mutex armed before forwardArrival, unlocked here.
+//     It must be taken because the deliver closure for this arrival can
+//     already have written a frame on the same socket inside ForwardAgent's
+//     write-failure window.
+func writeForwardRefusal(conn *websocket.Conn, mu *sync.Mutex, code string, err error) {
 	if conn == nil {
 		return
+	}
+	if mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
 	}
 	conn.WriteMessage(websocket.TextMessage, refusalEnvelopePayload(code, err.Error()))
 }
