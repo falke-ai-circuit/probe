@@ -76,6 +76,8 @@ package server
 
 import (
 	"crypto/sha256"
+	"fmt"
+	"log"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -210,6 +212,20 @@ func (k sourceKey) addrKey() sourceKey {
 	return sourceKey{kind: keyHost, addr: k.addr}
 }
 
+// String renders a key for the log. An address key prints as its IP; an
+// identity key prints as "hash@ip", because a ban that could not be mirrored is
+// an incident line and the operator needs to know which source it was for.
+func (k sourceKey) String() string {
+	ip := net.IP(k.addr[:])
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if k.kind == keyIdentity {
+		return fmt.Sprintf("%x@%s", k.id[:4], ip)
+	}
+	return ip.String()
+}
+
 // identityKeyFromCredential derives a bucket key from a credential the server
 // has already accepted, scoped to the address that presented it.
 //
@@ -297,6 +313,16 @@ type admissionLimiter struct {
 
 	limited atomic.Int64 // dials refused by this limiter (monotonic)
 	open    atomic.Int64 // transport connections currently open (gauge)
+
+	// P28-29 (P28-28 F-4): the identity->address mirror needs a map slot of its
+	// own. It now takes one (evicting a NON-banned entry if the map is at the
+	// cap, the same trade a new source already makes), and only when every
+	// entry is under a live ban — i.e. when no slot can be made without
+	// discarding ban state — does it skip. A skip is counted and logged once,
+	// because a silent skip is precisely the defect F-4 named: Accept() blind
+	// for the flood that filled the map, with nothing in the counters saying so.
+	mirrorSkipped atomic.Int64
+	mirrorLogged  sync.Once
 
 	// Refusal-work budget (see admissionRefusalWorkPerSec).
 	workMu    sync.Mutex
@@ -456,12 +482,24 @@ func (l *admissionLimiter) allowKey(host sourceKey) bool {
 				if ae.bannedUntil.IsZero() || now.After(ae.bannedUntil) {
 					ae.bannedUntil = e.bannedUntil
 				}
-			} else if len(l.entries) < admissionMaxSources {
+			} else if l.mirrorRoomLocked(now) {
 				l.entries[ak] = &admissionEntry{
 					tokens:      float64(l.cfg.Burst),
 					last:        now,
 					bannedUntil: e.bannedUntil,
 				}
+			} else {
+				// No slot can be made without discarding a live ban. The ban on
+				// the identity still stands (allowKey refuses it); only Accept()
+				// stays blind, and the counter says so rather than the silence
+				// P28-28 F-4 found.
+				l.mirrorSkipped.Add(1)
+				l.mirrorLogged.Do(func() {
+					log.Printf("[admission] identity ban could not be mirrored onto %s: "+
+						"all %d entries are under a live ban, so Accept() stays blind for this "+
+						"source until a slot frees (further skips counted, not logged)",
+						ak.String(), admissionMaxSources)
+				})
 			}
 		}
 	}
@@ -499,6 +537,32 @@ func (l *admissionLimiter) sweepLocked(now time.Time) bool {
 	for host, e := range l.entries {
 		if !e.bannedUntil.IsZero() && now.Before(e.bannedUntil) {
 			continue
+		}
+		delete(l.entries, host)
+		return true
+	}
+	return false
+}
+
+// mirrorRoomLocked reports whether the identity->address mirror can create its
+// address entry. Called with mu held, from the ban path only.
+//
+// P28-29 (P28-28 F-4): the mirror used to be guarded by
+// `len(l.entries) < admissionMaxSources`, so at the cap an identity ban armed
+// with NO address entry and Accept() stayed blind for exactly the flood that
+// filled the map. It now makes the same trade a new source already makes: at
+// the cap it evicts ONE entry that is not under a live ban. That never discards
+// ban state — the just-banned identity entry is itself under a live ban and is
+// skipped by the scan — so a source cannot launder its own ban through the
+// mirror, and the only refusal left is the all-banned map, which the caller
+// counts and logs once.
+func (l *admissionLimiter) mirrorRoomLocked(now time.Time) bool {
+	if len(l.entries) < admissionMaxSources {
+		return true
+	}
+	for host, e := range l.entries {
+		if !e.bannedUntil.IsZero() && now.Before(e.bannedUntil) {
+			continue // live ban: not evictable
 		}
 		delete(l.entries, host)
 		return true

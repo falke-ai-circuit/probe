@@ -625,6 +625,10 @@ func (s *Server) admissionSnapshot() map[string]interface{} {
 	snapshot["open_connections"] = s.admission.open.Load()
 	snapshot["enabled"] = s.admission.enabled()
 	snapshot["banned_sources"] = s.admission.bannedSources()
+	// P28-29 (P28-28 F-4): the mirror's own failure counter. Non-zero means an
+	// identity ban armed with no address entry, so Accept() is blind for that
+	// source — the operator-visible half of a defect that used to be silent.
+	snapshot["admission_mirror_skipped_total"] = s.admission.mirrorSkipped.Load()
 	snapshot["rate_per_sec"] = s.admission.cfg.RatePerSec
 	snapshot["burst"] = s.admission.cfg.Burst
 	snapshot["ban_after"] = s.admission.cfg.BanAfter
