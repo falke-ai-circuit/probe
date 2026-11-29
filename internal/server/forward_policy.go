@@ -461,6 +461,12 @@ func (s *Server) forwardArrival(agentID string, chain Chain, deliver func([]byte
 //     It must be taken because the deliver closure for this arrival can
 //     already have written a frame on the same socket inside ForwardAgent's
 //     write-failure window.
+//
+// P28-13: passing the armed mutex here is independent of whether the arrival
+// may delete its map entry. A delete is licensed only while no live connection
+// has since registered under the id (server_ws.go refusal branch); the mutex a
+// refused arrival still holds is always the right one to write under, because
+// every writer for that socket resolved the same entry at arm time.
 func writeForwardRefusal(conn *websocket.Conn, mu *sync.Mutex, code string, err error) {
 	if conn == nil {
 		return

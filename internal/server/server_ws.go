@@ -66,11 +66,15 @@ func (s *Server) writeAgentFrameLocked(agentID string, conn Conn, msgType int, p
 // callers different mutexes for one socket — the unlocked-writer race under
 // another name.
 //
-// created is the ownership claim, and it is the only thing that licenses a
-// delete. An entry that pre-existed belongs to a connection already registered
-// under this id (a reconnect, a duplicate name, a lingering half-open socket);
-// removing it would leave that live socket with no serialisation at all, so the
-// caller must not delete on created == false (P28-11 B1).
+// created reports whether THIS call created the entry. It is NOT an ownership
+// claim at delete time: forwardArrival can park for as long as the uplink takes,
+// and a second arrival of the same id inside that window keeps the entry this
+// call created, registering and then owning it. The enforced invariant is that
+// a delete is licensed only while no live connection has since registered under
+// the id — and only for the entry this arrival created (P28-13); the refusal
+// branch checks both under s.mu. Deleting an entry a live socket still answers
+// to leaves that socket with no serialisation at all, so a caller must never
+// delete on created alone (P28-11 B1, P28-13).
 func (s *Server) connWriteLock(agentID string) (mu *sync.Mutex, created bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -321,14 +325,21 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		_ = conn.WriteMessage(websocket.TextMessage, p)
 	}, firstDataRaw)
 	if ferr != nil {
-		// Nothing registered by THIS arrival. Delete the mutex only when this
-		// arrival created it: connWriteLock returns an existing entry when a
-		// live connection already answers to this id, and that entry is the
-		// live socket's only serialisation — deleting it leaves the pong path
-		// and writeToAgentLocked writing bare on one socket (P28-11 B1).
+		// Nothing registered by THIS arrival. A delete is licensed only while
+		// no live connection has since registered under the id: forwardArrival
+		// can park for as long as the uplink takes, and a second arrival of the
+		// same id inside that window keeps the entry connWriteLock handed out.
+		// `muCreated` is a fact about creation, not ownership — deleting on it
+		// alone strips the mutex of the connection that now owns it, leaving
+		// its pong path and writeToAgentLocked writing bare on one socket
+		// (P28-13, reproduced by TestP2813_*). The identity check on the entry
+		// keeps this branch from deleting a mutex that is no longer the one this
+		// arrival created.
 		if muCreated {
 			s.mu.Lock()
-			delete(s.connWriteMu, agentID)
+			if s.conns[agentID] == nil && s.connWriteMu[agentID] == writeMu {
+				delete(s.connWriteMu, agentID)
+			}
 			s.mu.Unlock()
 		}
 		code, _ := isForwardRefusal(ferr)
@@ -354,7 +365,9 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.conns[agentID] = conn
 		if s.connWriteMu[agentID] == nil {
-			s.connWriteMu[agentID] = &sync.Mutex{}
+			// P28-13: publish the mutex THIS arrival armed, never a second one
+			// (see the direct-registration site below).
+			s.connWriteMu[agentID] = writeMu
 		}
 		s.mu.Unlock()
 		s.noteForwardLink(agentID, link)
@@ -375,7 +388,13 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.conns[agentID] = conn
 	if s.connWriteMu[agentID] == nil {
-		s.connWriteMu[agentID] = &sync.Mutex{}
+		// P28-13: publish the mutex THIS arrival armed rather than minting a
+		// second one. A refused peer arrival can legitimately delete the entry
+		// while this arrival was parked in forwardArrival; the deliver closure
+		// already captured writeMu, so registration has to install that same
+		// instance or the socket ends up with two mutexes and one of them
+		// unreachable from the pong path.
+		s.connWriteMu[agentID] = writeMu
 	}
 	s.mu.Unlock()
 
