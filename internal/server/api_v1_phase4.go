@@ -2,8 +2,8 @@ package server
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -108,31 +108,21 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 	}
 	s.relayMu.RUnlock()
 
-	type TopologyNode struct {
-		ID            string         `json:"id"`
-		Type          string         `json:"type"` // "server", "relay", "agent"
-		Name          string         `json:"name"`
-		Version       string         `json:"version,omitempty"`
-		Modes         string         `json:"modes,omitempty"`
-		Relayed       bool           `json:"relayed,omitempty"`
-		Via           string         `json:"via,omitempty"` // P21-04: relay id for a mirrored agent
-		Active        bool           `json:"active"`
-		ForwardPolicy string         `json:"forward_policy,omitempty"` // Step 11: "relay" or "local"
-		Children      []TopologyNode `json:"children,omitempty"`
-	}
-
-	type TopologyEdge struct {
-		From string `json:"from"`
-		To   string `json:"to"`
-		Type string `json:"type"` // "direct", "relay", "relayed", "uplink"
-		// P21-03: the uplink edge is stateful. A down uplink stays present
-		// with a named reason and the last known peer — a failure that
-		// renders as "nothing here" is the defect this fixes.
-		State       string        `json:"state,omitempty"`
-		StateReason string        `json:"state_reason,omitempty"`
-		ConnectedAt string        `json:"connected_at,omitempty"`
-		Peer        *peerIdentity `json:"peer,omitempty"`
-	}
+	// Deterministic order (P30-01), and the order carries a decision: a
+	// forwarder link names itself "fwd-<chain id>" while a peer registers
+	// under its operator-facing id, so non-forwarder ids sort FIRST. The
+	// first registration of a machine becomes its canonical node, which is
+	// exactly the preference the brief names — the stable operator-facing id
+	// keeps the node and the forwarder id becomes its alias. Without this,
+	// "fwd-…" sorts before "radxa-e54c" by plain lexical order and the
+	// container id would win the node the operator reads.
+	sort.Slice(relays, func(i, j int) bool {
+		fi, fj := isForwarderStyleID(relays[i].relayID), isForwarderStyleID(relays[j].relayID)
+		if fi != fj {
+			return !fi
+		}
+		return relays[i].relayID < relays[j].relayID
+	})
 
 	// Get all agents from registry
 	agents := s.registry.ListAgents()
@@ -150,55 +140,73 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 		Version: s.version,
 	})
 
-	// Relay nodes + their agents
+	// Relay nodes + their agents.
+	//
+	// P30-01: this loop used to emit one node per relay session map entry,
+	// which is how one machine produced two nodes — the peer registration
+	// (`radxa-e54c`) and the forwarder link (`fwd-server-…`) are two
+	// sessions. Each session now goes through identityFor, which either
+	// folds it into an existing node as an alias (only on a proof, see
+	// topology_identity.go) or gives it its own node.
+	nodeIndex := make(map[string]int, len(relays))
 	for _, rs := range relays {
-		relayNode := TopologyNode{
-			ID:     rs.relayID,
-			Type:   "relay",
-			Name:   rs.relayID,
-			Active: true, // relay is connected if session exists
-		}
-		if rs.metadata != nil {
-			relayNode.Modes = fmt.Sprintf("listen=%s", rs.metadata.ListenAddr)
-		}
+		relayNode, children, mergeInto, confidence := s.relayNodeFor(rs, nodes)
 
-		// Find agents behind this relay
-		rs.channelsMu.RLock()
-		for _, vc := range rs.channels {
-			if vc.agentID != "" {
-				// Find agent info from registry
-				agentRecord, err := s.registry.GetHealth(vc.agentID)
-				agentNode := TopologyNode{
-					ID:      vc.agentID,
-					Type:    "agent",
-					Name:    vc.agentID,
-					Relayed: true,
-					// P23-09: provenance from the node's own fields. The
-					// channel's session IS the relay that carries it, so
-					// this is read from the transport, not parsed out of
-					// the id and not filled from the server's own name.
-					Via:    rs.relayID,
-					Active: true, // relayed agent is active if it has a channel
+		if mergeInto >= 0 {
+			// Proven same machine: the alias is recorded on the canonical
+			// node and this session contributes its children there. No
+			// second node, no second server→relay edge.
+			canonicalID := nodes[mergeInto].ID
+			nodes[mergeInto].Aliases = sortUnique(append(nodes[mergeInto].Aliases, relayNode.ID))
+			nodes[mergeInto].Aliases = sortUnique(append(nodes[mergeInto].Aliases, relayNode.Aliases...))
+			// The proof is authoritative and REPLACES an earlier default:
+			// the canonical node was created as IdentityUnknown before this
+			// session proved the two ids are one box, so an "only if empty"
+			// guard would keep publishing "unknown" forever.
+			nodes[mergeInto].IdentityConfidence = confidence
+			// Children built above name this session's own id in `via`. Once
+			// the session is an alias, every child must name the canonical
+			// node instead — otherwise `via` points at an id that is not a
+			// node, which is exactly the dangling reference acceptance C
+			// forbids (and what Network.tsx would render as a missing parent).
+			for i := range children {
+				if children[i].Via == relayNode.ID {
+					children[i].Via = canonicalID
 				}
-				if err == nil {
-					agentNode.Version = agentRecord.Version
-				}
-				relayNode.Children = append(relayNode.Children, agentNode)
 			}
+			nodes[mergeInto].Children = append(nodes[mergeInto].Children, children...)
+			continue
 		}
-		rs.channelsMu.RUnlock()
 
+		relayNode.Children = children
+		nodeIndex[rs.relayID] = len(nodes)
 		nodes = append(nodes, relayNode)
 		edges = append(edges, TopologyEdge{
 			From: "server",
-			To:   rs.relayID,
+			To:   relayNode.ID,
 			Type: "relay",
 		})
+	}
 
-		// Add edges for relayed agents
-		for _, child := range relayNode.Children {
+	// Add edges for relayed agents. This runs after every node exists so an
+	// edge can name the canonical parent of a merged node rather than the
+	// alias id (acceptance C: no edge names a node that is not in `nodes`).
+	aliasParent := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		for _, a := range n.Aliases {
+			aliasParent[a] = n.ID
+		}
+	}
+	for i := range nodes {
+		for _, child := range nodes[i].Children {
+			parent := nodes[i].ID
+			if child.Via != "" {
+				if canon, ok := aliasParent[child.Via]; ok {
+					parent = canon
+				}
+			}
 			edges = append(edges, TopologyEdge{
-				From: rs.relayID,
+				From: parent,
 				To:   child.ID,
 				Type: "relayed",
 			})

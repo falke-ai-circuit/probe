@@ -25,6 +25,17 @@ type relayMetadata struct {
 	// P21-04: the forwarding chain this relay's clients arrived through. The
 	// receiving server refuses a registration whose chain already names it.
 	Chain Chain `json:"chain,omitempty"`
+	// P30-01: the peer's declaration of its own identity, so a machine that
+	// reaches this server twice (as a peer and as a forwarder link) can be
+	// folded into one node — but only on this explicit claim, never on a
+	// naming or timing coincidence. ServerID names the server it IS; HostID
+	// names the machine it runs on. Both empty = no claim = no merge.
+	//
+	// The advertisement itself does NOT live here: it arrives later, on the
+	// read loop, and is kept on the session under its own lock
+	// (relaySession.advertised).
+	ServerID string `json:"server_id,omitempty"`
+	HostID   string `json:"host_id,omitempty"`
 }
 
 // relaySession represents a connected relay and its virtual channels.
@@ -56,6 +67,16 @@ type relaySession struct {
 	// whether a relay re-formed or is a different node.
 	tokenFP   string
 	startedAt string
+	// P30-01: what this peer last advertised about its own directly
+	// connected agents, and a lock of its own. metadata is written by the
+	// registration goroutine before the read loop starts, but an
+	// advertised_children frame arrives LATER, on the read loop — so it
+	// cannot borrow metadata's implicit single-writer ordering. advMu makes
+	// the topology read race-free against that frame.
+	advMu      sync.RWMutex
+	advertised []AdvertisedChild
+	advSeen    bool
+	advHostID  string
 	// P21-08: the durable per-link counter record for this relay id. It is
 	// looked up from the server's store, not created here, so a reconnect
 	// inherits the counts of the session it replaced.
@@ -574,6 +595,38 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 		session.channels[ctrl.ChannelID] = vc
 		session.channelsMu.Unlock()
 		log.Printf("[server] relay %s: channel %d opened", session.relayID, ctrl.ChannelID)
+
+	case "advertised_children":
+		// P30-01 B: the peer reports the agents directly connected to
+		// ITSELF. This is the only way a client the peer keeps local
+		// (policy `local`) becomes visible upstream at all — such a client
+		// never opens a channel here, so without this frame the operator
+		// sees a server with no clients and concludes it advertises
+		// nothing.
+		//
+		// Tolerated absence is the point of the empty case, not an error: a
+		// peer that advertises zero children is a valid claim and must
+		// render as children: [] rather than fail the endpoint (acceptance
+		// C). A peer too old to send this frame never reaches here at all,
+		// and topology reports `advertises` absent for it.
+		var adv struct {
+			Type     string            `json:"type"`
+			ServerID string            `json:"server_id"`
+			HostID   string            `json:"host_id"`
+			Children []AdvertisedChild `json:"children"`
+		}
+		if err := json.Unmarshal(payload, &adv); err != nil {
+			log.Printf("[server] relay %s: advertised_children parse error: %v", session.relayID, err)
+			return
+		}
+		if len(adv.Children) > maxAdvertisedChildren {
+			log.Printf("[server] relay %s: advertised_children refused: %d entries exceeds limit %d",
+				session.relayID, len(adv.Children), maxAdvertisedChildren)
+			return
+		}
+		session.setAdvertisement(adv.Children, adv.HostID)
+		log.Printf("[server] relay %s: advertised %d directly connected agents",
+			session.relayID, len(adv.Children))
 
 	case "channel_close":
 		session.channelsMu.Lock()

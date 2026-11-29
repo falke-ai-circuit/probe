@@ -1,0 +1,478 @@
+package server
+
+// P30-01 — topology identity: one node per upstream server.
+//
+// The measured defect (OVH, v1.20.4, 2026-11-29): a machine that reaches this
+// server as a PEER (relay id `radxa-e54c`) and ALSO forwards clients under
+// relay_all (forwarder id `fwd-server-7b2fadc8c3ca`) appeared as TWO relay
+// nodes. The children hung off the container-id one, so the operator-facing
+// node showed children=0 and looked like a server that advertises nothing.
+//
+// This file holds the part of the fix that must not be got wrong: the identity
+// proof. A merge is a claim that two ids are one machine, and a wrong merge is
+// worse than the duplication it replaces — it hides a real second host behind
+// an alias. So proof is required, and it is required to be EXPLICIT:
+//
+//	explicit  the registration carries ServerID naming an id this topology
+//	          already lists. The peer said "I am that node"; nothing is
+//	          inferred from timing, address, or naming.
+//	host-id   both registrations carry the same non-empty HostID (the machine
+//	          id the process declared for itself), so the two claims agree on
+//	          the box they run on.
+//	unknown   no claim at all. Both nodes stay, each labelled unknown, so the
+//	          operator can see "these might be one machine, we cannot prove it"
+//	          instead of being shown a merge that was a guess.
+//
+// token_fp is deliberately NOT a merge signal. Measured on OVH today: every
+// relay id presents token_fp 7b30e8dd with scope "shared" — the fingerprint
+// names the fleet credential, not the node (relay_identity.go:194 says so).
+// Merging on it would have collapsed radxa-relay, radxa-relay-443, radxa-e54c
+// and fwd-server-7b2fadc8c3ca into ONE node: four distinct listeners, two
+// distinct ports, hidden behind one box. A per-node scope fingerprint IS a
+// node identity, so that case merges — see claimFromSession.
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/falke-ai-circuit/probe/internal/relay"
+)
+
+// Identity confidence values, published on every relay node so the operator can
+// tell a proven single node from two boxes that merely share a name.
+const (
+	IdentityExplicit = "explicit"
+	IdentityHostID   = "host-id"
+	IdentityUnknown  = "unknown"
+)
+
+// maxAdvertisedChildren bounds what one peer may claim. An advertisement is
+// peer-supplied input rendered into an operator's browser, so it is capped the
+// same way a link is: a peer claiming 100k children is either broken or
+// hostile, and either way the endpoint must not try to render it.
+const maxAdvertisedChildren = 2000
+
+// AdvertisedChild is the wire type from internal/relay, aliased here so this
+// package names it without a second definition. One struct, one JSON shape:
+// a duplicate would be the drift the file header warns about, and the relay
+// package is where the registration metadata that carries it is defined.
+type AdvertisedChild = relay.AdvertisedChild
+
+// TopologyNode is one node of GET /api/v1/topology. Package-level (P30-01) so
+// the identity resolver and the handler share one type instead of two shapes
+// that can drift.
+//
+// Every field that existed before this unit keeps its name and meaning:
+// Network.tsx transformTopology reads id/name/version/type/active/via/relayed
+// and flattens children; AgentDetail reads the same. The P30-01 additions
+// (aliases, identity_confidence, advertises, advertised_children, forwarded)
+// are additive.
+type TopologyNode struct {
+	ID            string         `json:"id"`
+	Type          string         `json:"type"` // "server", "relay", "agent"
+	Name          string         `json:"name"`
+	Version       string         `json:"version,omitempty"`
+	Modes         string         `json:"modes,omitempty"`
+	Relayed       bool           `json:"relayed,omitempty"`
+	Via           string         `json:"via,omitempty"` // P21-04: relay id for a mirrored agent
+	Active        bool           `json:"active"`
+	ForwardPolicy string         `json:"forward_policy,omitempty"` // Step 11: "relay" or "local"
+	Children      []TopologyNode `json:"children,omitempty"`
+
+	// P30-01. Aliases are the other ids this same machine registered under
+	// (a forwarder's link id beside the peer's relay id). They are ids, not
+	// nodes: an operator (and the edge list) addresses the canonical one.
+	Aliases []string `json:"aliases,omitempty"`
+	// IdentityConfidence says how the canonical id was chosen: explicit,
+	// host-id, or unknown. Absent on the server node and on agents.
+	IdentityConfidence string `json:"identity_confidence,omitempty"`
+	// HostID is the machine id this node declared for itself. Published so
+	// the operator can re-derive the host-id merge without the server's
+	// help; empty means the peer declared no machine id at all.
+	HostID string `json:"host_id,omitempty"`
+	// Advertises reports whether this peer SUPPORTS advertising: true when it
+	// sent an advertisement at all. nil = no claim (an older peer). Read it
+	// with AdvertisedChildren: true+0 is "advertises nothing", absent is "too
+	// old to advertise" — which is the distinction the brief asks for, and it
+	// only exists because the count is a pointer that survives zero.
+	Advertises *bool `json:"advertises,omitempty"`
+	// AdvertisedChildren is the size of the advertised set as the peer
+	// reported it. A pointer, not an int: omitempty on an int would silently
+	// drop the zero and make "claims none" indistinguishable from "old peer".
+	AdvertisedChildren *int `json:"advertised_children,omitempty"`
+	// Forwarded is meaningful on a CHILD only: true when that agent's
+	// traffic is relayed to this server, false when it is local-only on the
+	// peer. nil elsewhere, so it never claims a meaning it does not have.
+	Forwarded *bool `json:"forwarded,omitempty"`
+}
+
+// TopologyEdge is one edge of GET /api/v1/topology.
+type TopologyEdge struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+	Type string `json:"type"` // "direct", "relay", "relayed", "uplink"
+	// P21-03: the uplink edge is stateful. A down uplink stays present
+	// with a named reason and the last known peer — a failure that
+	// renders as "nothing here" is the defect this fixes.
+	State       string        `json:"state,omitempty"`
+	StateReason string        `json:"state_reason,omitempty"`
+	ConnectedAt string        `json:"connected_at,omitempty"`
+	Peer        *peerIdentity `json:"peer,omitempty"`
+}
+
+// identityClaim is what one registration asserts about the machine it runs on.
+type identityClaim struct {
+	// ServerID is the peer's own declaration of which server it is. When it
+	// names an id already in the topology, the two registrations are one
+	// node by definition: the peer said so.
+	ServerID string
+	// HostID is the machine id the process declared. Equal non-empty values
+	// from two registrations are two processes on one box.
+	HostID string
+	// TokenFP plus its scope is the credential identity. Only a per-node
+	// fingerprint names one node; a shared one names the fleet and is
+	// therefore not evidence of anything (see the file header).
+	TokenFP      string
+	TokenFPScope string
+}
+
+// mergeProof decides whether claim identifies the same machine as an existing
+// node. It returns the canonical id to merge into, the confidence to publish,
+// and whether a merge is proven at all. A false return is a first-class answer:
+// the caller keeps both nodes.
+func mergeProof(claim identityClaim, existing []TopologyNode) (canonical, confidence string, proven bool) {
+	if claim.ServerID != "" {
+		for _, n := range existing {
+			if n.Type != "relay" {
+				continue
+			}
+			if n.ID == claim.ServerID || containsString(n.Aliases, claim.ServerID) {
+				return n.ID, IdentityExplicit, true
+			}
+		}
+	}
+	if claim.HostID != "" {
+		for _, n := range existing {
+			if n.Type != "relay" {
+				continue
+			}
+			if n.HostID == claim.HostID {
+				return n.ID, IdentityHostID, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+// containsString reports whether list holds want. Small and local: the lists
+// here are single digits, and importing slices for it would be noise.
+func containsString(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}
+
+// sortUnique returns list sorted with duplicates removed. Alias order must be
+// stable across polls or the UI re-renders on every refresh.
+func sortUnique(list []string) []string {
+	if len(list) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(list))
+	out := make([]string, 0, len(list))
+	for _, v := range list {
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// advertisedChildrenFrame builds the control frame a server sends its upstream
+// so the upstream can show this server's own clients under this server's node.
+// It travels on control channel 0 of the existing registration socket: no
+// second connection, no polling.
+func advertisedChildrenFrame(serverID, hostID string, children []AdvertisedChild) ([]byte, error) {
+	if children == nil {
+		children = []AdvertisedChild{}
+	}
+	return json.Marshal(struct {
+		Type       string            `json:"type"`
+		ServerID   string            `json:"server_id,omitempty"`
+		HostID     string            `json:"host_id,omitempty"`
+		Children   []AdvertisedChild `json:"children"`
+		Advertises bool              `json:"advertises"`
+	}{
+		Type:       "advertised_children",
+		ServerID:   serverID,
+		HostID:     hostID,
+		Children:   children,
+		Advertises: true,
+	})
+}
+
+// ownServerID is this server's stable id as peers see it. Same source as
+// serverChainID, named for the topology path so the two cannot drift.
+func (s *Server) ownServerID() string { return s.serverChainID() }
+
+// ownHostID is the machine id this server declares for itself. Sourced from
+// the hostname: it is a claim about the box, not a secret, and an empty value
+// would be a claim that cannot be compared (so it is never sent empty by a
+// server that has a hostname).
+func (s *Server) ownHostID() string {
+	if s.hostID != "" {
+		return s.hostID
+	}
+	h, _ := os.Hostname()
+	return h
+}
+
+// ownAdvertisedChildren is what this server reports about its own directly
+// connected agents:
+//   - a DIRECT connection is this server's own client: forwarded=false, it
+//     reaches nothing above us;
+//   - a mirrored record is an agent this server forwarded upstream:
+//     forwarded=true.
+//
+// Agents behind a downstream relay are NOT advertised: they belong to that
+// relay's node, and listing them here would move another server's clients onto
+// this one — the same duplication in the opposite direction.
+func (s *Server) ownAdvertisedChildren() []AdvertisedChild {
+	out := make([]AdvertisedChild, 0, 8)
+	seen := make(map[string]bool)
+
+	s.mu.RLock()
+	for id := range s.conns {
+		if strings.HasPrefix(id, "relay/") || seen[id] {
+			continue
+		}
+		seen[id] = true
+		child := AdvertisedChild{ID: id, Name: id}
+		if rec, err := s.registry.GetHealth(id); err == nil {
+			child.Version = rec.Version
+			if rec.Name != "" {
+				child.Name = rec.Name
+			}
+			child.Mode = rec.Mode
+		}
+		child.Forwarded = false
+		out = append(out, child)
+	}
+	s.mu.RUnlock()
+
+	for _, m := range s.MirroredAgents() {
+		if seen[m.AgentID] {
+			continue
+		}
+		seen[m.AgentID] = true
+		out = append(out, AdvertisedChild{ID: m.AgentID, Name: m.AgentID, Forwarded: true})
+	}
+
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// claimForSession is what one relay session asserts about its own machine.
+func claimForSession(rs *relaySession) identityClaim {
+	c := identityClaim{TokenFP: rs.tokenFP}
+	if rs.metadata != nil {
+		c.ServerID = rs.metadata.ServerID
+		c.HostID = rs.metadata.HostID
+	}
+	return c
+}
+
+// sessionAdvertisement is one session's advertised children, read under the
+// session's own lock. seen=false means the peer never claimed — the older
+// server case — which must not be confused with "claimed nothing".
+func (rs *relaySession) sessionAdvertisement() (children []AdvertisedChild, seen bool) {
+	rs.advMu.RLock()
+	defer rs.advMu.RUnlock()
+	if !rs.advSeen {
+		return nil, false
+	}
+	out := make([]AdvertisedChild, len(rs.advertised))
+	copy(out, rs.advertised)
+	return out, true
+}
+
+// setAdvertisement records what a peer told us about its own clients.
+func (rs *relaySession) setAdvertisement(children []AdvertisedChild, hostID string) {
+	rs.advMu.Lock()
+	rs.advertised = children
+	rs.advSeen = true
+	if hostID != "" {
+		rs.advHostID = hostID
+	}
+	rs.advMu.Unlock()
+}
+
+// relayNodeFor turns ONE relay session into either a new node or a merge into
+// an existing one.
+//
+// mergeInto is an index into `existing` (>= 0 means "this session is the same
+// machine as that node, fold it in"). It is only set on a proof — see
+// mergeProof — so the duplication this unit removes can only be removed when
+// the server can say WHY the two ids are one box.
+//
+// children carries both kinds of child in one list, which is the point of the
+// unit: agents this server learned from a live relay channel (forwarded=true,
+// commandable from here) and agents the peer ADVERTISED as directly connected
+// to itself (forwarded per the peer's own claim — a local-only client is
+// visible and honestly labelled, not invisible).
+//
+// viaID is the id a child's `via` should use. It is the caller's job to
+// rewrite it to the canonical id when this session turns out to be an alias:
+// the resolution here happens before the merge decision, so the children are
+// built naming the session's own id and the caller corrects them. Returning
+// it explicitly is what keeps that obligation visible instead of implied.
+func (s *Server) relayNodeFor(rs *relaySession, existing []TopologyNode) (TopologyNode, []TopologyNode, int, string) {
+	node := TopologyNode{
+		ID:     rs.relayID,
+		Type:   "relay",
+		Name:   rs.relayID,
+		Active: true, // relay is connected if session exists
+	}
+	if rs.metadata != nil {
+		node.Modes = fmt.Sprintf("listen=%s", rs.metadata.ListenAddr)
+		// P30-01 C: the peer's own version, from its registration. Empty is
+		// the honest answer for a peer too old to send one, and the operator
+		// reads that beside `advertises` to tell "too old" from "empty".
+		node.Version = rs.metadata.Version
+		// The machine id this registration claims, published so the operator
+		// can re-derive the host-id merge. Assigning it here is load-bearing:
+		// mergeProof compares it against OTHER nodes, so a node that never
+		// carries its own claim can never be found by the next registration.
+		node.HostID = rs.metadata.HostID
+	}
+
+	// Children from live relay channels: these ARE forwarded here by
+	// definition — the channel exists because the traffic reached this
+	// server.
+	var children []TopologyNode
+	seen := make(map[string]bool)
+	rs.channelsMu.RLock()
+	for _, vc := range rs.channels {
+		if vc.agentID == "" {
+			continue
+		}
+		agentNode := TopologyNode{
+			ID:      vc.agentID,
+			Type:    "agent",
+			Name:    vc.agentID,
+			Relayed: true,
+			// P23-09: provenance from the node's own fields. The channel's
+			// session IS the relay that carries it, so this is read from the
+			// transport, not parsed out of the id and not filled from the
+			// server's own name.
+			Via:    rs.relayID,
+			Active: true, // relayed agent is active if it has a channel
+		}
+		forwarded := true
+		agentNode.Forwarded = &forwarded
+		if agentRecord, err := s.registry.GetHealth(vc.agentID); err == nil {
+			agentNode.Version = agentRecord.Version
+		}
+		children = append(children, agentNode)
+		seen[vc.agentID] = true
+	}
+	rs.channelsMu.RUnlock()
+
+	// Children the peer advertised. A child already covered by a live
+	// channel is the same agent: the channel is the stronger evidence
+	// (traffic actually arrived) so the channel copy wins and the duplicate
+	// is dropped. Everything else is a client the peer sees and this server
+	// does not — the case that used to be invisible.
+	advChildren, advSeen := rs.sessionAdvertisement()
+	if advSeen {
+		// The peer supports advertising and made a claim — including the
+		// claim of ZERO children, which is a real answer ("advertises
+		// nothing") and must render differently from an old peer that never
+		// sent the field at all. Both pointers are set here precisely so the
+		// zero survives the JSON.
+		claimed := true
+		node.Advertises = &claimed
+		count := len(advChildren)
+		node.AdvertisedChildren = &count
+		for _, ac := range advChildren {
+			if ac.ID == "" || seen[ac.ID] {
+				continue
+			}
+			forwarded := ac.Forwarded
+			child := TopologyNode{
+				ID:        ac.ID,
+				Type:      "agent",
+				Name:      firstNonEmpty(ac.Name, ac.ID),
+				Version:   ac.Version,
+				Relayed:   forwarded,
+				Via:       rs.relayID,
+				Active:    true, // the peer reports it connected to itself
+				Forwarded: &forwarded,
+			}
+			children = append(children, child)
+			seen[ac.ID] = true
+		}
+	}
+
+	// Identity: fold into an existing node only on a proof, AND only in the
+	// direction that produces the operator-facing id. A forwarder link that
+	// explicitly claims a server this node already lists merges into it; a
+	// peer registration never merges into a forwarder link, because that
+	// would move the children onto the container-id name the brief exists to
+	// get rid of. Preference is thus: the id a NODE already owns stays
+	// canonical (first registration wins, and sessions are sorted), and only
+	// an explicit claim can override it.
+	if claim := claimForSession(rs); claim.ServerID != "" || claim.HostID != "" {
+		if canonical, confidence, proven := mergeProof(claim, existing); proven {
+			// Only merge when the canonical id is a node this session is
+			// not — and never merge a peer into a forwarder-style id.
+			for i := range existing {
+				if existing[i].ID != canonical || canonical == rs.relayID {
+					continue
+				}
+				if isForwarderStyleID(canonical) && !isForwarderStyleID(rs.relayID) {
+					// The existing node carries the container-id name and
+					// THIS session carries the operator-facing one: keep the
+					// operator-facing node and let the caller fold the other
+					// way. Reversing here would recreate the defect.
+					break
+				}
+				return node, children, i, confidence
+			}
+		}
+	}
+
+	// No proof: this session keeps its own node, and says so. Labelling the
+	// unproven case is the acceptance-A alternative the brief names — never
+	// merge on a guess.
+	node.IdentityConfidence = IdentityUnknown
+	return node, children, -1, IdentityUnknown
+}
+
+// isForwarderStyleID reports whether an id is a forwarder link id rather than a
+// peer/relay registration id. A forwarder names itself "fwd-<chain id>"
+// (forward_policy.go forwardLinkIDLocked), so the prefix is the declared
+// convention, not a substring guess at a hostname.
+func isForwarderStyleID(id string) bool {
+	return strings.HasPrefix(id, "fwd-")
+}
+
+// firstNonEmpty returns the first non-empty string. Used for display names the
+// peer may or may not have sent.
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}

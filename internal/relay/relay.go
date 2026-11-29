@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,62 @@ import (
 	"github.com/falke-ai-circuit/probe/internal/protocol"
 	"github.com/falke-ai-circuit/probe/internal/version"
 )
+
+// advertisedSnapshot is what this relay reports to its upstream about its own
+// downstream agents, read at registration time.
+//
+// A channel is a client connected to THIS relay. It is advertised as
+// forwarded=false: from the relay's own view the client is attached here, and
+// whether traffic travels further upstream is the server's forward-policy
+// decision, not something the relay can assert. The server labels anything it
+// actually sees on a live channel itself, so this stays a claim about
+// attachment rather than a claim about routing.
+//
+// Virtual channels (nested relays) are excluded: those agents belong to the
+// nested relay's node, and advertising them here would duplicate another
+// server's clients onto this one.
+func (r *Relay) advertisedSnapshot() []AdvertisedChild {
+	all := r.channels.All()
+	out := make([]AdvertisedChild, 0, len(all))
+	for _, ch := range all {
+		if ch == nil || ch.NestedWrite != nil {
+			continue
+		}
+		id := ""
+		name := ""
+		// The agent's id comes from its own registration frame, which the
+		// relay read before allocating the channel.
+		if len(ch.FirstFrame) > 0 {
+			var env struct {
+				AgentID string `json:"agent_id"`
+				Agent   struct {
+					ID   string `json:"id"`
+					Name string `json:"name"`
+				} `json:"agent"`
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(ch.FirstFrame, &env) == nil {
+				id = firstNonEmpty(env.AgentID, env.Agent.ID)
+				name = firstNonEmpty(env.Agent.Name, env.Name)
+			}
+		}
+		if id == "" {
+			continue
+		}
+		out = append(out, AdvertisedChild{ID: id, Name: firstNonEmpty(name, id), Forwarded: false})
+	}
+	return out
+}
+
+// firstNonEmpty returns the first non-empty string.
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
 
 // Config holds relay configuration.
 type Config struct {
@@ -305,6 +362,11 @@ func (r *Relay) adoptUpstream(idx int, conn *websocket.Conn) error {
 
 	// Send relay registration as first message (binary, channelID=0)
 	// with metadata for topology awareness (Phase 4).
+	// P30-01: this relay declares the machine it runs on, so an upstream that
+	// already lists this host under another id (a peer registration) can
+	// prove the two are one box instead of drawing it twice. Hostname is the
+	// honest source: it is a claim about the box, not a fleet credential.
+	hostID, _ := os.Hostname()
 	reg := ControlMessage{
 		Type:    "relay_register",
 		RelayID: relayID,
@@ -314,6 +376,12 @@ func (r *Relay) adoptUpstream(idx int, conn *websocket.Conn) error {
 			MaxAgents:  r.cfg.MaxAgents,
 			Upstream:   r.candidates[idx].url,
 			Version:    version.Wire(),
+			HostID:     hostID,
+			// P30-01 B: what this relay has directly connected, at
+			// registration. The server treats this as a claim by the peer
+			// about its own clients — including clients it keeps local,
+			// which would otherwise be invisible upstream.
+			Advertised: r.advertisedSnapshot(),
 		},
 	}
 	frame, err := MakeControlFrame(r.magic, reg)

@@ -206,6 +206,11 @@ type Server struct {
 	advertisedAddr string
 	serverID       string
 	serverName     string
+	// P30-01: the machine id this server declares to peers, compared against
+	// a peer's declared HostID to prove two registrations are one box. Empty
+	// falls back to the hostname (ownHostID) — a claim that can be compared
+	// beats no claim at all.
+	hostID string
 
 	// Phase 4 Step 11: forward policy — server-as-relay selective forwarding.
 	// When this server is also running relay mode, agents with policy "relay"

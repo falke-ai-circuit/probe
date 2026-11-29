@@ -38,6 +38,26 @@ type ControlMessage struct {
 }
 
 // RelayMetadata carries relay topology information to the server.
+// AdvertisedChild is one agent a relay reports as directly connected to
+// itself. Defined here (not in internal/server) because RelayMetadata is a wire
+// type and internal/relay may not import internal/server — the only other
+// option is a duplicate struct in two packages, which is how two shapes drift
+// apart on the wire.
+//
+// Forwarded says whether that agent's traffic reaches this server (true, so it
+// is commandable from here) or is local-only to the relay (false: visible to
+// the operator, not commandable from here).
+type AdvertisedChild struct {
+	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
+	Version   string `json:"version,omitempty"`
+	Mode      string `json:"mode,omitempty"`
+	Forwarded bool   `json:"forwarded"`
+}
+
+// RelayMetadata is what a relay declares at registration. Defined here rather
+// than in relay.go so the wire shape can be read by both the relay and the
+// server without either owning it.
 type RelayMetadata struct {
 	ListenAddr string `json:"listen_addr,omitempty"`
 	MaxAgents  int    `json:"max_agents,omitempty"`
@@ -46,6 +66,16 @@ type RelayMetadata struct {
 	// P17-02: the relay's own build version, stamped at registration. Empty on
 	// pre-extension relays (honest absence, never defaulted).
 	Version string `json:"version,omitempty"`
+	// P30-01: what this registration claims about the machine it runs on.
+	// The relay reports the host it runs on, so a forwarder link from the
+	// SAME box can be proven to be that box rather than a second host.
+	// Absent on older relays — absence is "no claim", never a merge.
+	HostID string `json:"host_id,omitempty"`
+	// Advertised is this relay's own directly connected agents, so the
+	// upstream can render them under this relay's node instead of showing
+	// an empty box. nil = no claim (pre-P30-01 relay); empty slice = a
+	// claim of zero, which is a different and valid answer.
+	Advertised []AdvertisedChild `json:"advertised_children,omitempty"`
 }
 
 // Frame parses a relay framing header from a byte slice.
