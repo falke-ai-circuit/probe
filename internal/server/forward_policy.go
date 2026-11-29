@@ -379,6 +379,9 @@ func (s *Server) uplinkForward() *UplinkForwarder {
 	defer s.forwardMu.Unlock()
 	if s.forwarder == nil && s.forwardURL != "" {
 		nf := NewUplinkForwarder(s.forwardURL, s.forwardToken, s.forwardLinkIDLocked())
+		// P30-01: declare this box so the upstream can fold this forwarder
+		// link into the peer node it already lists for the same machine.
+		nf.SetHostID(s.ownHostID())
 		nf.SetLossCallback(func() { s.setMirrorUpstreamLive(nf.LinkID(), false) })
 		s.forwarder = nf
 	}

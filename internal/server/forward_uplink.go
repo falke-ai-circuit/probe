@@ -44,6 +44,11 @@ type ForwardMetadata struct {
 	MaxAgents  int    `json:"max_agents,omitempty"`
 	Upstream   string `json:"upstream,omitempty"`
 	Chain      Chain  `json:"chain,omitempty"`
+	// P30-01: the machine this forwarder runs on. Without it the upstream
+	// cannot prove that this link and the peer registration from the same box
+	// are one node, and the defect P30-01 exists to remove comes straight
+	// back — the forwarder link is exactly the second identity.
+	HostID string `json:"host_id,omitempty"`
 }
 
 // UplinkForwarder carries agents to one upstream server over one socket.
@@ -53,6 +58,10 @@ type UplinkForwarder struct {
 	upstreamURL string
 	token       string
 	linkID      string
+	// P30-01: the machine this forwarder runs on, declared to the upstream at
+	// registration so the link can be proven to belong to a host already
+	// listed instead of becoming a second node for one box.
+	hostID string
 
 	writeMu sync.Mutex // one writer per socket
 	// connectMu serializes dial+registration: the conn==nil check and the
@@ -86,6 +95,11 @@ func NewUplinkForwarder(upstreamURL, token, linkID string) *UplinkForwarder {
 		links:       make(map[uint32]*uplinkChannel),
 	}
 }
+
+// SetHostID declares the machine this forwarder runs on, sent in the
+// registration metadata so the upstream can prove this link belongs to a host
+// it already lists rather than drawing it a second time (P30-01).
+func (f *UplinkForwarder) SetHostID(hostID string) { f.hostID = hostID }
 
 // LinkID is this hop's identity as the upstream will record it.
 func (f *UplinkForwarder) LinkID() string { return f.linkID }
@@ -158,7 +172,7 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 		"type":     "relay_register",
 		"relay_id": f.linkID,
 		"token":    f.token,
-		"metadata": ForwardMetadata{Upstream: f.upstreamURL, Chain: chain},
+		"metadata": ForwardMetadata{Upstream: f.upstreamURL, Chain: chain, HostID: f.hostID},
 	}
 	payload, err := json.Marshal(reg)
 	if err != nil {
