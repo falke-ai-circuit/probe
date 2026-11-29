@@ -471,10 +471,29 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 					// admitted on this link.
 					s.noteRelayedAgent(session, agentID)
 
-					// Register the virtual connection in the server's conn map
+					// Register the virtual connection in the server's conn map.
+					// P28-14: the relay lane takes the conns entry (the newer
+					// admission wins, matching the duplicate-relay_id
+					// displacement declared at registration), but it never
+					// replaces a write mutex it does not own. If the entry
+					// belongs to a live DIRECT socket, replacing it hands that
+					// socket's pong path (writeAgentFrameLocked) and
+					// writeToAgentLocked a foreign mutex. An entry that belongs
+					// to this lane — nil, or another virtualConn's — is
+					// replaced, so the mutex travels with the conns entry and a
+					// displaced session leaves no stale entry behind. Same rule
+					// as both direct registration sites (server_ws.go:367,
+					// :390): never replace a populated entry blindly.
 					s.mu.Lock()
+					prev := s.conns[agentID]
 					s.conns[agentID] = vc
-					s.connWriteMu[agentID] = &session.writeMu
+					relayOwned := prev == nil
+					if pv, isVirtual := prev.(*virtualConn); isVirtual && pv != nil {
+						relayOwned = true
+					}
+					if relayOwned || s.connWriteMu[agentID] == nil {
+						s.connWriteMu[agentID] = &session.writeMu
+					}
 					s.mu.Unlock()
 
 					// P21-05: the routing truth for a relayed agent, keyed by
@@ -560,9 +579,19 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 		}
 		session.channelsMu.Unlock()
 		if vc != nil && vc.agentID != "" {
+			// P28-14: drop only the entries this virtual connection owns. A
+			// live direct socket — or a newer relay session displaced into the
+			// same namespaced id — may answer to it, and its mutex is the only
+			// serialisation its writers have. Identity is read under s.mu, the
+			// same lock the admission writes under, so the test is atomic with
+			// respect to registration.
 			s.mu.Lock()
-			delete(s.conns, vc.agentID)
-			delete(s.connWriteMu, vc.agentID)
+			if s.conns[vc.agentID] == Conn(vc) {
+				delete(s.conns, vc.agentID)
+				if s.connWriteMu[vc.agentID] == &vc.session.writeMu {
+					delete(s.connWriteMu, vc.agentID)
+				}
+			}
 			s.mu.Unlock()
 			// P21-05: the socket is gone, so the route must be too. A stale
 			// route may never answer for a closed channel.
@@ -607,9 +636,19 @@ func (s *Server) cleanupRelaySession(session *relaySession) {
 	swept := len(session.channels)
 
 	for _, vc := range sweep {
+		// P28-14: identical rule to the channel-close path above. The sweep is
+		// licensed to clean up ROUTING unconditionally (below), but it may only
+		// drop the map entries this virtual connection still owns: a relay that
+		// reconnects under the same client-supplied relay_id displaces the old
+		// session, and the old session's death must not delete the entries the
+		// new one now answers on.
 		s.mu.Lock()
-		delete(s.conns, vc.agentID)
-		delete(s.connWriteMu, vc.agentID)
+		if s.conns[vc.agentID] == Conn(vc) {
+			delete(s.conns, vc.agentID)
+			if s.connWriteMu[vc.agentID] == &vc.session.writeMu {
+				delete(s.connWriteMu, vc.agentID)
+			}
+		}
 		s.mu.Unlock()
 		// P21-05: a link that dies takes every route it carried with it.
 		// The map is swept here, before the sockets' owners can be asked.
