@@ -36,44 +36,66 @@ import (
 func (r *Relay) advertisedSnapshot() []AdvertisedChild {
 	all := r.channels.All()
 	out := make([]AdvertisedChild, 0, len(all))
+	relayID := r.cfg.RelayID
 	for _, ch := range all {
 		if ch == nil || ch.NestedWrite != nil {
 			continue
 		}
-		id := ""
-		name := ""
-		// The agent's id comes from its own registration frame, which the
-		// relay read before allocating the channel.
-		if len(ch.FirstFrame) > 0 {
-			var env struct {
-				AgentID string `json:"agent_id"`
-				Agent   struct {
-					ID   string `json:"id"`
-					Name string `json:"name"`
-				} `json:"agent"`
-				Name string `json:"name"`
-			}
-			if json.Unmarshal(ch.FirstFrame, &env) == nil {
-				id = firstNonEmpty(env.AgentID, env.Agent.ID)
-				name = firstNonEmpty(env.Agent.Name, env.Name)
-			}
-		}
-		if id == "" {
+		// The client's identity is its AgentInfo name, read out of the first
+		// frame it sent. Read through the typed envelope, not a map: the
+		// previous shape here (agent_id / agent.id / top-level name) matched
+		// nothing a real agent sends, so every channel was skipped and the
+		// advertised set was empty for every real client.
+		name := clientNameFromFirstFrame(ch.FirstFrame)
+		if name == "" {
+			// A channel whose first frame is not an AgentInfo envelope has no
+			// name to advertise. Skipping is honest: an id invented here would
+			// be a claim about a client the relay cannot identify.
 			continue
 		}
-		out = append(out, AdvertisedChild{ID: id, Name: firstNonEmpty(name, id), Forwarded: false})
+		if relayID != "" {
+			name = clientID(relayID, name)
+		}
+		out = append(out, AdvertisedChild{ID: name, Name: name, Forwarded: false})
 	}
 	return out
 }
 
-// firstNonEmpty returns the first non-empty string.
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
+// The child id is the id this client will carry on the upstream server,
+// NOT the bare name it declared. The receiver dedupes an advertised child
+// against a live channel child BY ID (relay_ws.go names a relayed client
+// "relay/<relayID>/<name>"), and every client this relay serves is also a
+// channel it forwards — so a bare id here renders each client TWICE, one copy
+// from the channel and one from the advertisement. The relay is the only place
+// both inputs of that id exist (its own relay id and the client's declared
+// name), so the id is composed here. The convention is the receiver's, and it
+// is cited rather than guessed: relay_ws.go:463.
+func clientID(relayID, name string) string {
+	return "relay/" + relayID + "/" + name
+}
+
+// clientNameFromFirstFrame reads the name a client declared in its first
+// message, which is a protocol.Envelope carrying protocol.AgentInfo in Result
+// (internal/agent/agent.go:592-604). The name is at .result.name — not at
+// .agent_id, not at .agent.name, not at the top level. All three of those were
+// read here before and all three are empty for a real agent, so every channel
+// was skipped and the advertised set was empty for every real client.
+func clientNameFromFirstFrame(first []byte) string {
+	if len(first) == 0 {
+		return ""
 	}
-	return ""
+	var env protocol.Envelope
+	if err := json.Unmarshal(first, &env); err != nil {
+		return ""
+	}
+	if len(env.Result) == 0 {
+		return ""
+	}
+	var info protocol.AgentInfo
+	if err := json.Unmarshal(env.Result, &info); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(info.Name)
 }
 
 // Config holds relay configuration.

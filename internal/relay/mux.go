@@ -75,7 +75,14 @@ type RelayMetadata struct {
 	// upstream can render them under this relay's node instead of showing
 	// an empty box. nil = no claim (pre-P30-01 relay); empty slice = a
 	// claim of zero, which is a different and valid answer.
-	Advertised []AdvertisedChild `json:"advertised_children,omitempty"`
+	//
+	// NO omitempty: it erased the empty slice from the wire, so a relay that
+	// advertises nothing was byte-identical to a relay too old to advertise —
+	// the one distinction the receiver's `advertises` field exists to publish.
+	// The tag, not just the type, is what carries the difference: a fresh relay
+	// always emits the key ([] when it has no clients), and a pre-P30-01 relay
+	// emits nothing because its binary has no field to emit.
+	Advertised []AdvertisedChild `json:"advertised_children"`
 }
 
 // Frame parses a relay framing header from a byte slice.

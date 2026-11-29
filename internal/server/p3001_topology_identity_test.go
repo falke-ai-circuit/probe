@@ -326,14 +326,24 @@ func TestP3001_OldPeerWithNoAdvertisement(t *testing.T) {
 }
 
 // TestP3001_EmptyAdvertisementIsAClaim: a peer that DOES support advertising
-// and reports zero children must publish advertises=false — the distinction the
-// pointer exists for.
+// and reports zero children must publish advertises=true with
+// advertised_children=0 — the distinction the pointer exists for.
+//
+// P30-06 F2: this cell used to inject the empty slice PAST the serialization
+// boundary (straight into setAdvertisement), so it never met the
+// `advertised_children,omitempty` tag that erased the claim on the wire. It now
+// sends a real registration over a real socket: the empty set is marshalled by
+// the sender, unmarshalled by the receiver, and asserted in the topology the
+// receiver publishes.
 func TestP3001_EmptyAdvertisementIsAClaim(t *testing.T) {
 	srv, cleanup := newV1TestServer(t)
 	defer cleanup()
 
-	rs := p3001AddSession(srv, "new-relay", &relayMetadata{ListenAddr: "", Version: "1.20.4"})
-	rs.setAdvertisement([]AdvertisedChild{}, "host-x")
+	ts := httptest.NewServer(srv.mux)
+	defer ts.Close()
+
+	conn := p3001RegisterRelay(t, srv, ts, "new-relay", "host-x", []AdvertisedChild{}, true)
+	defer conn.Close()
 
 	nodes, _ := p3001Topology(t, srv)
 	n := p3001NodeByID(nodes, "new-relay")

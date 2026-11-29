@@ -314,8 +314,13 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 		// a non-nil slice is a claim — a relay too old to send the field
 		// leaves advSeen false, which topology renders as `advertises`
 		// ABSENT rather than false, so "too old" never reads as "has none".
+		//
+		// P30-06 F5: this is the ONLY live path for an advertisement, and it
+		// had no cap. A peer claiming 5000 children rendered 5000 nodes in an
+		// operator's browser. The cap is applied here, before the claim is
+		// recorded, so nothing downstream ever sees an unbounded set.
 		if meta.Advertised != nil {
-			session.setAdvertisement(meta.Advertised, meta.HostID)
+			session.setAdvertisement(capAdvertisement(relayID, meta.Advertised), meta.HostID)
 		}
 	}
 

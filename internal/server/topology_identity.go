@@ -34,6 +34,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"sort"
 	"strings"
@@ -54,6 +55,23 @@ const (
 // same way a link is: a peer claiming 100k children is either broken or
 // hostile, and either way the endpoint must not try to render it.
 const maxAdvertisedChildren = 2000
+
+// capAdvertisement bounds a peer's claim to maxAdvertisedChildren before it is
+// recorded, and names the excess in the log.
+//
+// Truncation, not refusal: a refused claim would leave the peer with advSeen
+// false, which topology renders exactly like a relay too old to advertise — the
+// indistinguishability F2 exists to remove. So the peer's claim of "I advertise"
+// survives (advertises stays true) and the count published is what the server
+// actually renders. The excess is never silent: it is logged, named, numbered.
+func capAdvertisement(relayID string, children []AdvertisedChild) []AdvertisedChild {
+	if len(children) <= maxAdvertisedChildren {
+		return children
+	}
+	log.Printf("[server] relay %s: advertised_children capped: %d entries exceeds limit %d — rendering the first %d",
+		relayID, len(children), maxAdvertisedChildren, maxAdvertisedChildren)
+	return children[:maxAdvertisedChildren]
+}
 
 // AdvertisedChild is the wire type from internal/relay, aliased here so this
 // package names it without a second definition. One struct, one JSON shape:

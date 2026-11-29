@@ -21,25 +21,41 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/falke-ai-circuit/probe/internal/relay"
 )
 
 // p3001RegisterRelay opens a real /ws socket, sends a relay_register whose
 // metadata carries the given advertisement, and returns once registration has
-// been accepted. Returns the server so the caller can read topology.
+// been accepted.
+//
+// P30-06 F2: the metadata is built from the PRODUCER's own type
+// (relay.ControlMessage → relay.RelayMetadata), not from a map literal. A map
+// bypasses the json tag entirely, which is how the previous version of this
+// helper (and the cell built on it) stayed green while
+// `advertised_children,omitempty` erased the claim on the wire: the test wrote
+// the key it expected the producer to write. Marshalling the real struct is
+// what puts the tag under test.
+//
+// sendAdv=false still means "a peer too old to have the field": it is modelled
+// by a metadata value with a nil advertisement, which the receiver reads as no
+// claim either way (absent key or null both decode to nil).
 func p3001RegisterRelay(t *testing.T, srv *Server, ts *httptest.Server, relayID, hostID string, adv []AdvertisedChild, sendAdv bool) *websocket.Conn {
 	t.Helper()
-	meta := map[string]interface{}{"version": "1.20.4"}
-	if hostID != "" {
-		meta["host_id"] = hostID
+	meta := &relay.RelayMetadata{Version: "1.20.4", HostID: hostID}
+	if sendAdv {
+		meta.Advertised = adv
+		if meta.Advertised == nil {
+			// An explicitly claimed EMPTY set, which is the case under test:
+			// a relay that advertises and has nothing to report.
+			meta.Advertised = []AdvertisedChild{}
+		}
 	}
-	if adv != nil {
-		meta["advertised_children"] = adv
-	}
-	reg := map[string]interface{}{
-		"type":     "relay_register",
-		"relay_id": relayID,
-		"token":    "test-token",
-		"metadata": meta,
+	reg := relay.ControlMessage{
+		Type:     "relay_register",
+		RelayID:  relayID,
+		Token:    "test-token",
+		Metadata: meta,
 	}
 	payload, err := json.Marshal(reg)
 	if err != nil {
