@@ -29,6 +29,12 @@ func main() {
 	tokenTTL := flag.Duration("token-ttl", 24*time.Hour, "token rotation interval; the server proactively rotates each agent's token before it expires. 0 disables rotation (P19-01: requires --allow-disabled-token-ttl).")
 	allowZeroTTL := flag.Bool("allow-disabled-token-ttl", false, "explicit opt-out for --token-ttl=0 (disables token rotation)")
 	e2e := flag.Bool("e2e", true, "E2E AES-GCM encryption of agent↔server traffic (P19-01: default ON; --e2e=false to disable)")
+	// P28-20: per-source dial admission. Defaults come from
+	// server.DefaultAdmissionConfig when the flag/env is absent.
+	admissionRate := flag.Float64("admission-rate", 0, "P28-20: sustained dial admission rate per source IP, dials/second (default 5; env PROBE_ADMISSION_RATE)")
+	admissionBurst := flag.Int("admission-burst", 0, "P28-20: burst of dials a single source may make back to back (default 30; env PROBE_ADMISSION_BURST)")
+	admissionBan := flag.Duration("admission-ban", 0, "P28-20: ban duration after repeated violation (default 60s; env PROBE_ADMISSION_BAN)")
+	admissionOff := flag.Bool("admission-off", false, "P28-20: DISABLE per-source dial admission — measurement switch only, it restores the incident behaviour (env PROBE_ADMISSION_OFF=1)")
 	certFile := flag.String("cert-file", "", "TLS certificate file (PEM) for the server; enables TLS when provided with --key-file")
 	keyFile := flag.String("key-file", "", "TLS key file (PEM) for the server; enables TLS when provided with --cert-file")
 	clientCA := flag.String("client-ca", "", "Client CA certificate file (PEM) for TLS mutual authentication; requires --cert-file/--key-file")
@@ -74,7 +80,11 @@ func main() {
 	// The default (24h) path is unchanged. Rule lives in internal/server so
 	// both server entrypoints enforce the same line.
 	ttlWasSet := false
-	flag.Visit(func(f *flag.Flag) { if f.Name == "token-ttl" { ttlWasSet = true } })
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "token-ttl" {
+			ttlWasSet = true
+		}
+	})
 	if err := server.ValidateTokenTTL(ttlWasSet, *tokenTTL, *allowZeroTTL); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n\n", err)
 		flag.Usage()
@@ -197,6 +207,38 @@ func main() {
 	// the server, so /api/v1/health served "server_version":"" on this
 	// binary while `probe serve` reported correctly. One line, same source.
 	srv.SetVersion(appVersion)
+	// P28-20: install the per-source admission policy before Start. The
+	// shipped default is on; the procurement of a red measurement is the only
+	// reason to turn it off, and that is stated at startup so a disabled
+	// limiter can never be mistaken for the fixed build.
+	admCfg := server.DefaultAdmissionConfig()
+	if *admissionRate > 0 {
+		admCfg.RatePerSec = *admissionRate
+	} else if raw := os.Getenv("PROBE_ADMISSION_RATE"); raw != "" {
+		if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 {
+			admCfg.RatePerSec = v
+		}
+	}
+	if *admissionBurst > 0 {
+		admCfg.Burst = *admissionBurst
+	} else if raw := os.Getenv("PROBE_ADMISSION_BURST"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			admCfg.Burst = v
+		}
+	}
+	if *admissionBan > 0 {
+		admCfg.BanFor = *admissionBan
+	} else if raw := os.Getenv("PROBE_ADMISSION_BAN"); raw != "" {
+		if v, err := time.ParseDuration(raw); err == nil && v > 0 {
+			admCfg.BanFor = v
+		}
+	}
+	if *admissionOff || os.Getenv("PROBE_ADMISSION_OFF") == "1" {
+		admCfg.Disabled = true
+	}
+	srv.SetAdmission(admCfg)
+	log.Printf("[server] admission: enabled=%v rate=%.1f dials/s burst=%d ban=%s (P28-20; counters at GET /api/v1/metrics)",
+		!admCfg.Disabled, admCfg.RatePerSec, admCfg.Burst, admCfg.BanFor)
 	srv.SetUplinkRelayStatus(*relayStatus)
 	srv.SetAdvertisedAddr(*advertisedAddr)
 	// P22-02 §7.2: one naming rule. Empty leaves the builder's chain to the
@@ -204,7 +246,11 @@ func main() {
 	srv.SetServerIdentity("", *serverName)
 	// P21-07: fail loud on a malformed allowlist entry — never a silent pass.
 	allowlistProvided := false
-	flag.Visit(func(f *flag.Flag) { if f.Name == "relay-allowlist" { allowlistProvided = true } })
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "relay-allowlist" {
+			allowlistProvided = true
+		}
+	})
 	if *relayAllowlist == "" {
 		if env := os.Getenv("PROBE_RELAY_ALLOWLIST"); env != "" {
 			*relayAllowlist = env

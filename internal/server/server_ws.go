@@ -9,10 +9,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+
 	"github.com/falke-ai-circuit/probe/internal/protocol"
 	"github.com/gorilla/websocket"
 )
 
+// firstFrameMaxBytes bounds the single read that classifies a new connection
+// (P28-20). A hello is ~1 KiB; anything larger on the first frame is a payload
+// the server is about to refuse, and it must not be buffered first.
+const firstFrameMaxBytes = 256 << 10
 
 // writeToAgentLocked writes a control reply on an agent connection under the
 // same per-connection mutex forwardToAgent uses. gorilla's Conn is not safe for
@@ -126,6 +131,18 @@ func (s *Server) completeUpdatePromotion(agentID string, oldPID int) {
 }
 
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	// P28-20: per-source admission, decided BEFORE the upgrade and before the
+	// hello is parsed. The refusal costs an HTTP response and nothing else —
+	// no 64 KiB read/write buffer pair, no WebSocket framing, no AEAD, no
+	// goroutine that outlives the close. This is the handler-level half of the
+	// boundary; admissionListener.Accept() is the cheaper half, and a banned
+	// source never reaches this function at all.
+	if !s.admission.allow(r.RemoteAddr) {
+		w.Header().Set("Connection", "close")
+		http.Error(w, "too many connection attempts", http.StatusTooManyRequests)
+		return
+	}
+
 	// Auth check — accept primary, extra, or rotated tokens
 	authHeader := r.Header.Get("Authorization")
 	if !s.isValidToken(authHeader) {
@@ -160,7 +177,15 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Relay connections send BinaryMessage with framing header.
 	// Direct agents send TextMessage (plaintext posture) or BinaryMessage
 	// (E2E-sealed envelope) with JSON Envelope.
+	// P28-20: the first frame is a hello (agent-info envelope, ~1 KiB) or a
+	// relay framing header. Bound the read to firstFrameMaxBytes so a hostile
+	// client cannot make the server allocate a buffer for a payload it is
+	// about to refuse anyway. Cleared immediately after the single bounded
+	// read, so established connections keep their previous (unlimited) frame
+	// contract.
+	conn.SetReadLimit(firstFrameMaxBytes)
 	msgType, firstData, err := conn.ReadMessage()
+	conn.SetReadLimit(0)
 	if err != nil {
 		log.Printf("[server] failed to read first message: %v", err)
 		conn.Close()
@@ -204,7 +229,10 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		// line carrying the suppressed count). The refusal itself is unchanged
 		// and unconditional — a plaintext client in a reconnect loop used to
 		// turn this refusal into 1,600 log lines/s and a filled disk.
-		plaintextHelloRefusals.refused(helloRefusalClass, r.RemoteAddr)
+		// P28-20 D2: the throttle decides whether a LINE is written; the
+		// counter is incremented for every refusal regardless, so the rate
+		// stays readable while the log is quiet.
+		s.refusals.noteRefusal(plaintextHelloRefusals.refused(helloRefusalClass, r.RemoteAddr))
 		writeForwardRefusal(conn, "E2E_KEY_REQUIRED", fmt.Errorf("server requires end-to-end encryption; agent sent a plaintext hello (E2E_KEY_REQUIRED)"))
 		conn.Close()
 		return
@@ -333,7 +361,6 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	go s.reconcileAgentJobs(agentID)
 }
 
-
 // handleMessages processes incoming WebSocket messages from an agent.
 func (s *Server) handleMessages(agentID string, conn *websocket.Conn) {
 	defer func() {
@@ -397,7 +424,7 @@ func (s *Server) handleMessages(agentID string, conn *websocket.Conn) {
 		if s.e2eMgr != nil && s.e2eMgr.IsActive() && msgType == websocket.TextMessage {
 			// P28-01: same bound as the hello refusal (separate class/budget,
 			// per peer, summary per window). Refusal + payload unchanged.
-			plaintextFrameRefusals.refused(frameRefusalClass, conn.RemoteAddr().String(), agentID)
+			s.refusals.noteRefusal(plaintextFrameRefusals.refused(frameRefusalClass, conn.RemoteAddr().String(), agentID))
 			ref := &ForwardRefusalError{Code: "E2E_KEY_REQUIRED", AgentID: agentID, Reason: "server requires e2e; agent sent plaintext after registration"}
 			_ = conn.WriteMessage(websocket.TextMessage, forwardRefusalPayload(ref))
 			continue
@@ -568,4 +595,3 @@ func (s *Server) handleMessages(agentID string, conn *websocket.Conn) {
 		}
 	}
 }
-

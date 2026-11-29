@@ -36,6 +36,10 @@ type Server struct {
 	sessions  *SessionManager
 	proxy     *LLMProxy
 	rateLimit *RateLimiter
+	// P28-20: per-source dial admission (bounds refused connections, not
+	// just their log lines) and the always-visible refusal counters.
+	admission *admissionLimiter
+	refusals  admissionCounters
 	srv       *http.Server
 	mux       *http.ServeMux
 	version   string // server build version (set by NewServerWithVersion)
@@ -96,16 +100,16 @@ type Server struct {
 	// without an Authorization header are allowed through with a warning log.
 	requireAPIAuth bool
 
-	tokenTTL      time.Duration        // configured token TTL (0 = rotation disabled)
-	tokenExpiry   map[string]time.Time // agentID -> token expiry time
+	tokenTTL    time.Duration        // configured token TTL (0 = rotation disabled)
+	tokenExpiry map[string]time.Time // agentID -> token expiry time
 	// P19-04/P19-06: token-expiry and rotated-token slot state. tokenMu also
 	// guards the rotatedTokens map; rotatedTokenStore (nil in tests that
 	// build a Server without SetRotatedTokensPath) mirrors writes to disk.
-	tokenMu           sync.Mutex             // guards tokenExpiry + rotatedTokens
-	rotatedTokens     map[string]string      // agentID -> last rotated token
-	rotatedTokenStore *rotatedTokenStore     // P19-06: persistence (may be nil)
-	tokenStop     chan struct{}        // closes to stop rotation goroutine
-	tokenWG       sync.WaitGroup       // waits for rotation goroutine on shutdown
+	tokenMu           sync.Mutex         // guards tokenExpiry + rotatedTokens
+	rotatedTokens     map[string]string  // agentID -> last rotated token
+	rotatedTokenStore *rotatedTokenStore // P19-06: persistence (may be nil)
+	tokenStop         chan struct{}      // closes to stop rotation goroutine
+	tokenWG           sync.WaitGroup     // waits for rotation goroutine on shutdown
 
 	// Configurable reverse proxies (path prefix → target URL)
 	proxyMu sync.RWMutex
@@ -316,8 +320,11 @@ func NewServer(addr string, token string, registryPath string) *Server {
 		transferMgr:     NewTransferManager(""),
 		loginLimiter:    newLoginRateLimiter(),
 		credHandles:     newHandleRegistry(),
-		redactor:        NewRedactor(),
-		capsCache:       make(map[string]*capabilityInventory),
+		// P28-20: shipped by default — a server that can be saturated by
+		// refused dials is the defect, not a configuration choice.
+		admission: NewAdmissionLimiter(DefaultAdmissionConfig()),
+		redactor:  NewRedactor(),
+		capsCache: make(map[string]*capabilityInventory),
 	}
 }
 
@@ -358,6 +365,20 @@ func NewServerWithTLSRateLimit(addr string, token string, registryPath string, c
 // SetVersion sets the server build version string (shown in health/topology API).
 func (s *Server) SetVersion(v string) {
 	s.version = v
+}
+
+// SetAdmission replaces the P28-20 per-source admission policy. Must be called
+// before Start/StartTLS. A zero-value config resolves to the defaults; pass
+// Disabled:true only for the falsifying measurement (it is the one switch that
+// makes the flood reach the handler).
+func (s *Server) SetAdmission(cfg AdmissionConfig) {
+	s.admission = NewAdmissionLimiter(cfg)
+}
+
+// AdmissionSnapshot exposes the counters and the active policy. Used by the
+// metrics endpoint and by tests that need the numbers without HTTP.
+func (s *Server) AdmissionSnapshot() map[string]interface{} {
+	return s.admissionSnapshot()
 }
 
 // SetForwardPolicy sets the forwarding policy for an agent (Step 11: server-as-relay).
@@ -634,7 +655,24 @@ func (s *Server) Start() error {
 	})
 
 	log.Printf("[server] starting on %s", s.addr)
-	return s.srv.ListenAndServe()
+	return s.serveWithAdmission()
+}
+
+// serveWithAdmission installs the P28-20 per-source admission listener and
+// serves on it. A banned source is closed in Accept() — before net/http hands
+// the socket to a handler goroutine — which is what keeps a refused-dial flood
+// off the CPU. ListenAndServe is kept as the path when admission is disabled
+// (the falsifying measurement), so the red run and the green run differ by one
+// environment variable and nothing else.
+func (s *Server) serveWithAdmission() error {
+	if !s.admission.enabled() {
+		return s.srv.ListenAndServe()
+	}
+	ln, err := net.Listen("tcp", s.addr)
+	if err != nil {
+		return err
+	}
+	return s.srv.Serve(&admissionListener{Listener: ln, lim: s.admission})
 }
 
 // StartTLS begins listening with TLS. When the server was constructed with a
@@ -701,7 +739,17 @@ func (s *Server) StartTLS(certFile, keyFile string) error {
 		mode = "TLS+mTLS"
 	}
 	log.Printf("[server] starting %s on %s", mode, s.addr)
-	return s.srv.ListenAndServeTLS(s.certFile, s.keyFile)
+	// P28-20: same admission listener under TLS. ServeTLS wraps the listener
+	// itself, so the ban check runs on the raw TCP accept — a banned dial
+	// costs no TLS handshake either.
+	if !s.admission.enabled() {
+		return s.srv.ListenAndServeTLS(s.certFile, s.keyFile)
+	}
+	ln, err := net.Listen("tcp", s.addr)
+	if err != nil {
+		return err
+	}
+	return s.srv.ServeTLS(&admissionListener{Listener: ln, lim: s.admission}, s.certFile, s.keyFile)
 }
 
 // Close shuts down the server, stops the stale-detector goroutine, and stops

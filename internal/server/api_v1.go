@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -314,6 +315,11 @@ func (s *Server) v1Forward(action, msgType string, readBody bool) http.HandlerFu
 func (s *Server) registerV1Routes() {
 	// Server-level endpoints
 	s.mux.HandleFunc("GET /api/v1/health", s.handleV1Health)
+	// P28-20 D2: the refusal log is throttled by design, so the rate of
+	// refused dials must be readable somewhere that is not the log. This
+	// endpoint is that place; it is also mirrored inside /api/v1/health so a
+	// scrape and a human read the same numbers.
+	s.mux.HandleFunc("GET /api/v1/metrics", s.handleV1Metrics)
 	s.mux.HandleFunc("GET /api/v1/audit", s.handleV1AuditQuery)
 
 	// Operator management
@@ -587,7 +593,51 @@ func (s *Server) handleV1Health(w http.ResponseWriter, r *http.Request) {
 		// produces servers[0], so the login screen and the authenticated
 		// badge cannot disagree. Nothing here reads a request header.
 		"identity": s.preAuthIdentity(),
+		// P28-20: the counter block travels with health so an operator
+		// watching the quiet log still sees the wire rate.
+		"admission": s.admissionSnapshot(),
 	})
+}
+
+// admissionSnapshot is the single author of the P28-20 counters. Every path
+// that publishes them — /api/v1/metrics and /api/v1/health — reads this map,
+// so the two can never disagree about a number.
+//
+// rejections_total and rejections_throttled_total come from the refusal path
+// itself, not from the log throttle's bookkeeping: the throttle may suppress
+// every line, it cannot suppress the count. open_connections is the transport
+// gauge (sockets handed to net/http by the admission listener, minus those
+// closed); goroutines is the direct measure of the incident defect — a refused
+// dial that spawns a goroutine shows up here even when CPU is idle.
+func (s *Server) admissionSnapshot() map[string]interface{} {
+	snapshot := map[string]interface{}{
+		"rejections_total":           s.refusals.rejections.Load(),
+		"rejections_throttled_total": s.refusals.throttled.Load(),
+		"admission_limited_total":    int64(0),
+		"open_connections":           int64(0),
+		"goroutines":                 runtime.NumGoroutine(),
+		"enabled":                    false,
+	}
+	if s.admission == nil {
+		return snapshot
+	}
+	snapshot["admission_limited_total"] = s.admission.limited.Load()
+	snapshot["open_connections"] = s.admission.open.Load()
+	snapshot["enabled"] = s.admission.enabled()
+	snapshot["banned_sources"] = s.admission.bannedSources()
+	snapshot["rate_per_sec"] = s.admission.cfg.RatePerSec
+	snapshot["burst"] = s.admission.cfg.Burst
+	snapshot["ban_after"] = s.admission.cfg.BanAfter
+	snapshot["ban_seconds"] = int64(s.admission.cfg.BanFor / time.Second)
+	return snapshot
+}
+
+// handleV1Metrics publishes the always-visible counters (P28-20 D2). No auth:
+// the same posture as /api/v1/health, which this only makes machine-readable.
+// A monitoring scrape must work exactly when an operator is least able to log
+// in — during a flood.
+func (s *Server) handleV1Metrics(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.admissionSnapshot())
 }
 
 // handleV1ListAgents returns all registered agents in v1 format.

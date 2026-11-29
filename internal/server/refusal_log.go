@@ -91,10 +91,12 @@ func refusalHost(remoteAddr string) string {
 // addr in the first-occurrence format (e.g. the agent id).
 //
 // Callers must still perform the refusal itself; this only decides whether a
-// line is written.
-func (t *refusalLogThrottle) refused(c refusalClass, addr string, prefix ...interface{}) {
+// line is written. The bool reports whether THIS call produced a line — the
+// P28-20 counters use it to publish how many refusals the throttle hid, so
+// the throttle can never again make a flood look quiet.
+func (t *refusalLogThrottle) refused(c refusalClass, addr string, prefix ...interface{}) bool {
 	if t == nil {
-		return
+		return false
 	}
 	now := t.now()
 
@@ -124,7 +126,7 @@ func (t *refusalLogThrottle) refused(c refusalClass, addr string, prefix ...inte
 		if summaryCount > 0 {
 			t.logf(c.summary, summaryCount, summaryLast)
 		}
-		return
+		return false
 	}
 	t.seen[key] = struct{}{}
 	t.lines++
@@ -137,6 +139,7 @@ func (t *refusalLogThrottle) refused(c refusalClass, addr string, prefix ...inte
 	args = append(args, prefix...)
 	args = append(args, addr)
 	t.logf(c.first, args...)
+	return true
 }
 
 // plaintextHelloRefusals bounds server_ws.go's pre-registration refusal

@@ -51,6 +51,11 @@ func p2312StartWSServer(t *testing.T) (*Server, string) {
 	srv.mux = http.NewServeMux()
 	srv.mux.HandleFunc("/ws", srv.handleWebSocket)
 	srv.SetE2E("test-token", true)
+	// P28-20: these fixtures dial in tight loops (p2801 alone drives 10,000
+	// sequential hellos from loopback) and exist to test things that are not
+	// admission. They opt out explicitly; the production default is on, and
+	// p2820_admission_test.go exercises it against its own server.
+	srv.SetAdmission(AdmissionConfig{Disabled: true})
 	ts := httptest.NewServer(srv.mux)
 	t.Cleanup(func() {
 		ts.Close()
