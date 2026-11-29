@@ -534,6 +534,14 @@ func (l *admissionLimiter) sweepLocked(now time.Time) bool {
 	if len(l.entries) < admissionMaxSources {
 		return true
 	}
+	// TWIN SCAN — an identical loop lives in mirrorRoomLocked (below), which is
+	// the identity->address mirror making room for its own address entry. The
+	// two copies exist because this one is a full sweep and the mirror is a room
+	// decision on the ban path, but the EVICTABILITY RULE (skip an entry under a
+	// live ban; evict the first one that is not) must never differ between them.
+	// Any change to what is evictable — an idle threshold, a TTL, a protected
+	// class — belongs in BOTH loops, or the mirror will start discarding state
+	// this one refuses to discard.
 	for host, e := range l.entries {
 		if !e.bannedUntil.IsZero() && now.Before(e.bannedUntil) {
 			continue
@@ -560,6 +568,14 @@ func (l *admissionLimiter) mirrorRoomLocked(now time.Time) bool {
 	if len(l.entries) < admissionMaxSources {
 		return true
 	}
+	// TWIN SCAN — sweepLocked (above) evicts with this exact loop. The two exist
+	// because the sweep also does the interval-gated full scan of expired/idle
+	// entries while this is a room decision on the ban path, but the EVICTABILITY
+	// RULE (skip an entry under a live ban; evict the first one that is not) must
+	// never differ between them: this copy is the one that guards
+	// "a source cannot launder its own ban through the mirror", so a rule change
+	// made only in sweepLocked would silently break that guarantee here. Change
+	// both, or change neither.
 	for host, e := range l.entries {
 		if !e.bannedUntil.IsZero() && now.Before(e.bannedUntil) {
 			continue // live ban: not evictable

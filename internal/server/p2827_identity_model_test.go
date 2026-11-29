@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,7 +73,9 @@ func p2827Fleet(t *testing.T, wsURL, token string, n int) (admitted, refused429 
 // passed on ORDERING, not policy. A concurrent round interleaves admissions with
 // denials (RatePerSec 8 refills ~8 successes a second across the round), so no
 // run of 50 consecutive denials forms and the ban does not arm. That is the
-// behaviour the cell now has to state.
+// behaviour the cells now state — see TestP2827_SustainedRedialIsThrottledNotBanned
+// for the mechanism-independent property and
+// TestP2827_CurrentSplitIsEightServedPerSecondChangeDetector for today's split.
 func p2827FleetConcurrent(t *testing.T, wsURL, token string, n int) (admitted, refused429 int) {
 	t.Helper()
 	hello := p2820PlaintextHello(t, "p2827-fleet-concurrent")
@@ -161,33 +164,63 @@ func TestP2827_ShippedFleetOneTokenOneAddress(t *testing.T) {
 	}
 }
 
-// TestP2827_SustainedRedialStillBans states the BOUNDARY of that fix, so it
-// cannot be read as more than it is — and states it at the shape the
-// deployment actually produces.
+// p2827Round is one round's outcome in the sustained band cells below.
+type p2827Round struct{ admitted, refused int }
+
+// roundGap is the wall-clock gap between the concurrent rounds of the sustained
+// boundary cells, and the ONE source of the "@Ns" those cells print — the label
+// is derived from this constant rather than typed, so it cannot lie about the
+// gap that was actually slept.
 //
-// P28-29 (P28-28 B-1): this cell used to dial its rounds SEQUENTIALLY. A
-// sequential round is one run of ~48 consecutive denials completed in 11-15ms,
-// so it reached BanAfter=50 inside a single round and went green — on ORDERING,
-// not on policy. The cell certified a boundary the product does not have: the
-// artefact read "a sustained 60-dial/s redial still bans, correctly".
+// The constant is LOAD-BEARING, measured with the cell otherwise unchanged
+// (P28-30 band sweep, reproduced in P28-31):
 //
-// A fleet mass-reconnect is CONCURRENT. Driven that way, the same 60 dials and
-// the same token produce a steady state and NO ban, because admission.go:425-431
-// zeroes violations and winStart on every admitted dial and RatePerSec=8 refills
-// ~8 successes a second — so a run of 50 consecutive denials never forms.
-// Measured by P28-28 on the wire (concurrent 60 x6 @2s): round 1 60 admitted,
-// then a FLAT 16 admitted / 44 refused for rounds 2-6, banned_sources=0
-// throughout, and a post-run probe from that source upgraded.
+//	1.00s FAIL   1.25s FAIL   1.50s PASS   1.75s PASS   2.00s PASS
 //
-// This cell therefore pins the MEASURED boundary: the storm is admitted, the
-// sustained band is permanent partial service, and the ban does NOT arm. It is
-// not a statement that partial service is acceptable — that is a mechanism
-// decision (see P28-29_BOUNDARY_TRUTH.md §2), reserved and not taken here.
+// so the threshold is ~1.5s and 2s is a MARGIN, not an arbitrary constant:
 //
-// The sequential shape is covered separately by
-// TestP2827_SequentialRedialStillBans, which names the ordering it depends on.
-func TestP2827_SustainedRedialStillBans(t *testing.T) {
+//   - Below ~1.5s a round refills too few tokens, leaves a run of ~48-52
+//     consecutive denials, and BanAfter=50 arms — the cells redden with
+//     "the measured split has CHANGED", which is legible but means they no
+//     longer run the shape they claim to run.
+//   - 2s is the shape the parent measured ON THE WIRE (P28-28: concurrent
+//     60 x6 @2s => 60/0 then a flat 16/44), so it is reproduced, not invented;
+//     it also sits half a second clear of the ~1.5s boundary, which is the
+//     margin that keeps the cells green on a slower or instrumented host.
+//
+// Shortening this for suite time is therefore a behaviour change, not a tweak.
+const roundGap = 2 * time.Second
+
+// p2827SustainedConcurrentRounds drives the deployment-shape sustained band —
+// six concurrent 60-dial rounds roundGap apart — and logs the per-round counts
+// with banned_sources read from the same limiter. Both sustained cells below
+// call it, so the measurement, its round count and its label exist once.
+func p2827SustainedConcurrentRounds(t *testing.T, wsURL, token string, l *admissionLimiter) []p2827Round {
+	t.Helper()
 	const fleet = 60
+	rounds := make([]p2827Round, 0, 6)
+	for r := 0; r < 6; r++ {
+		a, f := p2827FleetConcurrent(t, wsURL, token, fleet)
+		rounds = append(rounds, p2827Round{a, f})
+		if r < 5 {
+			time.Sleep(roundGap)
+		}
+	}
+	sizes := make([]string, 0, len(rounds))
+	for i, r := range rounds {
+		sizes = append(sizes, fmt.Sprintf("r%d=%d/%d", i+1, r.admitted, r.refused))
+	}
+	// The gap in the label is derived from the constant that was slept.
+	t.Logf("concurrent %d x%d @%s: %s banned_sources=%d",
+		fleet, len(rounds), roundGap, strings.Join(sizes, " "), l.bannedSources())
+	return rounds
+}
+
+// p2827SustainedHL is the shared harness for the two sustained cells: the
+// shipped deployment posture (ONE shared token, ONE egress, DefaultAdmissionConfig
+// unmodified — no SetExtraTokens, no tuned burst) behind an httptest server.
+func p2827SustainedHL(t *testing.T) (wsURL string, l *admissionLimiter) {
+	t.Helper()
 	srv := NewServer("", "shared-fleet-token", t.TempDir()+"/registry.json")
 	t.Cleanup(func() { srv.registry.Stop() })
 	srv.mux = http.NewServeMux()
@@ -196,29 +229,33 @@ func TestP2827_SustainedRedialStillBans(t *testing.T) {
 	srv.SetAdmission(DefaultAdmissionConfig())
 
 	ts := httptest.NewServer(srv.mux)
-	defer ts.Close()
-	wsURL := strings.Replace(ts.URL, "http", "ws", 1) + "/ws"
+	t.Cleanup(ts.Close)
+	return strings.Replace(ts.URL, "http", "ws", 1) + "/ws", srv.admission
+}
 
-	const token = "shared-fleet-token"
-	// The DEPLOYMENT shape: six concurrent 60-agent rounds, 2s apart — the
-	// parent's measured harness, in-process.
-	type round struct{ admitted, refused int }
-	rounds := make([]round, 0, 6)
-	for r := 0; r < 6; r++ {
-		a, f := p2827FleetConcurrent(t, wsURL, token, fleet)
-		rounds = append(rounds, round{a, f})
-		if r < 5 {
-			time.Sleep(2 * time.Second)
-		}
-	}
-	banned := srv.admission.bannedSources()
-
-	sizes := make([]string, 0, len(rounds))
-	for i, r := range rounds {
-		sizes = append(sizes, fmt.Sprintf("r%d=%d/%d", i+1, r.admitted, r.refused))
-	}
-	t.Logf("concurrent 60 x%d @2s: %s banned_sources=%d",
-		len(rounds), strings.Join(sizes, " "), banned)
+// TestP2827_SustainedRedialIsThrottledNotBanned asserts the MECHANISM-INDEPENDENT
+// property of the boundary: a sustained concurrent redial from one address is
+// PARTIAL SERVICE — never a ban of the fleet's own egress, never full admission.
+//
+// P28-31 (P28-30 item 2): this cell used to be
+// TestP2827_SustainedRedialIsThrottledNotBanned and asserted three things at once,
+// including banned_sources == 0 — which pinned TODAY'S split as the expected
+// result, so a correct product improvement (the reserved mechanism decision
+// going the other way) would present as an anonymous regression. The two halves
+// are now separate cells:
+//
+//   - this one keeps only what stays true whichever way that decision goes: the
+//     storm is admitted, and every later round is partial (refused > 0 AND
+//     admitted < fleet);
+//   - TestP2827_CurrentSplitIsEightServedPerSecondChangeDetector keeps the exact
+//     measured split and is NAMED as a change-detector, so a red there reads as
+//     "the measurement changed", never as "the product regressed".
+//
+// The gap between rounds is roundGap, and it is load-bearing — see the constant.
+func TestP2827_SustainedRedialIsThrottledNotBanned(t *testing.T) {
+	const fleet = 60
+	wsURL, l := p2827SustainedHL(t)
+	rounds := p2827SustainedConcurrentRounds(t, wsURL, "shared-fleet-token", l)
 
 	// 1. The storm itself: burst 64 admits all 60 of round 1. Unchanged — a
 	// fleet that connects must never be refused by its own egress.
@@ -227,37 +264,119 @@ func TestP2827_SustainedRedialStillBans(t *testing.T) {
 			rounds[0].admitted, rounds[0].refused)
 	}
 
-	// 2. The sustained band is PARTIAL SERVICE, and it must stay partial: if a
-	// later round admitted the whole fleet, the limiter would no longer be
-	// bounding the incident shape at all and this boundary would be silent.
+	// 2. THE PROPERTY, in both directions. A round that admitted all 60 would
+	// mean the limiter had stopped bounding the shape; a round that refused all
+	// 60 would mean it had stopped serving a connecting fleet. Both hold for
+	// either mechanism, so this assertion outlives the reserved decision.
 	for i, r := range rounds[1:] {
-		if r.admitted == fleet && r.refused == 0 {
-			t.Fatalf("round %d admitted the whole concurrent fleet (%d/%d): the limiter has "+
-				"stopped bounding a sustained redial from one address", i+2, r.admitted, r.refused)
+		if r.refused == 0 {
+			t.Fatalf("round %d of a sustained concurrent redial refused nothing (%d/%d): "+
+				"the limiter has stopped bounding a redial from one address",
+				i+2, r.admitted, r.refused)
+		}
+		if r.admitted >= fleet {
+			t.Fatalf("round %d admitted the whole concurrent fleet (%d/%d): the limiter is "+
+				"not bounding the sustained shape at all", i+2, r.admitted, r.refused)
 		}
 	}
+}
 
-	// 3. THE MEASURED BOUNDARY: no ban arms at this rate, because BanAfter=50
-	// counts CONSECUTIVE denials and the rate-8 refill interleaves successes.
-	// This is the assertion that fails at 013844e under the old sequential
-	// helper's policy claim and that the artefact must state.
+// TestP2827_CurrentSplitIsEightServedPerSecondChangeDetector pins TODAY'S exact
+// measured split: no ban arms, and each later round admits ~16 of 60 (RatePerSec
+// 8 refills across the round, burst 64).
+//
+// P28-31 (P28-30 item 2): this is a CHANGE-DETECTOR, not a product requirement,
+// and its name says so. banned_sources == 0 holds only because BanAfter counts
+// CONSECUTIVE denials while admission.go zeroes violations on every admitted
+// dial — so the rate-8 refill interleaves successes and a run of 50 never forms.
+// Whether that counting rule SHOULD change is the reserved architect/owner
+// decision (P28-29_BOUNDARY_TRUTH.md §2), not taken here. When it does change,
+// this cell reddens and its message says the measurement moved; the property
+// cell above is the one that must stay green.
+func TestP2827_CurrentSplitIsEightServedPerSecondChangeDetector(t *testing.T) {
+	const fleet = 60
+	wsURL, l := p2827SustainedHL(t)
+	rounds := p2827SustainedConcurrentRounds(t, wsURL, "shared-fleet-token", l)
+	banned := l.bannedSources()
+
 	if banned != 0 {
-		t.Fatalf("banned_sources = %d after 6 concurrent rounds of 60: the measured boundary "+
-			"is banned_sources=0 (permanent partial service, not a ban) — if this now bans, "+
-			"the counting rule changed and P28-29_BOUNDARY_TRUTH.md §2 must be re-measured",
-			banned)
+		t.Fatalf("banned_sources = %d after 6 concurrent rounds of 60: the measured split has "+
+			"CHANGED (it was 0 — permanent partial service, not a ban). If this is the reserved "+
+			"counting-rule decision landing, re-measure P28-29_BOUNDARY_TRUTH.md §2 and update "+
+			"this change-detector; if it is not, the counting rule moved by accident", banned)
+	}
+	// The measured shape: r2=20/40 then a FLAT 16/44 for r3-r6, i.e. a band of
+	// 16-20 admitted. +-4 is tight enough to catch a split change in either
+	// direction (a ban drops it to 0, an unbounded limiter to 60) and loose
+	// enough not to redden on scheduler jitter of one or two dials.
+	for i, r := range rounds[1:] {
+		if r.admitted < 12 || r.admitted > 24 {
+			t.Fatalf("round %d admitted %d of %d (refused %d): the measured split has CHANGED — "+
+				"rounds 2-6 were 20/40 then a flat 16/44 at RatePerSec 8 / burst 64. This cell "+
+				"detects that change; it does not require the old number",
+				i+2, r.admitted, fleet, r.refused)
+		}
 	}
 }
+
+// seqGap is the gap between the sequential cell's rounds, and the source of the
+// "+Ns" labels it prints. It is the one number that makes this cell's claim
+// TRUE: at seqGap a round refills ~8 tokens and leaves a run of ~52 consecutive
+// denials, which crosses BanAfter=50. A longer gap refills more per round and the
+// run shortens; the concurrent cells use roundGap because a CONCURRENT round
+// interleaves its admissions and never forms the run at any gap.
+const seqGap = time.Second
+
+// p2827LimiterClock is a limiter clock the test advances explicitly instead of
+// letting wall time advance it. It exists because the sequential cell's claim is
+// about ORDER — a round of denials that are consecutive — and wall-clock refill
+// during a round is what breaks that order on a slow or instrumented host.
+//
+// P28-31 (P28-30, new finding): this cell was -race FRAGILE. The parent measured
+// 1 PASS then 4 FAIL at n=5 under -race (P28-31 re-measured 2 PASS / 3 FAIL at
+// n=5 at 6b3b7d5, 0 DATA RACE reports in either run — no product defect). The
+// mechanism is the refill, not a race: the race detector slows the dial loop
+// enough that a round's wall time crosses a refill interval, the limiter grants a
+// token MID-ROUND, that admission zeroes violations, and the consecutive-denial
+// run is split — measured as 9/51 with banned_sources=0 instead of 8/52 with
+// banned_sources=2. The cell's verdict therefore depended on host speed.
+//
+// Fix: hold the limiter clock still for the duration of each round and advance it
+// by exactly seqGap between rounds. Then a round's refill is a function of the
+// test's own arithmetic, not of how long the dials took, so the cell pins the
+// ordering at any speed — uninstrumented, -race, or a loaded CI box. Nothing in
+// the product changes: this is the limiter's own injected clock (`l.now`), the
+// same seam p2820Limiter uses.
+//
+// atomic.Int64 rather than a plain time.Time because the server goroutines read
+// the clock concurrently with the test advancing it; a plain field would be a
+// genuine data race in the test, which is exactly what this unit must not add.
+type p2827LimiterClock struct{ nanos atomic.Int64 }
+
+func newP2827LimiterClock(start time.Time) *p2827LimiterClock {
+	c := &p2827LimiterClock{}
+	c.nanos.Store(start.UnixNano())
+	return c
+}
+
+// Now is the limiter's clock seam.
+func (c *p2827LimiterClock) Now() time.Time { return time.Unix(0, c.nanos.Load()) }
+
+// Advance moves the clock forward by d, as one whole step between rounds.
+func (c *p2827LimiterClock) Advance(d time.Duration) { c.nanos.Add(int64(d)) }
 
 // TestP2827_SequentialRedialStillBans keeps the SEQUENTIAL shape as its own
 // named cell, so the ordering the ban needs is documented rather than relied on
 // silently.
 //
 // This is the shape the old boundary cell used and the ONLY one of the two that
-// arms the ban: one round of 60 dialled back-to-back completes in ~11-15ms, so
-// after the burst drains its ~48 denials are consecutive and cross BanAfter=50.
-// It is a true statement about the limiter and a FALSE portrait of a fleet, and
-// naming both is the point (P28-28 B-1).
+// arms the ban: one round of 60 dialled back-to-back drains the burst, and the
+// ~52 denials that follow are CONSECUTIVE, so they cross BanAfter=50. It is a
+// true statement about the limiter and a FALSE portrait of a fleet, and naming
+// both is the point (P28-28 B-1).
+//
+// Time is driven by p2827LimiterClock, not by wall time, for the -race reason
+// documented on that type: without it this cell's verdict tracked host speed.
 func TestP2827_SequentialRedialStillBans(t *testing.T) {
 	const fleet = 60
 	srv := NewServer("", "shared-fleet-token", t.TempDir()+"/registry.json")
@@ -267,19 +386,25 @@ func TestP2827_SequentialRedialStillBans(t *testing.T) {
 	srv.SetE2E("shared-fleet-token", true)
 	srv.SetAdmission(DefaultAdmissionConfig())
 
+	// Deterministic limiter time: frozen inside a round, advanced one seqGap
+	// between rounds.
+	clock := newP2827LimiterClock(time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC))
+	srv.admission.now = clock.Now
+
 	ts := httptest.NewServer(srv.mux)
 	defer ts.Close()
 	wsURL := strings.Replace(ts.URL, "http", "ws", 1) + "/ws"
 
 	const token = "shared-fleet-token"
 	a1, r1 := p2827Fleet(t, wsURL, token, fleet)
-	time.Sleep(time.Second)
+	clock.Advance(seqGap)
 	a2, r2 := p2827Fleet(t, wsURL, token, fleet)
-	time.Sleep(time.Second)
+	clock.Advance(seqGap)
 	a3, r3 := p2827Fleet(t, wsURL, token, fleet)
 
-	t.Logf("sequential storm=%d/%d | +1s=%d/%d | +2s=%d/%d banned_sources=%d",
-		a1, r1, a2, r2, a3, r3, srv.admission.bannedSources())
+	// The labels are derived from seqGap, so they cannot misreport the gaps.
+	t.Logf("sequential (limiter clock frozen in-round) storm=%d/%d | +%s=%d/%d | +%s=%d/%d banned_sources=%d",
+		a1, r1, seqGap, a2, r2, 2*seqGap, a3, r3, srv.admission.bannedSources())
 
 	if a1 != fleet || r1 != 0 {
 		t.Fatalf("the storm itself must be admitted: got %d admitted / %d refused", a1, r1)
