@@ -478,20 +478,24 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 					// replaces a write mutex it does not own. If the entry
 					// belongs to a live DIRECT socket, replacing it hands that
 					// socket's pong path (writeAgentFrameLocked) and
-					// writeToAgentLocked a foreign mutex. An entry that belongs
-					// to this lane — nil, or another virtualConn's — is
-					// replaced, so the mutex travels with the conns entry and a
-					// displaced session leaves no stale entry behind. Same rule
-					// as both direct registration sites (server_ws.go:367,
-					// :390): never replace a populated entry blindly.
+					// writeToAgentLocked a foreign mutex.
+					//
+					// P28-16: ownership is a fact about the mutex entry, not
+					// about the conns map. `prev == nil` does NOT mean this lane
+					// owns the entry: a direct arrival arms its mutex before
+					// forwardArrival (server_ws.go:321) and only registers after
+					// it returns (:366, :389), so while that arrival is parked
+					// the conns entry is nil and the mutex entry is populated and
+					// owned by that arrival's deliver closure. Installing here
+					// would leave the arrival's own registration publishing a
+					// foreign mutex over a live socket. Install only when the
+					// entry is empty (nothing to displace) or the conns entry
+					// being displaced is another virtualConn from this lane.
 					s.mu.Lock()
 					prev := s.conns[agentID]
 					s.conns[agentID] = vc
-					relayOwned := prev == nil
-					if pv, isVirtual := prev.(*virtualConn); isVirtual && pv != nil {
-						relayOwned = true
-					}
-					if relayOwned || s.connWriteMu[agentID] == nil {
+					_, displacedVirtual := prev.(*virtualConn)
+					if s.connWriteMu[agentID] == nil || displacedVirtual {
 						s.connWriteMu[agentID] = &session.writeMu
 					}
 					s.mu.Unlock()

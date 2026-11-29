@@ -364,11 +364,16 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		s.sessions.CreateSession(agentID)
 		s.mu.Lock()
 		s.conns[agentID] = conn
-		if s.connWriteMu[agentID] == nil {
-			// P28-13: publish the mutex THIS arrival armed, never a second one
-			// (see the direct-registration site below).
-			s.connWriteMu[agentID] = writeMu
-		}
+		// P28-16: publish the mutex THIS arrival armed, unconditionally. Compared
+		// with a publish-if-nil rule, the only case this changes is the one that
+		// matters: a refused peer can delete this arrival's entry while it is
+		// parked in forwardArrival, a third arrival can then mint a replacement,
+		// and this arrival's deliver closure still holds the instance armed at
+		// :321. Publishing-if-nil would keep that foreign entry, leaving the live
+		// socket with one mutex for its uplink deliver closure and another for its
+		// pong/command path. connWriteLock returns the existing entry when one
+		// exists (:81-83), so outside the delete/re-mint window this is a no-op.
+		s.connWriteMu[agentID] = writeMu
 		s.mu.Unlock()
 		s.noteForwardLink(agentID, link)
 		if s.tokenTTL > 0 {
@@ -387,15 +392,15 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Store connection
 	s.mu.Lock()
 	s.conns[agentID] = conn
-	if s.connWriteMu[agentID] == nil {
-		// P28-13: publish the mutex THIS arrival armed rather than minting a
-		// second one. A refused peer arrival can legitimately delete the entry
-		// while this arrival was parked in forwardArrival; the deliver closure
-		// already captured writeMu, so registration has to install that same
-		// instance or the socket ends up with two mutexes and one of them
-		// unreachable from the pong path.
-		s.connWriteMu[agentID] = writeMu
-	}
+	// P28-16: publish the mutex THIS arrival armed rather than minting a second
+	// one, and publish it unconditionally. A refused peer arrival can legitimately
+	// delete the entry while this arrival was parked in forwardArrival, and a third
+	// arrival can mint a replacement before this one registers; the deliver closure
+	// already captured writeMu, so registration has to install that same instance
+	// or the socket ends up with two mutexes, one of them unreachable from the pong
+	// path. Publishing-if-nil keeps whatever instance won that window, which is the
+	// same defect from the other side.
+	s.connWriteMu[agentID] = writeMu
 	s.mu.Unlock()
 
 	// Check if this agent was recently updated. If so, the old process is
