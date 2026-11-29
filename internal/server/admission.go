@@ -17,6 +17,17 @@ package server
 //     loop gets a fresh ephemeral port every attempt, so host:port would mint
 //     an unbounded key space). Rate and burst are configurable; repeated
 //     violation inside the window turns into a short BAN.
+//
+//     P28-25 (P28-24 B1): for an AUTHENTICATED dial the bucket is keyed on the
+//     presented CREDENTIAL, not on the peer address. Address keying bans a
+//     shared-NAT fleet's whole egress — measured: 60 agents behind one address
+//     at the shipped 1s backoff crossed the 50-denial threshold in round 2 and
+//     every socket was closed at Accept for a minute. A legitimate fleet
+//     presents N distinct valid tokens from ONE address; hashing the credential
+//     gives it N buckets and one ban per looping identity. The address key is
+//     kept for dials that present no accepted credential — that is the flood
+//     shape (the incident was a plaintext loop with no token), and it is the
+//     only shape the listener can recognise before HTTP headers are read.
 //  2. The ban is enforced in two places, cheapest first:
 //       - admissionListener.Accept() closes a banned source's socket before
 //         net/http ever sees it — no handler goroutine, no TLS handshake, no
@@ -32,13 +43,16 @@ package server
 //     GET /api/v1/metrics and inside /api/v1/health, so a flood is readable
 //     while the log is quiet — the defect D2 of the incident.
 //
-// Memory bound: the key space is capped at admissionMaxSources. On overflow
-// the sweeper drops entries that have been idle longer than
-// admissionEntryTTL (bans included), so a spoofed-source flood cannot grow
-// the map instead of the counters. No goroutine, no timer, no per-dial
-// allocation beyond one map entry per distinct source.
+// Memory bound: the key space is capped at admissionMaxSources. On overflow a
+// rate-limited sweeper drops entries that have been idle longer than
+// admissionEntryTTL, and every other insertion evicts ONE entry that is not
+// under a live ban — a ban is never evicted before it expires, and when every
+// entry is banned the new insertion is refused instead of the ban being
+// discarded (P28-24 F4). No goroutine, no timer, no per-dial allocation beyond
+// one map entry per distinct source.
 
 import (
+	"crypto/sha256"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -50,6 +64,15 @@ const (
 	admissionMaxSources = 4096
 	// admissionEntryTTL is how long an idle source keeps its bucket/violations.
 	admissionEntryTTL = 5 * time.Minute
+	// admissionSweepInterval bounds how often the full-map sweep may run. The
+	// sweep is O(admissionMaxSources) under the limiter's global mutex: measured
+	// 81.5-89.4µs per new-source decision once the map is full (P28-24 F4),
+	// i.e. a per-dial cost that appears exactly under the spoofed-source flood
+	// the bound exists for, and it serialises every other source's admission.
+	// At most one full sweep per interval (~4/s ≈ 0.4ms/s of a core); every
+	// other insertion evicts one non-banned entry, so the per-dial cost at the
+	// cap is one map iteration in the common case instead of a 4096-entry scan.
+	admissionSweepInterval = 250 * time.Millisecond
 	// admissionRefusalWorkPerSec bounds how many DROPPED DIALS this process
 	// will spend syscalls on per second. Measured on the acceptance host, one
 	// accept+close pair costs ~93µs of the process's own CPU (a bare
@@ -62,6 +85,18 @@ const (
 	// accepting. 160/s ≈ 1.5% of one core of refusal work, leaving room for
 	// the HTTP/WebSocket refusal path of the burst that does get through.
 	admissionRefusalWorkPerSec = 160
+	// admissionRefusalSleep is the pace applied per dropped dial once the
+	// per-second allowance is spent. P28-24 F3: 160 is the UN-SLEPT allowance,
+	// not the achieved bound even on the paced path — the counter resets each
+	// second and the first 160 dials cost no sleep, so the worker's steady-state
+	// drain is ~160 + (remaining time / 6ms) and was measured at 305-358 dials/s
+	// (three runs). P28-25 (F2) moved that sleep out of the accept goroutine, so
+	// the ACHIEVED drop rate is now the offered rate — the accept loop sheds
+	// without sleeping — and the measured cost of a refused dial is 58µs
+	// (23.75% of a core at 4,087 dropped/s) against 143µs with admission OFF
+	// (143.67%). The budget still bounds the sleeping worker; it no longer bounds
+	// what the listener accepts, which is the trade F2 asked for.
+	admissionRefusalSleep = 6 * time.Millisecond
 )
 
 // AdmissionConfig is the per-source admission policy. Zero values resolve to
@@ -71,30 +106,61 @@ type AdmissionConfig struct {
 	Burst      int           // dials a source may make back to back
 	BanAfter   int           // denials inside BanWindow that trigger a ban
 	BanFor     time.Duration // ban length once triggered
+	BanWindow  time.Duration // window over which denials accumulate toward a ban
 	Disabled   bool          // opt-out, for the falsifying (red) measurement only
 }
 
 // DefaultAdmissionConfig is the shipped policy: 5 dials/s sustained, 30 in a
-// burst, ban 60s after 50 denials inside one window. A legitimate agent that
+// burst, ban 60s after 50 denials inside a 60s window. A legitimate agent that
 // reconnects after a crash cannot reach 50 denials — every successful
 // admission refills the burst and clears the violation count — while a
-// zero-backoff loop reaches it in milliseconds.
+// zero-backoff loop reaches it in milliseconds. P28-25/P28-24 F5: the window
+// is real — a denial older than BanWindow no longer counts toward the next ban,
+// so a NAT peer that misses a token twice an hour cannot accumulate one.
 func DefaultAdmissionConfig() AdmissionConfig {
 	return AdmissionConfig{
 		RatePerSec: 5,
 		Burst:      30,
 		BanAfter:   50,
 		BanFor:     60 * time.Second,
+		BanWindow:  60 * time.Second,
 	}
 }
 
-// sourceKey is a peer address reduced to its IP, as a comparable value with
-// no allocation on the hot path. The incident flood is ~4,400 dials/s and the
-// accept loop runs on every one of them: net.SplitHostPort+IP.String() there
-// costs an allocation pair per dial, which is exactly the kind of per-rejected-
-// dial cost this unit exists to remove. IPv4 is stored in its v4-in-v6 form so
-// one source cannot appear as two keys.
-type sourceKey [16]byte
+// keyKind separates the two key spaces. Without it a credential hash that
+// happened to look like an IPv4-mapped address would share a bucket with that
+// address; with it the two can never collide.
+type keyKind uint8
+
+const (
+	keyHost     keyKind = iota // peer address (unauthenticated dials)
+	keyIdentity                // hash of an accepted credential
+)
+
+// sourceKey is a comparable map key with no allocation on the hot path. The
+// incident flood is ~4,400 dials/s and the accept loop runs on every one of
+// them: net.SplitHostPort+IP.String() there costs an allocation pair per dial,
+// which is exactly the kind of per-rejected-dial cost this unit exists to
+// remove. IPv4 is stored in its v4-in-v6 form so one source cannot appear as
+// two keys.
+type sourceKey struct {
+	kind keyKind
+	v    [16]byte
+}
+
+// identityKeyFromCredential derives a bucket key from a credential the server
+// has already accepted. Only the hash is retained: the map must never hold a
+// live token, and a 16-byte key keeps the entry the same size class as an
+// address key. Collisions are harmless — they share one bucket between two
+// valid credentials, which is still a per-identity bucket rather than one per
+// egress address — and cannot be steered, because the credential is issued by
+// the server.
+func identityKeyFromCredential(cred string) sourceKey {
+	sum := sha256.Sum256([]byte(cred))
+	k := sourceKey{kind: keyIdentity}
+	copy(k.v[:], sum[:16])
+	return k
+}
 
 // sourceKeyFromAddr derives the key from a live net.Addr (listener path).
 func sourceKeyFromAddr(a net.Addr) sourceKey {
@@ -106,11 +172,18 @@ func sourceKeyFromAddr(a net.Addr) sourceKey {
 		return k
 	}
 	if v4 := t.IP.To4(); v4 != nil {
-		k[10], k[11] = 0xff, 0xff
-		copy(k[12:], v4)
+		k.v[10], k.v[11] = 0xff, 0xff
+		copy(k.v[12:], v4)
 		return k
 	}
-	copy(k[:], t.IP)
+	// P28-25 (P28-24 F4): aggregate IPv6 by /64. One host owns a /64, so keying
+	// on the full address made the limiter decorative for an IPv6 client —
+	// measured 5,000/5,000 distinct addresses in one /64 admitted, 0 limited.
+	// The first 8 bytes are the routed prefix; the interface id is the host.
+	copy(k.v[:], t.IP)
+	for i := 8; i < 16; i++ {
+		k.v[i] = 0
+	}
 	return k
 }
 
@@ -126,11 +199,14 @@ func sourceKeyFromString(remote string) sourceKey {
 		return k
 	}
 	if v4 := ip.To4(); v4 != nil {
-		k[10], k[11] = 0xff, 0xff
-		copy(k[12:], v4)
+		k.v[10], k.v[11] = 0xff, 0xff
+		copy(k.v[12:], v4)
 		return k
 	}
-	copy(k[:], ip)
+	copy(k.v[:], ip)
+	for i := 8; i < 16; i++ {
+		k.v[i] = 0
+	}
 	return k
 }
 
@@ -139,6 +215,7 @@ type admissionEntry struct {
 	tokens      float64
 	last        time.Time
 	violations  int
+	winStart    time.Time // start of the window the violations count in (F5)
 	bannedUntil time.Time
 }
 
@@ -149,6 +226,7 @@ type admissionLimiter struct {
 
 	mu      sync.Mutex
 	entries map[sourceKey]*admissionEntry
+	lastSweep time.Time // guards admissionSweepInterval (F4)
 
 	limited atomic.Int64 // dials refused by this limiter (monotonic)
 	open    atomic.Int64 // transport connections currently open (gauge)
@@ -233,8 +311,14 @@ func (l *admissionLimiter) allowKey(host sourceKey) bool {
 	l.mu.Lock()
 	e := l.entries[host]
 	if e == nil {
-		if len(l.entries) >= admissionMaxSources {
-			l.sweepLocked(now)
+		// P28-25 (P28-24 F4): at the cap the sweep may evict one non-banned
+		// entry; when every entry is banned it refuses, and a live ban is
+		// never traded for room. An attacker that floods new sources can
+		// therefore grow the counters, not erase its own ban.
+		if len(l.entries) >= admissionMaxSources && !l.sweepLocked(now) {
+			l.mu.Unlock()
+			l.limited.Add(1)
+			return false
 		}
 		e = &admissionEntry{tokens: float64(l.cfg.Burst), last: now}
 		l.entries[host] = e
@@ -243,6 +327,13 @@ func (l *admissionLimiter) allowKey(host sourceKey) bool {
 		l.mu.Unlock()
 		l.limited.Add(1)
 		return false
+	}
+	// P28-25 (P28-24 F5): "denials INSIDE ONE WINDOW" — a window is the
+	// BanWindow following its first denial, so denials older than that no
+	// longer count. Without this line the counter was cumulative until a dial
+	// succeeded, which bans a NAT peer that misses a token twice an hour.
+	if e.violations > 0 && now.Sub(e.winStart) > l.cfg.BanWindow {
+		e.violations = 0
 	}
 	// Refill, capped at burst. A source that stays under the rate never
 	// depletes its bucket, which is why a legitimate client is never limited.
@@ -254,38 +345,58 @@ func (l *admissionLimiter) allowKey(host sourceKey) bool {
 	if e.tokens >= 1 {
 		e.tokens--
 		e.violations = 0
+		e.winStart = time.Time{}
 		l.mu.Unlock()
 		return true
+	}
+	if e.violations == 0 {
+		e.winStart = now
 	}
 	e.violations++
 	if e.violations >= l.cfg.BanAfter {
 		e.bannedUntil = now.Add(l.cfg.BanFor)
 		e.violations = 0
+		e.winStart = time.Time{}
 	}
 	l.mu.Unlock()
 	l.limited.Add(1)
 	return false
 }
 
-// sweepLocked drops expired bans and idle entries when the map hits its cap,
-// and evicts one arbitrary entry if the sweep freed nothing (every source in
-// the map is active). Called with mu held. The map can therefore never exceed
-// admissionMaxSources, even under a spoofed-source flood where no entry is
-// ever idle: an attacker grows the COUNTERS, not the heap.
-func (l *admissionLimiter) sweepLocked(now time.Time) {
+// sweepLocked makes room at the map cap and reports whether it did. Called
+// with mu held. The full 4096-entry scan runs at most once per
+// admissionSweepInterval; between sweeps the room comes from evicting ONE
+// entry that is not under a live ban, which is one map iteration instead of
+// 81.5-89.4µs under the global mutex on every new source. A live ban is never
+// evicted: when all entries are banned this returns false and the caller
+// refuses the new insertion — the map therefore never exceeds
+// admissionMaxSources without discarding ban state, so a spoofed-source flood
+// grows the COUNTERS, not the heap, and cannot launder its own ban.
+func (l *admissionLimiter) sweepLocked(now time.Time) bool {
+	if l.lastSweep.IsZero() || now.Sub(l.lastSweep) >= admissionSweepInterval {
+		l.lastSweep = now
+		for host, e := range l.entries {
+			if !e.bannedUntil.IsZero() && now.Before(e.bannedUntil) {
+				continue // live ban: not evictable
+			}
+			expiredBan := !e.bannedUntil.IsZero() && !now.Before(e.bannedUntil)
+			idle := now.Sub(e.last) > admissionEntryTTL
+			if expiredBan || idle {
+				delete(l.entries, host)
+			}
+		}
+	}
+	if len(l.entries) < admissionMaxSources {
+		return true
+	}
 	for host, e := range l.entries {
-		expiredBan := !e.bannedUntil.IsZero() && !now.Before(e.bannedUntil)
-		idle := now.Sub(e.last) > admissionEntryTTL
-		if expiredBan || idle {
-			delete(l.entries, host)
+		if !e.bannedUntil.IsZero() && now.Before(e.bannedUntil) {
+			continue
 		}
+		delete(l.entries, host)
+		return true
 	}
-	if len(l.entries) >= admissionMaxSources {
-		for host := range l.entries {
-			delete(l.entries, host)
-			break
-		}
-	}
+	return false
 }
 
 // boundRefusalWork caps the rate at which this process itself closes refused
@@ -306,7 +417,7 @@ func (l *admissionLimiter) boundRefusalWork() {
 	over := l.workCount > admissionRefusalWorkPerSec
 	l.workMu.Unlock()
 	if over {
-		time.Sleep(6 * time.Millisecond)
+		time.Sleep(admissionRefusalSleep)
 	}
 }
 
@@ -327,13 +438,54 @@ func (l *admissionLimiter) bannedSources() int {
 	return n
 }
 
+// admissionPacer takes the cost of closing refused dials off the accept loop.
+// P28-24 F2: pacing with a sleep inside Accept() made ONE banning source the
+// queue for every other source — a legitimate client's connect-to-first-byte
+// went from p50 0ms to 410ms at 1,200 offered/s and 1,502ms unthrottled,
+// because the single accept goroutine slept once per over-budget dial and every
+// other source's dial waited behind those sleeps. The accept loop now hands the
+// refused socket to a bounded worker queue and continues accepting, so the
+// budget still bounds the CPU spent on refused dials while the listener keeps
+// serving other sources. When the queue is full the socket is closed inline
+// WITHOUT a sleep: shedding costs the kernel an accept-queue entry, while
+// blocking costs every other source the pacing interval.
+type admissionPacer struct {
+	ch  chan net.Conn
+	lim *admissionLimiter
+}
+
+func newAdmissionPacer(lim *admissionLimiter) *admissionPacer {
+	p := &admissionPacer{ch: make(chan net.Conn, 256), lim: lim}
+	go p.run()
+	return p
+}
+
+// offer hands a refused socket to the worker, or reports that the queue is
+// saturated so the caller closes it inline.
+func (p *admissionPacer) offer(c net.Conn) bool {
+	select {
+	case p.ch <- c:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *admissionPacer) run() {
+	for c := range p.ch {
+		_ = c.Close()
+		p.lim.boundRefusalWork()
+	}
+}
+
 // admissionListener wraps the TCP listener and drops a banned source's socket
 // before net/http accepts it: no per-connection goroutine, no TLS handshake,
 // no upgrade buffers. Accept() loops instead of returning the refused conn,
 // which is what keeps goroutine count flat under a flood.
 type admissionListener struct {
 	net.Listener
-	lim *admissionLimiter
+	lim   *admissionLimiter
+	pacer *admissionPacer
 }
 
 func (l *admissionListener) Accept() (net.Conn, error) {
@@ -343,8 +495,7 @@ func (l *admissionListener) Accept() (net.Conn, error) {
 			return nil, err
 		}
 		if l.lim != nil && l.lim.bannedAddr(c.RemoteAddr()) {
-			c.Close()
-			l.lim.boundRefusalWork()
+			l.dropRefused(c)
 			continue
 		}
 		if l.lim != nil {
@@ -353,6 +504,21 @@ func (l *admissionListener) Accept() (net.Conn, error) {
 		}
 		return c, nil
 	}
+}
+
+// dropRefused closes a banned source's socket without making the accept loop
+// wait for the pacing budget. With no pacer (listener-only harnesses) the
+// budget is applied inline, which is the pre-P28-25 behaviour.
+func (l *admissionListener) dropRefused(c net.Conn) {
+	if l.pacer != nil {
+		if l.pacer.offer(c) {
+			return
+		}
+		_ = c.Close()
+		return
+	}
+	_ = c.Close()
+	l.lim.boundRefusalWork()
 }
 
 // admissionConn releases the open-connection gauge exactly once, whoever

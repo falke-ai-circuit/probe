@@ -130,6 +130,30 @@ func (s *Server) completeUpdatePromotion(agentID string, oldPID int) {
 	s.purgeCanaryRegistryRow(agentID)
 }
 
+// admissionCredential returns the credential this dial presents IF the server
+// accepts it, and "" otherwise. It is the admission key's input (P28-25/B1), so
+// it answers exactly the question the auth block below answers, and it refuses
+// to answer "authenticated" when no token is configured at all: isValidToken
+// is total in that configuration, and a total answer would key every anonymous
+// dial on its own random header, which is a key-space mint.
+// Only accepted credentials reach the hash — an unvalidated header is never a
+// key input.
+func (s *Server) admissionCredential(authHeader string) string {
+	if authHeader == "" || s.token == "" {
+		return ""
+	}
+	if s.isValidToken(authHeader) {
+		return strings.TrimPrefix(authHeader, "Bearer ")
+	}
+	if strings.HasPrefix(authHeader, "Bearer ") {
+		cred := strings.TrimPrefix(authHeader, "Bearer ")
+		if s.isValidRelayCredential(cred) {
+			return cred
+		}
+	}
+	return ""
+}
+
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// P28-20: per-source admission, decided BEFORE the upgrade and before the
 	// hello is parsed. The refusal costs an HTTP response and nothing else —
@@ -137,7 +161,22 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// goroutine that outlives the close. This is the handler-level half of the
 	// boundary; admissionListener.Accept() is the cheaper half, and a banned
 	// source never reaches this function at all.
-	if !s.admission.allow(r.RemoteAddr) {
+	// P28-25 (P28-24 B1): the bucket is keyed on the presented CREDENTIAL when
+	// the server accepts it, and on the peer address only when it does not. A
+	// fleet of N agents behind one NAT address holds N buckets and cannot ban
+	// its own egress; a dial with no accepted credential is the flood shape and
+	// keeps the address key the listener can recognise.
+	//
+	// The credential is available here: it is the Authorization header, read
+	// before Upgrade (server_ws.go's auth block below, unchanged, does the same
+	// comparison). Hoisting the validity test above the admission decision is
+	// what makes the key trustworthy — keying on an UNVALIDATED header would
+	// let one attacker mint an unbounded key space with random strings.
+	admKey := sourceKeyFromString(r.RemoteAddr)
+	if cred := s.admissionCredential(r.Header.Get("Authorization")); cred != "" {
+		admKey = identityKeyFromCredential(cred)
+	}
+	if !s.admission.allowKey(admKey) {
 		w.Header().Set("Connection", "close")
 		http.Error(w, "too many connection attempts", http.StatusTooManyRequests)
 		return

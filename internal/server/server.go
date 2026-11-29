@@ -672,7 +672,9 @@ func (s *Server) serveWithAdmission() error {
 	if err != nil {
 		return err
 	}
-	return s.srv.Serve(&admissionListener{Listener: ln, lim: s.admission})
+	// P28-25 (P28-24 F2): the pacer keeps the refusal-work budget off the
+	// accept goroutine, so a banned flood no longer delays other sources.
+	return s.srv.Serve(&admissionListener{Listener: ln, lim: s.admission, pacer: newAdmissionPacer(s.admission)})
 }
 
 // StartTLS begins listening with TLS. When the server was constructed with a
@@ -749,7 +751,7 @@ func (s *Server) StartTLS(certFile, keyFile string) error {
 	if err != nil {
 		return err
 	}
-	return s.srv.ServeTLS(&admissionListener{Listener: ln, lim: s.admission}, s.certFile, s.keyFile)
+	return s.srv.ServeTLS(&admissionListener{Listener: ln, lim: s.admission, pacer: newAdmissionPacer(s.admission)}, s.certFile, s.keyFile)
 }
 
 // Close shuts down the server, stops the stale-detector goroutine, and stops
