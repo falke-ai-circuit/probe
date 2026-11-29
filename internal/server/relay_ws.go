@@ -375,6 +375,13 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 		// never registers ("envelope parse error: invalid character ':'") and
 		// the channel closes agent-less. One shared helper, not a second copy
 		// of the decrypt logic.
+		// P28-09 (site c): the PRE-DECRYPT bytes are what a re-forwarded
+		// channel must carry upstream — the same sealed-frame invariant the
+		// direct arrival path restores. The decrypted copy is for local
+		// parsing only; handing it to forwardArrival re-sent a plaintext
+		// registration one hop further out, where an E2E-active upstream
+		// dropped it exactly as OVH dropped radxa's.
+		payloadRaw := payload
 		plain, active, derr := s.decryptAgentPayload(payload)
 		if derr != nil {
 			log.Printf("[server] relay %s channel %d: e2e decrypt error: %v", reg.RelayID, chanID, derr)
@@ -429,7 +436,7 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 					if s.forwardPolicyFor(agentID) == PolicyRelayAll {
 						link, ferr := s.forwardArrival(agentID, session.chain, func(p []byte) {
 							_ = vc.WriteMessage(websocket.TextMessage, p)
-						}, payload)
+						}, payloadRaw)
 						if ferr != nil {
 							s.refuseRelayChannel(session, chanID, ferr)
 							log.Printf("[server] relayed agent %s refused: %v", agentID, ferr)

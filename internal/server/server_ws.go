@@ -34,6 +34,23 @@ func (s *Server) writeToAgentLocked(agentID string, conn Conn, v interface{}) er
 	return conn.WriteJSON(v)
 }
 
+// connWriteLock returns the per-connection write mutex for agentID, creating it
+// on first use. One mutex per connection, whoever asks first: the arrival path
+// must arm it BEFORE forwardArrival, because the uplink can deliver an upstream
+// frame back through the forward link before ForwardAgent returns (P28-09).
+// Replacing a populated map entry would hand two callers different mutexes for
+// one socket — the unlocked-writer race under another name.
+func (s *Server) connWriteLock(agentID string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if mu := s.connWriteMu[agentID]; mu != nil {
+		return mu
+	}
+	mu := &sync.Mutex{}
+	s.connWriteMu[agentID] = mu
+	return mu
+}
+
 // updatePromotionKillDelay is how long the server waits for the promoted agent
 // to stabilise before ordering the kill of its predecessor. A variable so the
 // completion path can be tested without a three-second sleep per run.
@@ -167,6 +184,15 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// P28-09 (sealed-frame invariant): keep the bytes the agent actually sent.
+	// The decrypt below replaces firstData with plaintext for LOCAL parsing
+	// (agent id, policy); the forwarded channel must carry the agent's own
+	// frame. Handing the plaintext to the uplink made the registration frame
+	// the only unsealed frame on a sealed channel, so an E2E-active upstream
+	// failed the AEAD tag check and dropped it — vc.agentID never set and
+	// active_agents stayed 0 while every later frame decrypted fine.
+	firstDataRaw := firstData
+
 	if msgType == websocket.BinaryMessage {
 		// P23-12 (input: P23-07 CHECK 6): an E2E-active agent's first frame is
 		// BinaryMessage — AES-GCM ciphertext of its agent-info envelope (agent.go
@@ -247,10 +273,25 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// `relay_all` register upstream and leave a read-only mirror behind. A
 	// refused forward is answered with its named code and the socket closes —
 	// never a silent local registration the policy did not ask for.
+	// P28-09 (A1): the deliver closure runs on the uplink read goroutine while
+	// handleMessages answers pings and forwardToAgent writes commands on the
+	// SAME socket. Every agent-ward writer serialises through connWriteMu —
+	// this bare WriteMessage was the one that did not, and once registration
+	// started succeeding it panicked the process at gorilla flushFrame
+	// ("concurrent write to websocket connection"), taking every agent on the
+	// hop with it. The mutex is armed before forwardArrival because the
+	// upstream can answer before ForwardAgent returns.
+	writeMu := s.connWriteLock(agentID)
 	link, ferr := s.forwardArrival(agentID, Chain{}, func(p []byte) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
 		_ = conn.WriteMessage(websocket.TextMessage, p)
-	}, firstData)
+	}, firstDataRaw)
 	if ferr != nil {
+		// Nothing registered: the mutex armed above belongs to no connection.
+		s.mu.Lock()
+		delete(s.connWriteMu, agentID)
+		s.mu.Unlock()
 		code, _ := isForwardRefusal(ferr)
 		log.Printf("[server] agent %s refused at arrival: %v", agentID, ferr)
 		writeForwardRefusal(conn, code, ferr)
@@ -268,7 +309,9 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		s.sessions.CreateSession(agentID)
 		s.mu.Lock()
 		s.conns[agentID] = conn
-		s.connWriteMu[agentID] = &sync.Mutex{}
+		if s.connWriteMu[agentID] == nil {
+			s.connWriteMu[agentID] = &sync.Mutex{}
+		}
 		s.mu.Unlock()
 		s.noteForwardLink(agentID, link)
 		if s.tokenTTL > 0 {
@@ -287,7 +330,9 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Store connection
 	s.mu.Lock()
 	s.conns[agentID] = conn
-	s.connWriteMu[agentID] = &sync.Mutex{}
+	if s.connWriteMu[agentID] == nil {
+		s.connWriteMu[agentID] = &sync.Mutex{}
+	}
 	s.mu.Unlock()
 
 	// Check if this agent was recently updated. If so, the old process is

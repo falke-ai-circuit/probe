@@ -147,9 +147,16 @@ func (s *Server) reRegisterAgentRow(agentID string, deliver func([]byte)) (*Forw
 	if err != nil {
 		return nil, fmt.Errorf("agent %s is not in the registry: %w", agentID, err)
 	}
-	first, err := json.Marshal(protocol.Envelope{
+	// P28-09 (site b): the uplink is a peer, not a viewer. Emit the SAME wire
+	// shape the agent itself would have sent — sealed when this hop's posture
+	// is active — so a shared-token upstream decrypts the registration exactly
+	// as it decrypts the agent's steady-state frames. A plaintext json.Marshal
+	// here was a second author of the registration frame and could never
+	// register under an E2E-active upstream, while the agent's own frames kept
+	// flowing sealed.
+	_, first, err := s.encryptAgentFrame(protocol.Envelope{
 		Type: "agent_info",
-	 ID:   "fwd-toggle-" + nowRFC3339(),
+		ID:   "fwd-toggle-" + nowRFC3339(),
 		Result: json.RawMessage(mustMarshalRaw(protocol.AgentInfo{
 			Name:         rec.Name,
 			Version:      rec.Version,
