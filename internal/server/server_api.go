@@ -911,17 +911,12 @@ func (s *Server) forwardToAgentWithTimeout(agentID string, msgType string, param
 	// Serialize WebSocket writes per-agent to prevent parallel write corruption.
 	// Concurrent WriteJSON calls on the same WebSocket connection can interleave
 	// frames, corrupting data — this was the root cause of binary upload corruption.
-	// A resolved virtualConn carries its own lock (vc.session.writeMu), so the
-	// resolver hands back WriteMu=nil for it and the lock is NOT taken here —
-	// Go mutexes are non-reentrant and double-locking self-deadlocks.
-	if tr.NeedsWriteLock {
-		tr.WriteMu.Lock()
-	}
+	// P28-20: the caller takes NO lock here. Every Conn now serialises internally —
+	// a resolved *directConn with the mutex it carries, a virtualConn with its
+	// session's — so taking tr.WriteMu as well would both resolve a lock by agent
+	// id (the defect) and self-deadlock on a non-reentrant mutex.
 	// P23-13: seal the command — the wire shows exec params were readable.
 	err := s.writeEncryptedJSON(agentID, conn, env)
-	if tr.NeedsWriteLock {
-		tr.WriteMu.Unlock()
-	}
 	if err != nil {
 		s.auditLog(agentID, msgType, params, "error", "send to agent failed: "+err.Error(), start, false, operatorID)
 		// The write failed, so nothing reached the agent: this is a delivery

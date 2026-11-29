@@ -239,12 +239,19 @@ func (s *Server) relayRouteCount() int {
 }
 
 // resolvedTransport is what a control path needs to write one command: the
-// connection, which truth selected it, the lock discipline for it, and — for a
-// relayed agent — a signal that fires when the route dies mid-call.
+// connection, which truth selected it, and — for a relayed agent — a signal
+// that fires when the route dies mid-call.
 type resolvedTransport struct {
-	Conn           Conn
-	Source         string
-	WriteMu        *sync.Mutex // nil for a virtualConn (it locks internally)
+	Conn   Conn
+	Source string
+	// WriteMu / NeedsWriteLock are retained so the control paths that already
+	// ask "must I lock around this write?" keep compiling, and they are now
+	// permanently nil/false for EVERY transport: a directConn carries its own
+	// lock and a virtualConn locks with its session's, so no transport needs an
+	// externally resolved mutex (P28-20). A caller must never take a lock on
+	// behalf of these fields again — doing so would resolve a lock by agent id,
+	// which is the defect the connection-scoped mutex removes.
+	WriteMu        *sync.Mutex
 	NeedsWriteLock bool
 	Dead           <-chan struct{} // nil for a direct connection
 	route          *relayRoute
@@ -257,10 +264,14 @@ type resolvedTransport struct {
 // send, never a relay hop for an agent the server can reach itself), the relay
 // route second. A route entry that is not live is refused by name rather than
 // selected and then failing on the wire.
+//
+// P28-20: neither branch reads connWriteMu. A direct transport's lock is the
+// mutex its *directConn carries; resolving one here would hand a writer the
+// instance of a DIFFERENT socket whenever two sockets share an agent id — the
+// designed state during update promotion.
 func (s *Server) resolveAgentTransport(agentID string) (resolvedTransport, error) {
 	s.mu.RLock()
 	conn, ok := s.conns[agentID]
-	writeMu, wmuOk := s.connWriteMu[agentID]
 	s.mu.RUnlock()
 
 	if ok {
@@ -277,16 +288,7 @@ func (s *Server) resolveAgentTransport(agentID string) (resolvedTransport, error
 			}
 			return tr, nil
 		}
-		if !wmuOk || writeMu == nil {
-			return resolvedTransport{}, fmt.Errorf(
-				"agent %s has a direct transport but no per-agent write mutex; dispatch would race another writer", agentID)
-		}
-		return resolvedTransport{
-			Conn:           conn,
-			Source:         LivenessSourceWS,
-			WriteMu:        writeMu,
-			NeedsWriteLock: true,
-		}, nil
+		return resolvedTransport{Conn: conn, Source: LivenessSourceWS}, nil
 	}
 
 	if route, found := s.relayRouteFor(agentID); found {

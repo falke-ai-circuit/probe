@@ -100,8 +100,22 @@ func TestP2811_RefusedArrivalKeepsLiveConnMutex(t *testing.T) {
 	if terr != nil {
 		t.Fatalf("resolveAgentTransport after a refused duplicate arrival: %v", terr)
 	}
-	if tr.WriteMu == nil || tr.WriteMu != beforeMu {
-		t.Fatalf("resolveAgentTransport resolved the live conn without its write mutex (mu=%p want %p)", tr.WriteMu, beforeMu)
+	// P28-20: the resolver no longer hands out an id-resolved lock — the lock
+	// travels with the socket. Assert that boundary first, then that the
+	// socket's own instance is the one the arrival armed: a refusal that
+	// replaced it would leave this socket's writers on a second mutex.
+	if tr.WriteMu != nil || tr.NeedsWriteLock {
+		t.Fatalf("resolver handed an externally resolved write lock (mu=%p needsLock=%v) — a caller taking it locks by agent id, not by the socket it writes", tr.WriteMu, tr.NeedsWriteLock)
+	}
+	dc, isDirect := tr.Conn.(*directConn)
+	if !isDirect {
+		t.Fatalf("live direct transport is %T, want *directConn — a bare socket cannot carry the lock this cell asserts", tr.Conn)
+	}
+	if dc.mu == nil {
+		t.Fatalf("INVARIANT BROKEN: the live direct socket carries no write mutex — its pong path and command writers would write it unlocked")
+	}
+	if dc.mu != beforeMu {
+		t.Fatalf("INVARIANT BROKEN: the live socket's write mutex (%p) is not the instance the arrival armed (%p) — two instances for one socket", dc.mu, beforeMu)
 	}
 
 	// And the live socket still answers: the mutex it owns is the one the

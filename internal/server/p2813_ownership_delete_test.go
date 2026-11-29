@@ -145,8 +145,17 @@ func TestP2813_RefusedArrivalKeepsLaterArrivalsMutex(t *testing.T) {
 	if terr != nil {
 		t.Fatalf("resolveAgentTransport after a refused concurrent arrival: %v", terr)
 	}
-	if tr.WriteMu == nil || tr.WriteMu != liveMu {
-		t.Fatalf("resolveAgentTransport resolved the live conn without its write mutex (mu=%p want %p)", tr.WriteMu, liveMu)
+	// P28-20: no externally resolved lock any more; the live socket carries the
+	// instance B armed, and that is what the pong path takes.
+	if tr.WriteMu != nil || tr.NeedsWriteLock {
+		t.Fatalf("resolver handed an externally resolved write lock (mu=%p needsLock=%v) after a refused concurrent arrival", tr.WriteMu, tr.NeedsWriteLock)
+	}
+	dc, isDirect := tr.Conn.(*directConn)
+	if !isDirect || dc.mu == nil {
+		t.Fatalf("live transport %T does not carry a write mutex — B's pong and command writers would write the socket unlocked", tr.Conn)
+	}
+	if dc.mu != liveMu {
+		t.Fatalf("INVARIANT BROKEN: B's socket carries %p, not the instance it armed (%p) — two callers, two mutexes, one socket", dc.mu, liveMu)
 	}
 
 	// And the live socket still answers through that mutex.

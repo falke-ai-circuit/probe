@@ -14,47 +14,20 @@ import (
 )
 
 
-// writeToAgentLocked writes a control reply on an agent connection under the
-// same per-connection mutex forwardToAgent uses. gorilla's Conn is not safe for
-// concurrent writers; one unlocked writer is enough to panic the process
-// ("concurrent write to websocket connection") and take every agent with it.
-// Relayed connections own their locking internally, so they are not double-locked.
-func (s *Server) writeToAgentLocked(agentID string, conn Conn, v interface{}) error {
-	if _, isVirtual := conn.(*virtualConn); isVirtual {
-		return conn.WriteJSON(v)
-	}
-	s.mu.RLock()
-	mu := s.connWriteMu[agentID]
-	s.mu.RUnlock()
-	if mu == nil {
-		return conn.WriteJSON(v)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	return conn.WriteJSON(v)
-}
-
-// writeAgentFrameLocked writes one raw frame on an agent connection under the
-// same per-connection mutex forwardToAgent uses. writeToAgentLocked is the
-// JSON-shaped sibling; both exist so that no agent-ward write reaches a socket
-// without the mutex that guards it — the pong path (P8-06) and the in-session
-// plaintext refusal (P28-11 O1) were the two that did.
+// writeAgentFrameLocked writes one raw frame on an agent connection. The lock
+// is the CONNECTION's, not a lookup: a directConn takes the mutex it carries
+// and a virtualConn takes its session's, so this function cannot pick a mutex
+// that belongs to a different socket than the one it writes. Before P28-20 it
+// resolved the per-agent mutex (connWriteMu) here, which handed a socket the
+// mutex of whichever arrival published last.
 //
-// A virtualConn locks internally, so it is written bare. A nil map entry means
-// the socket is not registered (the pre-registration window, where no other
-// goroutine holds it); writing bare there is the only option and is safe.
+// agentID is retained only so the two call sites (the in-session plaintext
+// refusal at :518 and the pong path at :572) read unchanged; it is not
+// consulted for locking and must not become a lookup again.
 func (s *Server) writeAgentFrameLocked(agentID string, conn Conn, msgType int, payload []byte) error {
-	if _, isVirtual := conn.(*virtualConn); isVirtual {
-		return conn.WriteMessage(msgType, payload)
+	if writeMuProbe != nil {
+		writeMuProbe(conn, writeLockOf(conn))
 	}
-	s.mu.RLock()
-	mu := s.connWriteMu[agentID]
-	s.mu.RUnlock()
-	if mu == nil {
-		return conn.WriteMessage(msgType, payload)
-	}
-	mu.Lock()
-	defer mu.Unlock()
 	return conn.WriteMessage(msgType, payload)
 }
 
@@ -312,17 +285,23 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// never a silent local registration the policy did not ask for.
 	// P28-09 (A1): the deliver closure runs on the uplink read goroutine while
 	// handleMessages answers pings and forwardToAgent writes commands on the
-	// SAME socket. Every agent-ward writer serialises through connWriteMu —
-	// this bare WriteMessage was the one that did not, and once registration
-	// started succeeding it panicked the process at gorilla flushFrame
-	// ("concurrent write to websocket connection"), taking every agent on the
-	// hop with it. The mutex is armed before forwardArrival because the
-	// upstream can answer before ForwardAgent returns.
+	// SAME socket. Every one of those writers serialises on the mutex the
+	// SOCKET carries (P28-20); before that, this was a bare WriteMessage and,
+	// once registration started succeeding, it panicked the process at gorilla
+	// flushFrame ("concurrent write to websocket connection"), taking every
+	// agent on the hop with it. The instance is armed before forwardArrival
+	// because the upstream can answer before ForwardAgent returns.
 	writeMu, muCreated := s.connWriteLock(agentID)
+	// The socket's own lock IS the instance armed above — one construction per
+	// direct socket, after the upgrade and before the park, so the deliver
+	// closure, the pong path and the pre-registration refusal all take the same
+	// mutex by identity rather than by a lookup that can disagree with them.
+	dc := newDirectConn(conn, writeMu)
 	link, ferr := s.forwardArrival(agentID, Chain{}, func(p []byte) {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		_ = conn.WriteMessage(websocket.TextMessage, p)
+		if writeMuProbe != nil {
+			writeMuProbe(dc, dc.mu)
+		}
+		_ = dc.WriteMessage(websocket.TextMessage, p)
 	}, firstDataRaw)
 	if ferr != nil {
 		// Nothing registered by THIS arrival. A delete is licensed only while
@@ -363,7 +342,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities)
 		s.sessions.CreateSession(agentID)
 		s.mu.Lock()
-		s.conns[agentID] = conn
+		s.conns[agentID] = dc
 		// P28-16: publish the mutex THIS arrival armed, unconditionally. Compared
 		// with a publish-if-nil rule, the only case this changes is the one that
 		// matters: a refused peer can delete this arrival's entry while it is
@@ -373,13 +352,17 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		// socket with one mutex for its uplink deliver closure and another for its
 		// pong/command path. connWriteLock returns the existing entry when one
 		// exists (:81-83), so outside the delete/re-mint window this is a no-op.
+		//
+		// P28-20: this entry is no longer what a write resolves its lock from —
+		// dc carries that instance — so the relay lane's ownership token can no
+		// longer decide a direct socket's serialisation. It stays as the record.
 		s.connWriteMu[agentID] = writeMu
 		s.mu.Unlock()
 		s.noteForwardLink(agentID, link)
 		if s.tokenTTL > 0 {
 			s.SetTokenExpiry(agentID, time.Now().Add(s.tokenTTL))
 		}
-		go s.handleMessages(agentID, conn)
+		go s.handleMessages(agentID, dc)
 		return
 	}
 
@@ -391,7 +374,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	// Store connection
 	s.mu.Lock()
-	s.conns[agentID] = conn
+	s.conns[agentID] = dc
 	// P28-16: publish the mutex THIS arrival armed rather than minting a second
 	// one, and publish it unconditionally. A refused peer arrival can legitimately
 	// delete the entry while this arrival was parked in forwardArrival, and a third
@@ -440,15 +423,19 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[server] agent connected: %s (%s/%s, mode=%s, protocol=%s)", agentID, info.OS, info.Arch, info.Mode, protoVer)
 
 	// Handle messages
-	go s.handleMessages(agentID, conn)
+	go s.handleMessages(agentID, dc)
 	// P8-04: on reconnect, ask the agent for the spool state of jobs this
 	// server still holds open, so a guardian report resolves the record.
 	go s.reconcileAgentJobs(agentID)
 }
 
 
-// handleMessages processes incoming WebSocket messages from an agent.
-func (s *Server) handleMessages(agentID string, conn *websocket.Conn) {
+// handleMessages processes incoming WebSocket messages from an agent. The
+// socket arrives as a *directConn so that every agent-ward write it makes (the
+// pong reply and the in-session plaintext refusal) carries the same lock the
+// arrival's deliver closure holds — reads stay bare, because exactly one
+// goroutine reads a direct socket (P28-20).
+func (s *Server) handleMessages(agentID string, conn *directConn) {
 	defer func() {
 		conn.Close()
 		s.mu.Lock()
@@ -456,7 +443,7 @@ func (s *Server) handleMessages(agentID string, conn *websocket.Conn) {
 		// During an update, a new agent connects and replaces the old connection
 		// in s.conns. The old handleMessages goroutine should NOT delete the
 		// new agent's connection.
-		stillOurs := s.conns[agentID] == conn
+		stillOurs := s.conns[agentID] == Conn(conn)
 		if stillOurs {
 			delete(s.conns, agentID)
 			delete(s.connWriteMu, agentID)
@@ -484,7 +471,7 @@ func (s *Server) handleMessages(agentID string, conn *websocket.Conn) {
 	}()
 
 	for {
-		msgType, data, err := conn.ReadMessage()
+		msgType, data, err := conn.readMessage()
 		if err != nil {
 			log.Printf("[server] read error from %s: %v", agentID, err)
 			return
@@ -510,7 +497,7 @@ func (s *Server) handleMessages(agentID string, conn *websocket.Conn) {
 		if s.e2eMgr != nil && s.e2eMgr.IsActive() && msgType == websocket.TextMessage {
 			// P28-01: same bound as the hello refusal (separate class/budget,
 			// per peer, summary per window). Refusal + payload unchanged.
-			plaintextFrameRefusals.refused(frameRefusalClass, conn.RemoteAddr().String(), agentID)
+			plaintextFrameRefusals.refused(frameRefusalClass, conn.remoteAddr(), agentID)
 			ref := &ForwardRefusalError{Code: "E2E_KEY_REQUIRED", AgentID: agentID, Reason: "server requires e2e; agent sent plaintext after registration"}
 			// P28-11 (O1): this socket is registered and other agent-ward
 			// writers take connWriteMu, so the refusal cannot write bare —

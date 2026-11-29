@@ -308,9 +308,8 @@ func (s *Server) pingAgent(agentID string) error {
 	}
 	s.mu.RLock()
 	conn, ok := s.conns[agentID]
-	writeMu, wmuOk := s.connWriteMu[agentID]
 	s.mu.RUnlock()
-	if !ok || !wmuOk {
+	if !ok {
 		return fmt.Errorf("agent %s not connected", agentID)
 	}
 
@@ -325,15 +324,10 @@ func (s *Server) pingAgent(agentID string) error {
 		s.pendingMu.Unlock()
 	}()
 
-	// Same per-connection write discipline as forwardToAgent: relayed agents
-	// (virtualConn) lock internally, direct connections are locked here.
-	if _, isVirtual := conn.(*virtualConn); !isVirtual {
-		writeMu.Lock()
-	}
+	// Same per-connection write discipline as forwardToAgent, now carried by the
+	// transport itself: a directConn takes the mutex it was constructed with and
+	// a virtualConn its session's, so this path locks nothing (P28-20).
 	err := s.writeEncryptedJSON(agentID, conn, protocol.Envelope{ID: reqID, Type: protocol.TypePing})
-	if _, isVirtual := conn.(*virtualConn); !isVirtual {
-		writeMu.Unlock()
-	}
 	if err != nil {
 		return fmt.Errorf("send ping failed: %w", err)
 	}

@@ -390,7 +390,19 @@ func (s *Server) uplinkForward() *UplinkForwarder {
 // link with a nil error means "registered locally" — a decision, not a
 // failure. first is the client's first payload (its AgentInfo envelope), which
 // is also the upstream's registration signal on the new channel.
+// forwardArrivalFn, when non-nil, replaces forwardArrival for the direct
+// arrival path. It exists so a test cell can pin arrival ordering with explicit
+// gates instead of sleeps: each arrival signals its own arrival and then blocks
+// until the cell releases it, so every precondition (armed mutex, adopted
+// entry, finished refusal, completed registration) is observable before the
+// next step. Test seam only: nil in production, and nil means the real policy
+// engine below runs (P28-20).
+var forwardArrivalFn func(agentID string, chain Chain, deliver func([]byte), first []byte) (*ForwardedLink, error)
+
 func (s *Server) forwardArrival(agentID string, chain Chain, deliver func([]byte), first []byte) (*ForwardedLink, error) {
+	if forwardArrivalFn != nil {
+		return forwardArrivalFn(agentID, chain, deliver, first)
+	}
 	// P22-06: the policy resolver is forwardPolicyFor — the suffix-aware
 	// lookup that maps a relayed row (relay/<link>/<name>) onto the
 	// per-name policy row, and honours the -forward-all default. Deciding
