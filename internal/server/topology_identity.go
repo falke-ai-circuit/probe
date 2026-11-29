@@ -17,8 +17,11 @@ package server
 //	          already lists. The peer said "I am that node"; nothing is
 //	          inferred from timing, address, or naming.
 //	host-id   both registrations carry the same non-empty HostID (the machine
-//	          id the process declared for itself), so the two claims agree on
-//	          the box they run on.
+//	          id the process declared for itself) AND at least one of them is
+//	          a forwarder-style link (no listener of its own), so the two
+//	          claims agree on the box without hiding a port. Two relays that
+//	          each own their listener stay two nodes even on one box — see
+//	          hostIDMayProve.
 //	unknown   no claim at all. Both nodes stay, each labelled unknown, so the
 //	          operator can see "these might be one machine, we cannot prove it"
 //	          instead of being shown a merge that was a guess.
@@ -143,18 +146,61 @@ type TopologyEdge struct {
 
 // identityClaim is what one registration asserts about the machine it runs on.
 type identityClaim struct {
+	// SelfID is the id this registration presents — the relay id the session
+	// is keyed by. It is the server identity the registration declares, and
+	// it is what decides whether an equal HostID is allowed to prove
+	// anything: a forwarder-style id owns no listener, a peer id does.
+	SelfID string
 	// ServerID is the peer's own declaration of which server it is. When it
 	// names an id already in the topology, the two registrations are one
 	// node by definition: the peer said so.
 	ServerID string
 	// HostID is the machine id the process declared. Equal non-empty values
-	// from two registrations are two processes on one box.
+	// from two registrations are two processes on one box — which is NOT by
+	// itself a merge: two relays on one box are two listeners, and folding
+	// them hides one. See hostIDMayProve.
 	HostID string
 	// TokenFP plus its scope is the credential identity. Only a per-node
 	// fingerprint names one node; a shared one names the fleet and is
 	// therefore not evidence of anything (see the file header).
 	TokenFP      string
 	TokenFPScope string
+}
+
+// hostIDMayProve decides whether two registrations that agree on HostID may be
+// folded into one node. An equal HostID alone is not enough: two relays on one
+// box are two independent listeners on different ports, and rendering them as
+// one node with an alias hides a listener from the operator (measured shape:
+// radxa-relay on :7701 and radxa-relay-443 on :443, same hostname).
+//
+// HostID is therefore only evidence in these two cases:
+//
+//   - one side is a forwarder-style link. A forwarder link is an outbound
+//     link FROM the same box: no independent listener, an id derived from
+//     that box, so it is the same thing as the peer registration that
+//     already names the machine. This is the fold P30-01 exists to make.
+//   - neither side carries a distinct server identity at all, so no listener
+//     exists to hide. A registration's server identity is the ServerID it
+//     declares, else the id it registers under; a forwarder-style id carries
+//     none. Both sides non-forwarder with ids therefore always carry one,
+//     and the clause stays as the explicit statement of the safe remainder
+//     rather than as a path the tree takes today.
+//
+// Two registrations that each declare their own server identity and disagree
+// must never merge on HostID — that is precisely the case where the claim is
+// least valid, and the previous fall-through fired exactly there.
+func hostIDMayProve(claim identityClaim, node TopologyNode) bool {
+	if isForwarderStyleID(claim.SelfID) || isForwarderStyleID(node.ID) {
+		return true
+	}
+	selfServer := claim.ServerID
+	if selfServer == "" {
+		selfServer = claim.SelfID
+	}
+	// The existing node's declared identity is the id it registered under:
+	// that is the server id the topology lists it by.
+	nodeServer := node.ID
+	return selfServer == "" && nodeServer == ""
 }
 
 // mergeProof decides whether claim identifies the same machine as an existing
@@ -177,9 +223,15 @@ func mergeProof(claim identityClaim, existing []TopologyNode) (canonical, confid
 			if n.Type != "relay" {
 				continue
 			}
-			if n.HostID == claim.HostID {
-				return n.ID, IdentityHostID, true
+			if n.HostID != claim.HostID {
+				continue
 			}
+			// Equal HostID is necessary, not sufficient: see
+			// hostIDMayProve. A pair that fails here keeps two nodes.
+			if !hostIDMayProve(claim, n) {
+				continue
+			}
+			return n.ID, IdentityHostID, true
 		}
 	}
 	return "", "", false
@@ -297,7 +349,7 @@ func (s *Server) ownAdvertisedChildren() []AdvertisedChild {
 
 // claimForSession is what one relay session asserts about its own machine.
 func claimForSession(rs *relaySession) identityClaim {
-	c := identityClaim{TokenFP: rs.tokenFP}
+	c := identityClaim{TokenFP: rs.tokenFP, SelfID: rs.relayID}
 	if rs.metadata != nil {
 		c.ServerID = rs.metadata.ServerID
 		c.HostID = rs.metadata.HostID
