@@ -274,6 +274,8 @@ func TestP2805_ForwardedSealedAgentRegistersUpstream(t *testing.T) {
 	}
 	p2809WaitPongs(t, ag, ctlID, 1, 2*time.Second)
 	p2809SettlePongs(t, ag, ctlID, 1, 400*time.Millisecond)
+	t.Logf("A2 control measurement: pongs for one ping while carried = %d, after uplink teardown = %d",
+		p2809Pongs(ag, pingID), p2809Pongs(ag, ctlID))
 
 	if got := ag.plain.Load(); got != 0 {
 		t.Fatalf("agent received %d unsealed frames on a sealed channel", got)
@@ -411,6 +413,46 @@ func TestP2805_ExecReplyCrossesHopConcurrentlyWithPings(t *testing.T) {
 	if got := ag.plain.Load(); got != 0 {
 		t.Fatalf("agent received %d unsealed frames under an active posture", got)
 	}
+}
+
+// TestP2805_FirstFrameDecryptFailureIsRefused is the phase-4 (A6) cell: a
+// channel whose FIRST frame cannot be decrypted under an active posture is
+// answered with the typed E2E_KEY_REQUIRED refusal on its own channel id,
+// instead of being dropped in silence and read as an idle link.
+func TestP2805_FirstFrameDecryptFailureIsRefused(t *testing.T) {
+	srv, ts, cleanup := p2104Server(t)
+	defer cleanup()
+	srv.SetE2E("test-token", true)
+
+	const magic = "K"
+	const chanID = 5
+	relayConn := p2104RelayRegistration(t, ts, magic[0], map[string]interface{}{
+		"type": "relay_register", "relay_id": "relay-key", "token": "test-token",
+	})
+	defer relayConn.Close()
+
+	open, _ := json.Marshal(map[string]interface{}{"type": "channel_open", "channel_id": chanID, "relay_id": "relay-key"})
+	if err := relayConn.WriteMessage(websocket.BinaryMessage, p2104Frame(magic[0], 0, open)); err != nil {
+		t.Fatalf("channel_open: %v", err)
+	}
+	// A plaintext agent_info under an active posture: the exact shape a
+	// mismatched key or a downgraded peer produces.
+	if err := relayConn.WriteMessage(websocket.BinaryMessage,
+		p2104Frame(magic[0], chanID, []byte(`{"id":"plain","type":"agent_info"}`))); err != nil {
+		t.Fatalf("write plaintext first frame: %v", err)
+	}
+
+	ctrl := p2104ReadControl(t, relayConn)
+	if got, _ := ctrl["code"].(string); got != "E2E_KEY_REQUIRED" {
+		t.Fatalf("refusal code: got %v, want E2E_KEY_REQUIRED (frame %v)", ctrl["code"], ctrl)
+	}
+	if got, _ := ctrl["channel_id"].(float64); uint32(got) != chanID {
+		t.Fatalf("refusal targeted channel %v, want %d", ctrl["channel_id"], chanID)
+	}
+	if !p2104RegistryHas(srv, "relay/relay-key/plain") {
+		return // the point: nothing was registered
+	}
+	t.Fatalf("a channel whose first frame failed to decrypt was registered anyway")
 }
 
 // TestP2805_RelayHopForwardedAgentRegistersUpstream is acceptance cell 4 — site

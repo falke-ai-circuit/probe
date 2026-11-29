@@ -384,6 +384,22 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 		payloadRaw := payload
 		plain, active, derr := s.decryptAgentPayload(payload)
 		if derr != nil {
+			if vc.agentID == "" {
+				// P28-09 (phase 4): a channel's FIRST frame failing the AEAD
+				// check is a posture/key mismatch, not an idle link. Answer the
+				// channel by name so the forwarder tears its local twin down
+				// (R5) instead of two sides logging a silent drop — the
+				// operator today sees active_agents 0 with no cause. Later
+				// frames stay drop-and-continue: the channel already has an
+				// identity, and one bad frame is not a registration failure.
+				s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
+					Code:    "E2E_KEY_REQUIRED",
+					AgentID: fmt.Sprintf("relay/%s/ch%d", session.relayID, chanID),
+					Reason:  fmt.Sprintf("first frame on relay %s channel %d failed to decrypt under an active E2E posture: %v", session.relayID, chanID, derr),
+				})
+				log.Printf("[server] relay %s channel %d: first frame refused (E2E_KEY_REQUIRED): %v", reg.RelayID, chanID, derr)
+				continue
+			}
 			log.Printf("[server] relay %s channel %d: e2e decrypt error: %v", reg.RelayID, chanID, derr)
 			continue
 		}
