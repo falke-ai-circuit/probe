@@ -462,6 +462,40 @@ func isForwarderStyleID(id string) bool {
 	return strings.HasPrefix(id, "fwd-")
 }
 
+// appendUniqueChildren appends children whose ids are not already present in
+// dst, preserving first-seen order.
+//
+// The dedupe has to span SESSIONS. relayNodeFor already dedupes within one
+// session (a live channel beats an advertisement for the same agent), but once
+// two sessions fold into one canonical node their child lists are concatenated
+// and the same agent can arrive twice — the canonical node's own channel plus
+// the alias session's advertisement of it. Duplicates are not cosmetic: the
+// edge loop emits one edge per child entry, so a duplicate child means a
+// duplicate edge in the operator's graph (measured live: 3 agents rendered as
+// 7 children / 8 edges). First occurrence wins, which keeps the
+// channel-copy-before-advertisement ordering that relayNodeFor established.
+func appendUniqueChildren(dst, add []TopologyNode) []TopologyNode {
+	if len(add) == 0 {
+		return dst
+	}
+	seen := make(map[string]bool, len(dst)+len(add))
+	for _, c := range dst {
+		if c.ID != "" {
+			seen[c.ID] = true
+		}
+	}
+	for _, c := range add {
+		if c.ID != "" && seen[c.ID] {
+			continue
+		}
+		if c.ID != "" {
+			seen[c.ID] = true
+		}
+		dst = append(dst, c)
+	}
+	return dst
+}
+
 // firstNonEmpty returns the first non-empty string. Used for display names the
 // peer may or may not have sent.
 func firstNonEmpty(vals ...string) string {

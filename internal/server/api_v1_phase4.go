@@ -173,11 +173,17 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 					children[i].Via = canonicalID
 				}
 			}
-			nodes[mergeInto].Children = append(nodes[mergeInto].Children, children...)
+			// Children are deduped ACROSS sessions, not just within one: the
+			// canonical node may already carry a child that this session
+			// reports again (a channel it holds plus an advertisement, or two
+			// sessions of the same box). Appending blindly emits the same
+			// child twice, and the edge loop below emits one edge per entry —
+			// measured live as 7 children / 8 edges for 3 distinct agents.
+			nodes[mergeInto].Children = appendUniqueChildren(nodes[mergeInto].Children, children)
 			continue
 		}
 
-		relayNode.Children = children
+		relayNode.Children = appendUniqueChildren(nil, children)
 		nodes = append(nodes, relayNode)
 		edges = append(edges, TopologyEdge{
 			From: "server",
