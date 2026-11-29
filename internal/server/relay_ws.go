@@ -36,6 +36,17 @@ type relayMetadata struct {
 	// (relaySession.advertised).
 	ServerID string `json:"server_id,omitempty"`
 	HostID   string `json:"host_id,omitempty"`
+	// P30-01 B: what this relay has directly connected, stamped at
+	// registration (internal/relay adoptUpstream reads advertisedSnapshot).
+	// A relay sends it here rather than as a separate control frame, so the
+	// upstream learns the peer's own clients at the same moment it learns the
+	// link is up — including clients the peer keeps LOCAL, which never open a
+	// channel here and are otherwise invisible.
+	//
+	// nil = the peer sent no advertisement at all (a pre-P30-01 relay); an
+	// empty non-nil slice = a peer that advertises and claims zero. Those are
+	// different answers and the topology distinguishes them via `advertises`.
+	Advertised []AdvertisedChild `json:"advertised_children,omitempty"`
 }
 
 // relaySession represents a connected relay and its virtual channels.
@@ -299,6 +310,13 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 		// P21-08: the link is up and this is where the chain read finds it.
 		// A successful registration also clears the previous failure.
 		session.link.registration(meta.ListenAddr)
+		// P30-01 B: adopt the peer's client claim made at registration. Only
+		// a non-nil slice is a claim — a relay too old to send the field
+		// leaves advSeen false, which topology renders as `advertises`
+		// ABSENT rather than false, so "too old" never reads as "has none".
+		if meta.Advertised != nil {
+			session.setAdvertisement(meta.Advertised, meta.HostID)
+		}
 	}
 
 	// Store relay session in server's relay registry
