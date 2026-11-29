@@ -220,10 +220,6 @@ func advertisedChildrenFrame(serverID, hostID string, children []AdvertisedChild
 	})
 }
 
-// ownServerID is this server's stable id as peers see it. Same source as
-// serverChainID, named for the topology path so the two cannot drift.
-func (s *Server) ownServerID() string { return s.serverChainID() }
-
 // ownHostID is the machine id this server declares for itself. Sourced from
 // the hostname: it is a claim about the box, not a secret, and an empty value
 // would be a claim that cannot be compared (so it is never sent empty by a

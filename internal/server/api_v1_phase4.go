@@ -145,10 +145,9 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 	// P30-01: this loop used to emit one node per relay session map entry,
 	// which is how one machine produced two nodes — the peer registration
 	// (`radxa-e54c`) and the forwarder link (`fwd-server-…`) are two
-	// sessions. Each session now goes through identityFor, which either
+	// sessions. Each session now goes through relayNodeFor, which either
 	// folds it into an existing node as an alias (only on a proof, see
 	// topology_identity.go) or gives it its own node.
-	nodeIndex := make(map[string]int, len(relays))
 	for _, rs := range relays {
 		relayNode, children, mergeInto, confidence := s.relayNodeFor(rs, nodes)
 
@@ -179,7 +178,6 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 		}
 
 		relayNode.Children = children
-		nodeIndex[rs.relayID] = len(nodes)
 		nodes = append(nodes, relayNode)
 		edges = append(edges, TopologyEdge{
 			From: "server",
