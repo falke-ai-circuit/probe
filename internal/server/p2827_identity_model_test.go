@@ -305,10 +305,15 @@ func TestP2827_CurrentSplitIsEightServedPerSecondChangeDetector(t *testing.T) {
 			"counting-rule decision landing, re-measure P28-29_BOUNDARY_TRUTH.md §2 and update "+
 			"this change-detector; if it is not, the counting rule moved by accident", banned)
 	}
-	// The measured shape: r2=20/40 then a FLAT 16/44 for r3-r6, i.e. a band of
-	// 16-20 admitted. +-4 is tight enough to catch a split change in either
-	// direction (a ban drops it to 0, an unbounded limiter to 60) and loose
-	// enough not to redden on scheduler jitter of one or two dials.
+	// The measured shape: r2=20/40 then a FLAT 16/44 for r3-r6. The tolerance
+	// implemented below is 12-24 admitted, stated as what the code does rather
+	// than as a "+-4" around 16-20 (P28-32 item 2b): at roundGap 1.5s the flat
+	// value is 12/48 on three identical runs, so a 16-20 band would redden a gap
+	// whose behaviour is still permanent partial service — encoding a
+	// measurement as a requirement, the defect the property cell was split out
+	// to avoid. 12 is a floor and 24 a ceiling because the two split changes
+	// this cell exists to catch sit far outside them: a ban drops a round to 0,
+	// an unbounded limiter raises it to 60.
 	for i, r := range rounds[1:] {
 		if r.admitted < 12 || r.admitted > 24 {
 			t.Fatalf("round %d admitted %d of %d (refused %d): the measured split has CHANGED — "+
@@ -351,6 +356,17 @@ const seqGap = time.Second
 // atomic.Int64 rather than a plain time.Time because the server goroutines read
 // the clock concurrently with the test advancing it; a plain field would be a
 // genuine data race in the test, which is exactly what this unit must not add.
+// A third clock style in this package (the existing seam is p2820Limiter's
+// closure over a *time.Time, also used directly by the two mirror cells) is
+// therefore a CHOICE about concurrent readers — this one is read by server
+// goroutines while the test advances it — not an accident of not noticing the
+// seam that was already there.
+//
+// SCOPE (P28-32 item 1b/4) — this clock pins ORDER and nothing else. The cell
+// still passes with the refill line in allowKey deleted, and still passes when
+// the product ignores this seam and reads time.Now(); so refill, RatePerSec,
+// Burst and the honouring of l.now are NOT pinned by it, only the consecutiveness
+// of a round's denials. Measured by mutation, quoted in P28-33_ATTRIBUTION.md §4.
 type p2827LimiterClock struct{ nanos atomic.Int64 }
 
 func newP2827LimiterClock(start time.Time) *p2827LimiterClock {

@@ -537,11 +537,18 @@ func (l *admissionLimiter) sweepLocked(now time.Time) bool {
 	// TWIN SCAN — an identical loop lives in mirrorRoomLocked (below), which is
 	// the identity->address mirror making room for its own address entry. The
 	// two copies exist because this one is a full sweep and the mirror is a room
-	// decision on the ban path, but the EVICTABILITY RULE (skip an entry under a
-	// live ban; evict the first one that is not) must never differ between them.
-	// Any change to what is evictable — an idle threshold, a TTL, a protected
-	// class — belongs in BOTH loops, or the mirror will start discarding state
-	// this one refuses to discard.
+	// decision on the ban path, but the EVICTABILITY PREDICATE (which entries may
+	// be discarded: skip an entry under a live ban, evict the first one that is
+	// not) must never differ between them. A change to that predicate — a new
+	// protected class, an extra skip condition — belongs in BOTH loops, or the
+	// mirror will start discarding state this one refuses to discard.
+	//
+	// WHAT IS NOT SHARED: the sweep's TTL/expiry phase above (admissionEntryTTL)
+	// is the full scan's business, not part of the shared rule, and must NOT be
+	// added to the mirror. The mirror runs on the ban path and needs a slot now;
+	// an idle gate there refuses the slot and the ban never mirrors — measured as
+	// TestP2827_IdentityBanMirrorsAtMapCap failing with "the identity ban did not
+	// arm: the cell cannot test the mirror" (P28-32 item 4b, re-run P28-33 §3).
 	for host, e := range l.entries {
 		if !e.bannedUntil.IsZero() && now.Before(e.bannedUntil) {
 			continue
