@@ -22,9 +22,24 @@ package server
 //     presented CREDENTIAL, not on the peer address. Address keying bans a
 //     shared-NAT fleet's whole egress — measured: 60 agents behind one address
 //     at the shipped 1s backoff crossed the 50-denial threshold in round 2 and
-//     every socket was closed at Accept for a minute. A legitimate fleet
-//     presents N distinct valid tokens from ONE address; hashing the credential
-//     gives it N buckets and one ban per looping identity. The address key is
+//     every socket was closed at Accept for a minute.
+//
+//     P28-27 (P28-26 B1 + B2a): the credential is a SUBDIVISION of an address,
+//     never a replacement for it. Keying on the credential alone was measured
+//     inert at the shipped posture — every agent dials one shared token
+//     (agent.go:565) with rotation off (--token-ttl 0), so N agents produced
+//     ONE bucket and the fleet still banned itself — and it made a ban
+//     credential-GLOBAL: looping the token from one address denied every other
+//     holder of it from every address. The key is now the PAIR
+//     (credential, address). A credential can therefore only ever subdivide the
+//     egress it was presented from; it can never place two addresses in one
+//     bucket, and no credential holder can deny a peer at a different address.
+//     Per-agent identity would need a per-agent credential the deployment does
+//     not issue (enrollment issues certificates, not bearer tokens) — that is
+//     an enrollment feature leg, not a keying change.
+//
+//     What actually admits a 60-agent single-credential fleet is therefore the
+//     BUDGET below, sized to the deployment, not the key. The address key is
 //     kept for dials that present no accepted credential — that is the flood
 //     shape (the incident was a plaintext loop with no token), and it is the
 //     only shape the listener can recognise before HTTP headers are read.
@@ -36,6 +51,14 @@ package server
 //         before the hello is parsed, for transports that do not use the
 //         wrapped listener (httptest harnesses, TLS servers on a foreign
 //         listener). Same limiter, same counters.
+//
+//     P28-27 (B2b): an identity ban is MIRRORED onto the address it was earned
+//     from, because Accept() can see an address and nothing else. Without the
+//     mirror an authenticated flood created no address entry, so every refused
+//     dial was accepted and paid for in the handler — measured 41,861 refusals
+//     with dropped_at_accept=0 at 167µs each (49.87% of a core). The mirror is
+//     one-way: identity -> address, never address -> identity, which is what
+//     keeps a flood at one address from denying a peer's credential elsewhere.
 //  3. Counters are monotonic and independent of the log throttle:
 //     rejections_total (posture refusals), rejections_throttled_total (of
 //     those, how many produced no log line), admission_limited_total (dials
@@ -110,17 +133,41 @@ type AdmissionConfig struct {
 	Disabled   bool          // opt-out, for the falsifying (red) measurement only
 }
 
-// DefaultAdmissionConfig is the shipped policy: 5 dials/s sustained, 30 in a
-// burst, ban 60s after 50 denials inside a 60s window. A legitimate agent that
-// reconnects after a crash cannot reach 50 denials — every successful
-// admission refills the burst and clears the violation count — while a
-// zero-backoff loop reaches it in milliseconds. P28-25/P28-24 F5: the window
-// is real — a denial older than BanWindow no longer counts toward the next ban,
-// so a NAT peer that misses a token twice an hour cannot accumulate one.
+// DefaultAdmissionConfig is the shipped policy: 8 dials/s sustained, a 64-dial
+// burst, ban 60s after 50 denials inside a 60s window.
+//
+// P28-27 (P28-26 B1): the BURST is sized to the DEPLOYMENT; the rate is not.
+// The fleet is 60 agents behind one egress (parent-measured), and a fleet
+// restart is one dial per agent at once — a 60-dial STORM. The previous burst
+// of 30 admitted half of that storm and refused the other half, and the refusals
+// crossed the 50-denial threshold, so the egress the whole fleet shares was
+// banned: the fleet locked itself out on every restart. 64 is the storm plus
+// four dials of slack.
+//
+// The sustained rate stays LOW on purpose, because a healthy fleet does not
+// sustain dials at all: agents connect once and hold the connection, so a
+// fleet's steady-state dial rate is near zero and 8/s is generous for churn
+// (agents flapping one at a time). A 60-dial/s SUSTAINED rate is not a working
+// fleet — it is a zero-backoff crash-loop, which is the shape this limiter
+// exists to ban, and it must still be banned:
+//   - burst >= 60, or the fleet's cold storm is refused and bans itself;
+//   - rate low enough that a tight loop still reaches 50 denials — the pinned
+//     cell TestP2825_UnauthenticatedLoopStillBanned drives 120 consecutive
+//     dials, which takes ~120ms over HTTP, so a high rate refills the bucket
+//     mid-loop and the ban stops arming (measured at rate 64: 49 denials, ban
+//     never armed, cell red — the cell is a constraint on this number, not
+//     something to weaken).
+//
+// 64 burst / 8 per second satisfies both. A zero-backoff loop admits 64 then
+// arms the ban inside a second. A legitimate agent that reconnects after a
+// crash cannot reach 50 denials — every successful admission refills the
+// bucket and clears the violation count. P28-25/P28-24 F5: the window is real
+// — a denial older than BanWindow no longer counts toward the next ban, so a
+// NAT peer that misses a token twice an hour cannot accumulate one.
 func DefaultAdmissionConfig() AdmissionConfig {
 	return AdmissionConfig{
-		RatePerSec: 5,
-		Burst:      30,
+		RatePerSec: 8,
+		Burst:      64,
 		BanAfter:   50,
 		BanFor:     60 * time.Second,
 		BanWindow:  60 * time.Second,
@@ -134,7 +181,7 @@ type keyKind uint8
 
 const (
 	keyHost     keyKind = iota // peer address (unauthenticated dials)
-	keyIdentity                // hash of an accepted credential
+	keyIdentity                // (credential hash, peer address) — P28-27
 )
 
 // sourceKey is a comparable map key with no allocation on the hot path. The
@@ -143,22 +190,42 @@ const (
 // which is exactly the kind of per-rejected-dial cost this unit exists to
 // remove. IPv4 is stored in its v4-in-v6 form so one source cannot appear as
 // two keys.
+//
+// P28-27 (B2a): addr is populated for BOTH kinds. An identity key is
+// (credential hash, address) — the credential can only subdivide the egress it
+// was presented from, never merge two addresses into one bucket. That is what
+// stops one holder of a shared token from denying a peer at another address.
+// id is zero for keyHost, so two keys of different kinds never compare equal
+// even at the same address.
 type sourceKey struct {
 	kind keyKind
-	v    [16]byte
+	addr [16]byte
+	id   [8]byte
+}
+
+// addrKey is the address half of a key, as a keyHost: the listener's key space.
+// The mirror writes bans here because Accept() can see an address and nothing
+// else (B2b).
+func (k sourceKey) addrKey() sourceKey {
+	return sourceKey{kind: keyHost, addr: k.addr}
 }
 
 // identityKeyFromCredential derives a bucket key from a credential the server
-// has already accepted. Only the hash is retained: the map must never hold a
-// live token, and a 16-byte key keeps the entry the same size class as an
-// address key. Collisions are harmless — they share one bucket between two
-// valid credentials, which is still a per-identity bucket rather than one per
-// egress address — and cannot be steered, because the credential is issued by
-// the server.
-func identityKeyFromCredential(cred string) sourceKey {
+// has already accepted, scoped to the address that presented it.
+//
+// P28-27 (P28-26 B2a): the key is (credential hash, address), never the
+// credential alone. Credential-alone keying made a ban credential-GLOBAL —
+// measured: loop the shared token from 127.0.0.2, then dial the same token from
+// 127.0.0.5 and get 429 while a no-token dial from that same fresh address
+// reached the auth block with 401. One holder could deny every other holder of
+// the token from anywhere. Pairing with the address bounds the blast radius to
+// the egress that earned the ban, which is the same radius the address key had.
+// Only the hash is retained: the map must never hold a live token.
+func identityKeyFromCredential(cred string, addr sourceKey) sourceKey {
 	sum := sha256.Sum256([]byte(cred))
-	k := sourceKey{kind: keyIdentity}
-	copy(k.v[:], sum[:16])
+	k := addr.addrKey() // address carried; kind and id overwritten below
+	k.kind = keyIdentity
+	copy(k.id[:], sum[:8])
 	return k
 }
 
@@ -172,17 +239,17 @@ func sourceKeyFromAddr(a net.Addr) sourceKey {
 		return k
 	}
 	if v4 := t.IP.To4(); v4 != nil {
-		k.v[10], k.v[11] = 0xff, 0xff
-		copy(k.v[12:], v4)
+		k.addr[10], k.addr[11] = 0xff, 0xff
+		copy(k.addr[12:], v4)
 		return k
 	}
 	// P28-25 (P28-24 F4): aggregate IPv6 by /64. One host owns a /64, so keying
 	// on the full address made the limiter decorative for an IPv6 client —
 	// measured 5,000/5,000 distinct addresses in one /64 admitted, 0 limited.
 	// The first 8 bytes are the routed prefix; the interface id is the host.
-	copy(k.v[:], t.IP)
+	copy(k.addr[:], t.IP)
 	for i := 8; i < 16; i++ {
-		k.v[i] = 0
+		k.addr[i] = 0
 	}
 	return k
 }
@@ -199,13 +266,13 @@ func sourceKeyFromString(remote string) sourceKey {
 		return k
 	}
 	if v4 := ip.To4(); v4 != nil {
-		k.v[10], k.v[11] = 0xff, 0xff
-		copy(k.v[12:], v4)
+		k.addr[10], k.addr[11] = 0xff, 0xff
+		copy(k.addr[12:], v4)
 		return k
 	}
-	copy(k.v[:], ip)
+	copy(k.addr[:], ip)
 	for i := 8; i < 16; i++ {
-		k.v[i] = 0
+		k.addr[i] = 0
 	}
 	return k
 }
@@ -328,6 +395,19 @@ func (l *admissionLimiter) allowKey(host sourceKey) bool {
 		l.limited.Add(1)
 		return false
 	}
+	// P28-27 (B2b): the address ban is enforced on the identity path too, so a
+	// server whose transport does not use the wrapped listener (httptest, a TLS
+	// listener abroad) behaves the same as the shipped one. This is the
+	// accepted residual of address enforcement — a banned egress loses its
+	// peers' buckets for BanFor — and it is one-way: this reads the address
+	// ban, it never converts an identity violation into one.
+	if host.kind == keyIdentity {
+		if ae := l.entries[host.addrKey()]; ae != nil && !ae.bannedUntil.IsZero() && now.Before(ae.bannedUntil) {
+			l.mu.Unlock()
+			l.limited.Add(1)
+			return false
+		}
+	}
 	// P28-25 (P28-24 F5): "denials INSIDE ONE WINDOW" — a window is the
 	// BanWindow following its first denial, so denials older than that no
 	// longer count. Without this line the counter was cumulative until a dial
@@ -357,6 +437,33 @@ func (l *admissionLimiter) allowKey(host sourceKey) bool {
 		e.bannedUntil = now.Add(l.cfg.BanFor)
 		e.violations = 0
 		e.winStart = time.Time{}
+		// P28-27 (P28-26 B2b): an identity ban must be visible to Accept(),
+		// which can see an address and nothing else. Mirror the ban onto the
+		// address it was earned from, in this same critical section, so the
+		// listener drops the flooding source's next dial before net/http pays
+		// for a handler. Measured cost of NOT doing this: 41,861 refusals at
+		// 167µs each with dropped_at_accept=0 (49.87% of a core), because an
+		// identity-keyed ban created no address entry at all.
+		//
+		// The mirror is one-way — identity -> address, never address ->
+		// identity — which is what preserves B2a: a flood at address A bans A
+		// and (A, cred), and cannot reach a peer holding the same cred at B. It
+		// also means a banned egress loses its peers' buckets for BanFor, the
+		// known and accepted residual of address enforcement (P28-26 item 3).
+		if host.kind == keyIdentity {
+			ak := host.addrKey()
+			if ae := l.entries[ak]; ae != nil {
+				if ae.bannedUntil.IsZero() || now.After(ae.bannedUntil) {
+					ae.bannedUntil = e.bannedUntil
+				}
+			} else if len(l.entries) < admissionMaxSources {
+				l.entries[ak] = &admissionEntry{
+					tokens:      float64(l.cfg.Burst),
+					last:        now,
+					bannedUntil: e.bannedUntil,
+				}
+			}
+		}
 	}
 	l.mu.Unlock()
 	l.limited.Add(1)

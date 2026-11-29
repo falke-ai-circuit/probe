@@ -174,7 +174,12 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// let one attacker mint an unbounded key space with random strings.
 	admKey := sourceKeyFromString(r.RemoteAddr)
 	if cred := s.admissionCredential(r.Header.Get("Authorization")); cred != "" {
-		admKey = identityKeyFromCredential(cred)
+		// P28-27 (P28-26 B1 + B2a): keyed on the PAIR (credential, address).
+		// Credential-alone keying was inert at the shipped posture (one shared
+		// token for the whole fleet => one bucket) and made a ban global to the
+		// credential. The address keeps the ban inside the egress that earned
+		// it; the budget, not the key, is what admits a 60-agent fleet.
+		admKey = identityKeyFromCredential(cred, admKey)
 	}
 	if !s.admission.allowKey(admKey) {
 		w.Header().Set("Connection", "close")
