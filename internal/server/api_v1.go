@@ -546,8 +546,19 @@ func (s *Server) registerV1Routes() {
 	// /servers path as well: the row an operator sees at GET /api/v1/servers
 	// is the one they try to delete, and a 404 on that path is what made the
 	// dead rows permanent.
+	//
+	// P30-24: `DELETE <path>` registers the PATH with a method constraint, so
+	// Go's ServeMux answers every other verb on /api/v1/servers/{id} with 405
+	// + Allow — which the P22-02 contract reads as a second endpoint existing
+	// there (GET /api/v1/servers/summary must be plain NotFound). The bare
+	// `/<path>` pattern below is the method-agnostic registration of the same
+	// path: the more specific method patterns still win for DELETE, and every
+	// other verb falls through to this handler, which answers the same 404 the
+	// mux would give an unregistered path. Keep both — dropping the DELETE
+	// pattern reopens the dead-row defect P30-18 closed.
 	s.mux.HandleFunc("DELETE /api/v1/relays/{id}", s.handleV1DeleteRelay)
 	s.mux.HandleFunc("DELETE /api/v1/servers/{id}", s.handleV1DeleteRelay)
+	s.mux.HandleFunc("/api/v1/servers/{id}", handleV1ServersIDNotFound)
 
 	// P18-04 (§11.4): read-only surface for the effective network/security
 	// toggle values. Secrets-free by type construction (P17-03).

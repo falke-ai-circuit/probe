@@ -193,3 +193,22 @@ func (s *Server) handleV1DeleteRelay(w http.ResponseWriter, r *http.Request) {
 		"policies_removed": policiesRemoved,
 	})
 }
+
+// handleV1ServersIDNotFound answers every verb other than DELETE on
+// /api/v1/servers/{id} with 404.
+//
+// P30-24: it exists because the DELETE route above is the only registration
+// for that path shape, and a method-constrained registration makes Go's
+// ServeMux answer the other verbs with 405 + Allow. The P22-02 contract reads
+// that 405 as "a second endpoint lives here" — GET /api/v1/servers/summary must
+// be indistinguishable from an unregistered path. This handler is registered
+// method-agnostically on the same pattern, so it is the fall-through for
+// non-DELETE verbs; the body is the same plain-text NotFound the mux writes for
+// a path it has never heard of, deliberately not the v1 JSON envelope: an
+// unknown path is not a v1 endpoint and must not look like one.
+//
+// Caller contract: registered by registerV1Routes only. DELETE never reaches it
+// (the method-specific pattern is more specific and wins).
+func handleV1ServersIDNotFound(w http.ResponseWriter, r *http.Request) {
+	http.NotFound(w, r)
+}
