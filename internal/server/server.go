@@ -122,7 +122,13 @@ type Server struct {
 	caManager  *CAManager
 
 	// Revoked agents: agent IDs that are rejected on WS connect.
+	// P30-04: DURABLE — loaded at construction from <store dir>/revoked_agents.json
+	// (or PROBE_REVOKED_AGENTS_DB), persisted before each revoke is adopted.
 	revokedAgents *RevokedAgents
+	// P30-04: set when revoked_agents.json exists and could not be parsed.
+	// Start/StartTLS refuse to serve on it, and the set itself refuses every
+	// registration, so neither layer can boot over an incomplete deny-list.
+	revokedLoadErr error
 
 	// Agent builder: cross-compiles agent binaries with embedded config.
 	builder *BuilderManager
@@ -344,6 +350,15 @@ func NewServer(addr string, token string, registryPath string) *Server {
 	if err := s.loadForwardPolicies(); err != nil {
 		s.forwardLoadErr = err
 		log.Printf("[forward] REFUSING to serve: %v", err)
+	}
+	// P30-04: revocations are loaded at CONSTRUCTION for the same reason, and a
+	// failure is retained twice over — the set marks itself compromised (so
+	// IsRevoked refuses every arrival even on a Server built directly, bypassing
+	// Start) and Start/StartTLS refuse to listen. A deny-list we cannot read is
+	// not an empty deny-list.
+	if err := s.loadRevokedAgents(); err != nil {
+		s.revokedLoadErr = err
+		log.Printf("[revoke] REFUSING to serve: %v", err)
 	}
 	return s
 }
@@ -658,6 +673,12 @@ func (s *Server) Start() error {
 		// while the operator believes the document still describes the fleet.
 		return fmt.Errorf("forward policy load failed, refusing to serve: %w", err)
 	}
+	if err := s.revokedLoadErr; err != nil {
+		// P30-04: same rule for the deny-list, and the stakes are one-way. A
+		// server that listens with an unreadable revocation document admits an
+		// agent an operator already removed.
+		return fmt.Errorf("revocation state load failed, refusing to serve: %w", err)
+	}
 	s.mux = http.NewServeMux()
 	s.registerRoutes()
 
@@ -714,6 +735,11 @@ func (s *Server) StartTLS(certFile, keyFile string) error {
 		// P28-35: same refusal as Start — no listener, no TLS handshake, and
 		// the path is named in the error.
 		return fmt.Errorf("forward policy load failed, refusing to serve: %w", err)
+	}
+	if err := s.revokedLoadErr; err != nil {
+		// P30-04: no listener and no TLS handshake over an unreadable
+		// deny-list, for the same reason Start refuses.
+		return fmt.Errorf("revocation state load failed, refusing to serve: %w", err)
 	}
 	if certFile != "" {
 		s.certFile = certFile

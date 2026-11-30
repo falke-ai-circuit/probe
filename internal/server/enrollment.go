@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
@@ -365,31 +366,54 @@ func curveForCA() elliptic.Curve {
 
 // RevokedAgents tracks agent IDs that have been revoked. Revoked agents
 // are rejected on WebSocket connect.
+//
+// P30-04: the set is DURABLE. path is the document it was loaded from and the
+// one every Revoke writes to (empty = memory-only mode, no store configured).
+// loadErr holds a load failure: while it is set the set is not trusted to be
+// complete, so IsRevoked answers true for every id and Revoke refuses to write
+// — a corrupt document must never widen access (revoke_persist.go).
 type RevokedAgents struct {
 	mu      sync.RWMutex
 	revoked map[string]bool
+	path    string
+	loadErr error
 }
 
-// NewRevokedAgents creates an empty revocation set.
+// NewRevokedAgents creates an empty revocation set with persistence disabled;
+// loadRevokedAgents adopts the store path at construction.
 func NewRevokedAgents() *RevokedAgents {
 	return &RevokedAgents{revoked: make(map[string]bool)}
 }
 
-// Revoke adds an agent ID to the revocation set.
-func (ra *RevokedAgents) Revoke(agentID string) {
+// Revoke adds an agent ID to the revocation set and persists the document
+// before adopting it in memory. A write failure returns an error and leaves
+// the set unchanged: a revocation the caller reports as accepted must be one a
+// restart reads back.
+func (ra *RevokedAgents) Revoke(agentID string) error {
+	if agentID == "" {
+		return nil
+	}
 	ra.mu.Lock()
 	defer ra.mu.Unlock()
-	ra.revoked[agentID] = true
+	return ra.revokeLocked(agentID)
 }
 
 // IsRevoked returns true if the agent ID has been revoked.
+//
+// While loadErr is set (the on-disk document exists and could not be read) it
+// returns true for EVERY id: the deny-list cannot be trusted to be complete, so
+// the safe answer is "refuse this registration", not "admit it".
 func (ra *RevokedAgents) IsRevoked(agentID string) bool {
 	ra.mu.RLock()
 	defer ra.mu.RUnlock()
+	if ra.loadErr != nil {
+		return true
+	}
 	return ra.revoked[agentID]
 }
 
-// List returns all revoked agent IDs.
+// List returns all revoked agent IDs, sorted for a stable response and a stable
+// document diff.
 func (ra *RevokedAgents) List() []string {
 	ra.mu.RLock()
 	defer ra.mu.RUnlock()
@@ -397,6 +421,7 @@ func (ra *RevokedAgents) List() []string {
 	for id := range ra.revoked {
 		result = append(result, id)
 	}
+	sort.Strings(result)
 	return result
 }
 
@@ -703,13 +728,28 @@ func (s *Server) handleV1ListEnrollmentTokens(w http.ResponseWriter, r *http.Req
 
 // handleV1RevokeAgent handles POST /api/v1/agents/{id}/revoke —
 // revokes an agent, preventing it from reconnecting.
+//
+// P30-04: the revocation is PERSISTED before it is answered. The operator is
+// told 200 only when the deny-list document on disk names the agent, because a
+// 200 for a revocation the next restart forgets is exactly the defect this unit
+// removes. A failed write, or an unreadable existing document, is a named 500
+// and leaves the in-memory set untouched.
 func (s *Server) handleV1RevokeAgent(w http.ResponseWriter, r *http.Request) {
 	agentID := r.PathValue("id")
 	if _, ok := s.v1CheckAuth(w, r, "revoke"); !ok {
 		return
 	}
+	if agentID == "" {
+		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "agent id is required")
+		return
+	}
 
-	s.revokedAgents.Revoke(agentID)
+	if err := s.revokedAgents.Revoke(agentID); err != nil {
+		log.Printf("[server] agent %s NOT revoked: %v", agentID, err)
+		writeError(w, http.StatusInternalServerError, "REVOKE_NOT_PERSISTED",
+			"revocation of "+agentID+" did not persist: "+err.Error())
+		return
+	}
 	log.Printf("[server] agent %s revoked by operator", agentID)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"revoked": agentID})
 }
