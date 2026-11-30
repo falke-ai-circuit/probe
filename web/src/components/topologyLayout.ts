@@ -108,12 +108,28 @@ export function computeLayout(data: TopologyData): Layout {
   // Sorted by id BEFORE depth resolution: for a malformed payload whose parents
   // form a cycle, which node gets the shallow depth must not depend on the order
   // the API happened to serialise the arrays in.
-  const others: TopologyNode[] = [
-    ...(data.relays || []).map(n => ({ ...n, type: 'relay' as const })),
-    ...(data.agents || []).map(n => ({ ...n, type: 'agent' as const })),
-  ]
-    .filter(n => n && n.id && n.id !== serverId)
-    .sort((a, b) => a.id.localeCompare(b.id))
+  //
+  // De-duplicated by id: the live OVH payload carries one machine as BOTH a
+  // relay and a stale agent row (radxa-e54c, measured 2026-11-30 — P30-01 owns
+  // the backend cause), and two nodes sharing an id produce two SVG children
+  // with one React key. The entry that is actually connected wins; on a tie the
+  // relay does, because that is the live registration rather than the roster.
+  const seen = new Map<string, TopologyNode>()
+  for (const n of [...(data.relays || []), ...(data.agents || [])]) {
+    if (!n || !n.id || n.id === serverId) continue
+    const candidate: TopologyNode = { ...n, type: n.type === 'relay' ? 'relay' : 'agent' }
+    const existing = seen.get(n.id)
+    if (!existing) {
+      seen.set(n.id, candidate)
+      continue
+    }
+    const better =
+      existing.connected !== candidate.connected
+        ? candidate.connected
+        : existing.type !== 'relay' && candidate.type === 'relay'
+    if (better) seen.set(n.id, candidate)
+  }
+  const others: TopologyNode[] = [...seen.values()].sort((a, b) => a.id.localeCompare(b.id))
 
   const byId = new Map<string, TopologyNode>()
   for (const n of others) byId.set(n.id, n)
@@ -199,4 +215,84 @@ export function computeLayout(data: TopologyData): Layout {
   }
 
   return { nodes, edges, rings, outerRadius: rings.length ? rings[rings.length - 1].radius : 0 }
+}
+
+// --- Payload transform ---
+
+// dataFromRaw converts the server's /topology document into the shape this
+// module lays out. It exists as a pure function (rather than inline in the
+// component's fetch closure) so the REAL payload can be run through the REAL
+// transform in a test: the nesting rule below is where a graph silently loses
+// a whole hop.
+export function dataFromRaw(raw: { nodes?: any[]; edges?: any[] } | null | undefined): TopologyData {
+  const nodes = (raw?.nodes || []).filter((n: any) => n && n.id)
+  const serverNode = nodes.find((n: any) => n.type === 'server')
+
+  // The API emits parent→child edges. First edge wins: a duplicated id in the
+  // live payload has two edges to the server and picking the last one would
+  // make the parent depend on serialisation order.
+  const parentMap: Record<string, string> = {}
+  for (const e of raw?.edges || []) {
+    if (e && e.to && !parentMap[e.to]) parentMap[e.to] = e.from
+  }
+
+  const transform = (n: any): TopologyNode => ({
+    id: n.id,
+    name: n.name || n.id,
+    version: n.version,
+    type: n.type === 'relay' ? 'relay' : n.type === 'server' ? 'server' : 'agent',
+    connected: n.active !== false,
+    active: n.active !== false,
+    // `via` names the origin relay of a forwarded client and is more specific
+    // than the edge map; fall back to the edge so a plain agent still knows who
+    // carries it.
+    parent: n.via || parentMap[n.id],
+    relayed: n.relayed || String(n.id).startsWith('relay/'),
+  })
+
+  // Relay-served clients arrive NESTED in the relay node's `children`
+  // (P23-09 / P30-01), not as top-level agent rows. Without this flatten the
+  // self-fetching Dashboard draws no depth-2 node at all — measured on the live
+  // OVH payload 2026-11-30: 6 top-level nodes, and the ONLY second-hop client
+  // sits inside a relay's `children`. Network.tsx flattens too; this is the same
+  // rule applied to the component's own fetch.
+  const agents: TopologyNode[] = []
+  const relayedIds = new Set<string>()
+  const topLevelRelayIds = new Set(
+    nodes.filter((n: any) => n.type === 'relay').map((n: any) => String(n.id)),
+  )
+  const walk = (n: any, via?: string) => {
+    if (n.type === 'agent') {
+      agents.push(transform({ ...n, via: n.via || via }))
+      // Only mark an id as "already emitted as an agent" when it is NOT also a
+      // live relay. The OVH payload carries radxa-e54c as both a relay and a
+      // stale agent row; marking it here would drop the relay and keep the
+      // stale row, which is exactly the duplicate this transform must not
+      // create.
+      if (!topLevelRelayIds.has(String(n.id))) relayedIds.add(n.id)
+    }
+    for (const c of n.children || []) {
+      if (!c || !c.id) continue
+      walk(c, c.via || n.id)
+    }
+  }
+  for (const n of nodes) walk(n)
+
+  const relays: TopologyNode[] = nodes
+    .filter((n: any) => n.type === 'relay' && !relayedIds.has(n.id))
+    .map(transform)
+
+  return {
+    server: serverNode
+      ? {
+          id: serverNode.id,
+          name: serverNode.name || serverNode.id,
+          version: serverNode.version,
+          connected: serverNode.active !== false,
+          active: serverNode.active !== false,
+        }
+      : { id: 'server', name: 'server', connected: true, active: true },
+    agents,
+    relays,
+  }
 }

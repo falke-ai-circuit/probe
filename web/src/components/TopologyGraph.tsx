@@ -4,10 +4,10 @@ import { api } from '../api/client'
 import { Maximize2, Minimize2, RefreshCw, X } from 'lucide-react'
 import {
   computeLayout,
+  dataFromRaw,
   type TopologyData,
   type TopologyNode,
   type PositionedNode,
-  type LayoutRing,
 } from './topologyLayout'
 
 // Re-exported so existing consumers (Network.tsx) keep importing the payload
@@ -120,35 +120,9 @@ export function TopologyGraph({ data: externalData }: {
   const fetchTopology = useCallback(async () => {
     try {
       const raw = await api.getTopology() as { nodes: any[]; edges: any[] }
-      // Transform API response to component-expected format
-      const serverNode = raw.nodes.find(n => n.type === 'server')
-      const agentNodes = raw.nodes.filter(n => n.type === 'agent')
-      const relayNodes = raw.nodes.filter(n => n.type === 'relay')
-
-      // Build parent map from edges
-      // API emits parent→child edges ({from: server, to: agent}); map child → parent
-      const parentMap: Record<string, string> = {}
-      for (const e of raw.edges || []) {
-        parentMap[e.to] = e.from
-      }
-
-      const transform = (n: any): TopologyNode => ({
-        id: n.id,
-        name: n.name,
-        version: n.version,
-        type: n.type,
-        connected: n.active !== false,
-        active: n.active !== false,
-        parent: parentMap[n.id],
-        relayed: n.relayed || n.id.startsWith('relay/'),
-      })
-
-      const transformed: TopologyData = {
-        server: serverNode ? { id: serverNode.id, name: serverNode.name, version: serverNode.version, connected: true, active: true } : { id: 'server', name: 'server', connected: true, active: true },
-        agents: agentNodes.map(transform),
-        relays: relayNodes.map(transform),
-      }
-      setData(transformed)
+      // Transform lives in topologyLayout.ts so the real payload can be run
+      // through it in a test — the nesting rule is where a hop goes missing.
+      setData(dataFromRaw(raw))
       setError('')
     } catch (e) {
       setError((e as Error).message)

@@ -1,0 +1,64 @@
+{
+ "edges": [
+  { "from": "server", "to": "radxa-relay-443", "type": "relay" },
+  { "from": "server", "to": "radxa-relay", "type": "relay" },
+  { "from": "server", "to": "radxa-e54c", "type": "relay" },
+  { "from": "server", "to": "fwd-server-7b2fadc8c3ca", "type": "relay" },
+  { "from": "fwd-server-7b2fadc8c3ca", "to": "relay/fwd-server-7b2fadc8c3ca/eas1-via-radxa", "type": "relayed" },
+  { "from": "server", "to": "radxa-e54c", "type": "direct" }
+ ],
+ "nodes": [
+  {
+   "active": true,
+   "id": "server",
+   "name": "operator",
+   "type": "server",
+   "version": "v1.20.4"
+  },
+  {
+   "active": true,
+   "id": "radxa-relay-443",
+   "modes": "listen=0.0.0.0:7801",
+   "name": "radxa-relay-443",
+   "type": "relay"
+  },
+  {
+   "active": true,
+   "id": "radxa-relay",
+   "modes": "listen=0.0.0.0:7800",
+   "name": "radxa-relay",
+   "type": "relay"
+  },
+  {
+   "active": true,
+   "id": "radxa-e54c",
+   "modes": "listen=",
+   "name": "radxa-e54c",
+   "type": "relay"
+  },
+  {
+   "active": true,
+   "children": [
+    {
+     "active": true,
+     "id": "relay/fwd-server-7b2fadc8c3ca/eas1-via-radxa",
+     "name": "relay/fwd-server-7b2fadc8c3ca/eas1-via-radxa",
+     "relayed": true,
+     "type": "agent",
+     "via": "fwd-server-7b2fadc8c3ca"
+    }
+   ],
+   "id": "fwd-server-7b2fadc8c3ca",
+   "modes": "listen=",
+   "name": "fwd-server-7b2fadc8c3ca",
+   "type": "relay"
+  },
+  {
+   "active": false,
+   "id": "radxa-e54c",
+   "name": "radxa-e54c",
+   "type": "agent",
+   "version": "1.18.6"
+  }
+ ]
+}

@@ -1,11 +1,17 @@
 import { describe, it, expect } from 'vitest'
 import {
   computeLayout,
+  dataFromRaw,
   ARC_PER_NODE,
   RING_GAP,
   type TopologyData,
   type TopologyNode,
 } from './topologyLayout'
+// Captured verbatim from the live OVH operator container on 2026-11-30
+// (GET /api/v1/topology, 6 nodes / 6 edges). A fixture, not a mock: it is the
+// bytes the server actually returned, including the duplicate id and the nested
+// child, both of which the layout has to survive.
+import ovhPayload from './__fixtures__/topology_ovh_live.json'
 
 // The layout is pure, so every claim in P30-02 is asserted here against the
 // real function rather than through a rendered DOM. A rendered SVG would tell
@@ -52,6 +58,56 @@ const mixed: TopologyData = {
     node('via-tier2-1', { parent: 'relay-tier2', relayed: true }),
   ],
 }
+
+describe('D — the REAL OVH payload survives transform + layout', () => {
+  const data = dataFromRaw(ovhPayload as any)
+
+  it('keeps the nested second-hop client that only exists in children', () => {
+    const client = 'relay/fwd-server-7b2fadc8c3ca/eas1-via-radxa'
+    const inPayload = (ovhPayload as any).nodes.some((n: any) => n.id === client)
+    expect(inPayload).toBe(false) // it is nested, not a top-level node
+    const agent = data.agents.find(a => a.id === client)
+    expect(agent).toBeDefined()
+    expect(agent!.parent).toBe('fwd-server-7b2fadc8c3ca')
+    expect(agent!.relayed).toBe(true)
+  })
+
+  it('collapses the duplicated id to one node, preferring the relay', () => {
+    const layout = computeLayout(data)
+    const ids = layout.nodes.map(n => n.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    expect(layout.nodes.filter(n => n.id === 'radxa-e54c')).toHaveLength(1)
+    expect(layout.nodes.find(n => n.id === 'radxa-e54c')!.type).toBe('relay')
+  })
+
+  it('lays the real fleet out on two rings with the client one hop further out', () => {
+    const layout = computeLayout(data)
+    const relayRing = layout.nodes.filter(n => n.type === 'relay')
+    const client = layout.nodes.find(n => n.id === 'relay/fwd-server-7b2fadc8c3ca/eas1-via-radxa')!
+    expect(relayRing.every(n => n.depth === 1)).toBe(true)
+    expect(client.depth).toBe(2)
+    expect(layout.rings.map(r => r.depth)).toEqual([1, 2])
+    expect(layout.rings[1].radius).toBeGreaterThan(layout.rings[0].radius)
+    // The client is strictly farther from the centre than every relay.
+    const clientDist = Math.hypot(client.x, client.y)
+    for (const r of relayRing) expect(clientDist).toBeGreaterThan(Math.hypot(r.x, r.y))
+  })
+
+  it('produces no duplicate React keys and no NaN on the real payload', () => {
+    const layout = computeLayout(data)
+    const keys = layout.nodes.map(n => n.id)
+    expect(new Set(keys).size).toBe(keys.length)
+    for (const n of layout.nodes) {
+      expect(Number.isNaN(n.x) || Number.isNaN(n.y)).toBe(false)
+    }
+  })
+
+  it('is stable across a re-fetch of the same document', () => {
+    const a = computeLayout(dataFromRaw(ovhPayload as any))
+    const b = computeLayout(dataFromRaw(ovhPayload as any))
+    expect(b.nodes.map(n => [n.id, n.x, n.y])).toEqual(a.nodes.map(n => [n.id, n.x, n.y]))
+  })
+})
 
 describe('A — every node lands on the ring matching its hop depth', () => {
   it('puts the server at the centre at radius 0', () => {
