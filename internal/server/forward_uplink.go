@@ -57,6 +57,18 @@ type ForwardMetadata struct {
 	// instead of taking the first same-host candidate. Empty = a forwarder
 	// too old to declare one (host-id fallback, guarded — see mergeProof).
 	ServerID string `json:"server_id,omitempty"`
+	// P30-10: the LISTENER this link runs beside — the declaring server's own
+	// downstream address. ServerID names a server the upstream may not list
+	// yet; this field is the behavioural half, and it is what resolves the
+	// measured shape where one box presents two listeners and two links and
+	// the links declare nothing else: host_id proves the BOX, the port
+	// proves WHICH listener. Deliberately NOT the ListenAddr field above:
+	// that one means "this registration serves downstream", and setting it
+	// on a link would make the upstream treat the link as owning a port,
+	// which is exactly the claim that stops the fold P30-01 exists to make.
+	// Empty = a forwarder too old to declare one; mergeProof then refuses
+	// an ambiguous host-id merge instead of guessing.
+	OwnerListen string `json:"owner_listen,omitempty"`
 }
 
 // UplinkForwarder carries agents to one upstream server over one socket.
@@ -74,6 +86,9 @@ type UplinkForwarder struct {
 	// more than one listener server attributes the link by name rather than
 	// by the first same-host guess.
 	serverID string
+	// P30-10: the listener this link belongs to, for boxes with more than one
+	// listener server. See ForwardMetadata.OwnerListen.
+	ownerListen string
 
 	writeMu sync.Mutex // one writer per socket
 	// connectMu serializes dial+registration: the conn==nil check and the
@@ -121,6 +136,14 @@ func (f *UplinkForwarder) SetHostID(hostID string) { f.hostID = hostID }
 // instead of a guess. Empty means "no claim" — a forwarder too old to send
 // one, which the upstream handles by its guarded host-id path.
 func (f *UplinkForwarder) SetServerID(serverID string) { f.serverID = serverID }
+
+// SetOwnerListen declares the listener this link belongs to (P30-10), sent in
+// the same registration metadata. It is the second attribution signal and it
+// answers a different question from SetServerID: the server id says WHICH
+// SERVER, this says WHICH PORT — and on a box whose two servers are reached by
+// port, the port is the part the upstream can check against listeners it can
+// already see. Empty means "no claim", handled like an absent ServerID.
+func (f *UplinkForwarder) SetOwnerListen(listen string) { f.ownerListen = listen }
 
 // LinkID is this hop's identity as the upstream will record it.
 func (f *UplinkForwarder) LinkID() string { return f.linkID }
@@ -193,7 +216,7 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 		"type":     "relay_register",
 		"relay_id": f.linkID,
 		"token":    f.token,
-		"metadata": ForwardMetadata{Upstream: f.upstreamURL, Chain: chain, HostID: f.hostID, ServerID: f.serverID},
+		"metadata": ForwardMetadata{Upstream: f.upstreamURL, Chain: chain, HostID: f.hostID, ServerID: f.serverID, OwnerListen: f.ownerListen},
 	}
 	payload, err := json.Marshal(reg)
 	if err != nil {

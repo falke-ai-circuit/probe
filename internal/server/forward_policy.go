@@ -547,6 +547,13 @@ func (s *Server) uplinkForward() *UplinkForwarder {
 		if s.forwardServerID != "" {
 			nf.SetServerID(s.forwardServerID)
 		}
+		// P30-10: and declare WHICH LISTENER this link belongs to. The host
+		// id above proves the box; on the measured OVH shape the box has two
+		// listeners and two links, so the upstream needs the port to tell
+		// them apart. This is always a truthful claim from this server —
+		// it IS the listener — so unlike ServerID (which may name a peer
+		// record the upstream has yet to list) it does not need a guard.
+		nf.SetOwnerListen(s.ownListenAddr())
 		nf.SetLossCallback(func() { s.setMirrorUpstreamLive(nf.LinkID(), false) })
 		s.forwarder = nf
 	}

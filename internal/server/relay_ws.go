@@ -36,6 +36,13 @@ type relayMetadata struct {
 	// (relaySession.advertised).
 	ServerID string `json:"server_id,omitempty"`
 	HostID   string `json:"host_id,omitempty"`
+	// P30-10: the listener this registration BELONGS TO — not one it serves.
+	// A forwarder link owns no downstream port, so it cannot use ListenAddr
+	// above to say where it runs without claiming a listener of its own;
+	// this field carries the port without making that claim, and mergeProof
+	// consults it only to break an ambiguity between same-host candidates.
+	// Empty = a producer too old to declare one.
+	OwnerListen string `json:"owner_listen,omitempty"`
 	// P30-01 B: what this relay has directly connected, stamped at
 	// registration (internal/relay adoptUpstream reads advertisedSnapshot).
 	// A relay sends it here rather than as a separate control frame, so the

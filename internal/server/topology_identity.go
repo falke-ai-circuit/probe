@@ -38,8 +38,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/falke-ai-circuit/probe/internal/relay"
@@ -183,6 +185,13 @@ type identityClaim struct {
 	// relay too old to send the field has none to compare — which is why
 	// the naming fallback still exists for that case alone.
 	ListenAddr string
+	// OwnerListen is the listener this registration says it BELONGS TO,
+	// not one it serves (P30-10). A forwarder link has no port of its own
+	// and cannot name a listener through ListenAddr without claiming one;
+	// this field carries the same fact without making that claim. It is
+	// consulted only to break an ambiguity between same-host candidates —
+	// see mergeProof — never to prove a merge on its own.
+	OwnerListen string
 }
 
 // hostIDMayProve decides whether two registrations that agree on HostID may be
@@ -298,6 +307,7 @@ func mergeProof(claim identityClaim, existing []TopologyNode) (canonical, confid
 	candidate := ""
 	matches := 0
 	rejected := ""
+	var candidates []TopologyNode
 	for _, n := range existing {
 		if n.Type != "relay" || n.HostID != claim.HostID {
 			continue
@@ -313,16 +323,95 @@ func mergeProof(claim identityClaim, existing []TopologyNode) (canonical, confid
 			rejected = n.ID
 		}
 		matches++
+		candidates = append(candidates, n)
 	}
 	if matches == 0 {
 		return "", "", false
 	}
 	if matches > 1 {
+		// P30-10: more than one same-host node could own this registration.
+		// Before refusing, use the attribution the registration itself
+		// carries: a link that declares the listener it runs beside is
+		// narrowed to the candidate serving that port. HostID proves the
+		// BOX; only a declared port can say WHICH listener, and the port is
+		// the part an upstream can check against addresses it already
+		// lists. A declaration that does not resolve to exactly one
+		// candidate is still an ambiguity — refused, both nodes stay.
+		if narrowed, ok := narrowByOwnerListen(claim.OwnerListen, candidates); ok {
+			log.Printf("[server] topology: %s declares host_id %q and %d candidates (%s, %s); owner_listen %q names %s — folding into the listener it declared",
+				claim.SelfID, claim.HostID, matches, candidate, rejected, claim.OwnerListen, narrowed)
+			return narrowed, IdentityHostID, true
+		}
 		log.Printf("[server] topology: %s declares host_id %q and %d relay nodes on that host could own it (%s, %s, ...) with no listener on the claim — refusing the merge, both nodes stay",
 			claim.SelfID, claim.HostID, matches, candidate, rejected)
 		return "", "", false
 	}
 	return candidate, IdentityHostID, true
+}
+
+// narrowByOwnerListen picks the single candidate whose declared listener is the
+// port ownerListen names. ok=false means the declaration did not resolve —
+// either the registration declared no owner, or the declared port matches no
+// candidate, or it matches more than one. None of those is evidence, so the
+// caller refuses the merge rather than choosing one.
+//
+// Comparison is by PORT, not by string: one listener reaches the upstream as
+// "0.0.0.0:7701" and the same listener can be declared as "10.0.0.5:7701",
+// "localhost:7701" or a dialable hostname. The port is the part that
+// identifies the listener on one box, and the box is already proven by
+// HostID — comparing whole strings would refuse the fold on a spelling.
+func narrowByOwnerListen(ownerListen string, candidates []TopologyNode) (string, bool) {
+	wantPort, ok := listenerPort(ownerListen)
+	if !ok {
+		return "", false
+	}
+	found := ""
+	n := 0
+	for _, c := range candidates {
+		port, ok := listenerPort(c.ListenAddr)
+		if !ok || port != wantPort {
+			continue
+		}
+		found = c.ID
+		n++
+	}
+	if n != 1 {
+		return "", false
+	}
+	return found, true
+}
+
+// listenerPort extracts the port from a listen address in any of the spellings
+// this tree produces: "0.0.0.0:7701", "127.0.0.1:7701", "host:7701",
+// "ws://host:7701/ws", "[::]:7701". ok=false means there is no port to compare
+// — a bare host, an empty string, a malformed value — and a listener with no
+// port cannot be the one a declaration named.
+//
+// Deliberately NOT servers.go:portOf. That helper's scheme stripping is
+// defective (its inner TrimPrefix is applied to the result of the outer one, so
+// it strips raw against itself and only ever succeeds for a "ws://" prefix —
+// portOf("0.0.0.0:7701") returns (0,false)). Repairing it in place would change
+// dialableAddrParts' D3 translation: a plain "localhost:7700" bind would start
+// returning "localhost:7700" as the dialable address instead of the hostname
+// form, which is a wire-visible change to /api/v1/servers and not this unit's
+// to make. So this unit carries its own extractor and the portOf defect is
+// reported as carried.
+func listenerPort(raw string) (int, bool) {
+	v := strings.TrimSpace(raw)
+	for _, scheme := range []string{"ws://", "wss://", "http://", "https://"} {
+		v = strings.TrimPrefix(v, scheme)
+	}
+	v = strings.TrimSuffix(v, "/ws")
+	v = strings.TrimSuffix(v, "/")
+	_, portStr, err := net.SplitHostPort(v)
+	if err != nil {
+		return 0, false
+	}
+	n, err := strconv.Atoi(portStr)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // containsString reports whether list holds want. Small and local: the lists
@@ -390,6 +479,20 @@ func (s *Server) ownHostID() string {
 	return h
 }
 
+// ownListenAddr is the downstream listener THIS server serves, as a forwarder
+// link declares it (P30-10). It is the address peers are told (advertised when
+// set, else the bind translated to something dialable), because that is the
+// address the upstream will have seen this server announce — the only spelling
+// of its own port it can match. Empty means this server cannot name its
+// listener (no bind configured, or a bind with no port): no claim, and the
+// upstream then refuses an ambiguous host-id merge instead of guessing.
+func (s *Server) ownListenAddr() string {
+	s.uplinkMu.RLock()
+	advertised, bind := s.advertisedAddr, s.addr
+	s.uplinkMu.RUnlock()
+	return dialableAddr(advertised, bind)
+}
+
 // ownAdvertisedChildren is what this server reports about its own directly
 // connected agents:
 //   - a DIRECT connection is this server's own client: forwarded=false, it
@@ -444,6 +547,9 @@ func claimForSession(rs *relaySession) identityClaim {
 		// P30-09: the declared listener travels with the claim because it
 		// is what decides whether an equal HostID may hide this peer.
 		c.ListenAddr = rs.metadata.ListenAddr
+		// P30-10: and the listener this registration belongs to, when it
+		// declares one. Separate field on purpose — see identityClaim.
+		c.OwnerListen = rs.metadata.OwnerListen
 	}
 	return c
 }
