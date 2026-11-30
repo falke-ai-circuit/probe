@@ -264,7 +264,10 @@ export function computeLayout(data: TopologyData): Layout {
       active: up,
       x: Math.cos(angle) * radius,
       y: Math.sin(angle) * radius,
-      depth: 0,
+      // Not -1: nothing else in this module treats a negative depth as a hop,
+      // and -1 says "upstream of the centre, on no ring" without inventing a
+      // depth that a future `depth === 0` check would read as the server.
+      depth: -1,
       angle,
       radius,
       labelDx: 0,
