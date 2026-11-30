@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/falke-ai-circuit/probe/internal/agent"
+	"github.com/falke-ai-circuit/probe/internal/platform"
 	"github.com/falke-ai-circuit/probe/internal/version"
 )
 
@@ -165,21 +166,23 @@ func connectE2EPosture(flagOn bool, flagExplicit bool, cfgVal *bool) bool {
 
 // printUsage writes a clean help/usage banner to stderr.
 func printUsage() {
+	cfgName := platform.DefaultConfigName()
+	agentName := platform.DefaultAgentName()
 	fmt.Fprintf(os.Stderr, `PROBE Client %s
 A remote assistant tool for the Hermes AI ecosystem
 
 Usage:
-  ProbeClient.exe [--config probe-client.json]
+  ProbeClient.exe [--config %s]
 
 Configuration:
-  All settings are read from a JSON config file (default: probe-client.json).
-  Use --config <path> to specify an alternate file.
+  All settings are read from a JSON config file (default: %s,
+  beside the executable). Use --config <path> to specify an alternate file.
 
 Config file fields:
 
   server       string  WebSocket server URL (e.g. "host:7700" (websocket))
   token        string  Authentication token for the server
-  name         string  Display name for this agent (default: "probe-client")
+  name         string  Display name for this agent (default: "%s")
   mode         string  "silent" (daemon) or "interactive" (CLI prompt) (default: "silent")
   listen       string  Address to listen on for inbound connections (e.g. ":7700")
   maxRetries   int     Max reconnect attempts; 0 = infinite (default: 0)
@@ -205,7 +208,7 @@ Config file fields:
                          Set to false only in trusted networks; an E2E-strict server refuses
                          plaintext agents with E2E_KEY_REQUIRED. --e2e overrides the file.
 
-Example config (probe-client.json):
+Example config (%s):
 
   {
     "server": "your-server:7700",
@@ -217,7 +220,7 @@ Example config (probe-client.json):
     "backoffMax": "60s"
   }
 
-`, appVersion)
+`, appVersion, cfgName, cfgName, agentName, cfgName)
 }
 
 // main starts the PROBE client. The startup logic lives in runClient so
@@ -337,7 +340,7 @@ func runClient() {
 
 	name := fcfg.Name
 	if name == "" {
-		name = "probe-client"
+		name = platform.DefaultAgentName()
 	}
 	// A canary connects under a distinct name so it does not displace the
 	// still-running old agent until the swap commits. runCanaryCommit strips
