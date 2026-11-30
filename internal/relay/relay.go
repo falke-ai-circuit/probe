@@ -399,6 +399,14 @@ func (r *Relay) adoptUpstream(idx int, conn *websocket.Conn) error {
 			Upstream:   r.candidates[idx].url,
 			Version:    version.Wire(),
 			HostID:     hostID,
+			// P30-13: and WHICH server this relay is. host_id says which
+			// box the link runs on; on a box with two listener servers that
+			// is not enough to attribute the link, so the relay names the id
+			// it registers under — the same id the upstream lists it by.
+			// This is the value relayID already resolved to above (generated
+			// if the config had none, then written back to cfg), so the name
+			// on the wire and the name on the session are one value.
+			ServerID: relayID,
 			// P30-01 B: what this relay has directly connected, at
 			// registration. The server treats this as a claim by the peer
 			// about its own clients — including clients it keeps local,

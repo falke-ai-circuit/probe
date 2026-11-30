@@ -83,6 +83,14 @@ type RelayMetadata struct {
 	// always emits the key ([] when it has no clients), and a pre-P30-01 relay
 	// emits nothing because its binary has no field to emit.
 	Advertised []AdvertisedChild `json:"advertised_children"`
+	// P30-13: the server this relay IS, by the id the upstream already lists
+	// it under (cfg.RelayID, the registration's own relay_id). Declared here
+	// because the decode side has carried `server_id` since P30-01 and nothing
+	// on this side ever produced one: the explicit-merge branch was reachable
+	// only from a forwarder link or a hand-built struct, never from a real
+	// relay session. Absent on relays too old to send it — absence is "no
+	// claim", which the receiver answers with its guarded host-id path.
+	ServerID string `json:"server_id,omitempty"`
 }
 
 // Frame parses a relay framing header from a byte slice.

@@ -340,13 +340,34 @@ func (s *Server) forwardLinkIDLocked() string {
 	return "fwd-" + s.serverChainID()
 }
 
-// uplinkForwardTarget returns the currently configured forward target
-// (P25-05R): the address/DTO pair adoption compares against so re-adopting
-// the same uplink is a no-op rather than a forwarder reset.
-func (s *Server) uplinkForwardTarget() (addr, token string) {
+// uplinkForwardState returns the configured forward target AND the server id a
+// link built now would declare, in one lock acquisition (P25-05R, P30-13): the
+// adoption path compares all three values, and reading them under separate
+// locks could compare a target from one adoption against a name from the next.
+func (s *Server) uplinkForwardState() (addr, token, serverID string) {
 	s.forwardMu.RLock()
 	defer s.forwardMu.RUnlock()
-	return s.forwardURL, s.forwardToken
+	return s.forwardURL, s.forwardToken, s.forwardServerID
+}
+
+// RetireForwarder drops the live uplink link without touching the configured
+// target, so the next forward dials a fresh one.
+//
+// P30-13: a link declares its owner at registration, so a name that changes
+// under an unchanged target cannot be repaired on the existing socket — the
+// upstream has already recorded the old name against this link id. The target
+// is unchanged, which is why SetUplinkForwardTarget is NOT the tool here: it
+// is the target-change path, and it leaves the retired pointer in place (see
+// the P21-04 note on forwarder). Clearing the pointer is what makes the next
+// uplinkForward() build a link that declares the current name.
+func (s *Server) RetireForwarder() {
+	s.forwardMu.Lock()
+	f := s.forwarder
+	s.forwarder = nil
+	s.forwardMu.Unlock()
+	if f != nil {
+		go f.Close()
+	}
 }
 
 // SetForwardServerID names the server a forwarder link will declare as its

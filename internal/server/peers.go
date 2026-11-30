@@ -493,8 +493,23 @@ func (pm *peerManager) attachRelay(id string, rl *relay.Relay) {
 // server URL + token (P25-05R). A no-op unless the peer's config carries
 // uplink:true. The token is unsealed here, inside the adoption path, and
 // handed to SetUplinkForwardTarget; sealed bytes never leave the call
-// chain (§6). Same-target re-adoption is a no-op so a peer redial does
-// not reset a live forwarder.
+// chain (§6).
+//
+// P30-13: the no-op is keyed on the WHOLE declaration — target, token and the
+// server name a link registers — never on the target alone. A peer record can
+// be renamed (delete + create under a new id) while the upstream URL stays
+// put; the upstream has already recorded the OLD name against this link id, so
+// returning on target equality left a live link declaring a name no node
+// carries, and mergeProof's absent-name branch then kept it as its own node
+// forever. The name is not the target: same target, different declaration, is
+// a change.
+//
+// The name is sent at REGISTRATION and cannot be repaired on a live socket,
+// so a changed name under an unchanged target retires the link instead of
+// re-setting the target: the next forward dials a link that declares the
+// current name. Re-setting the target would take the P21-04 teardown path,
+// which closes the forwarder but leaves the pointer, and every later
+// uplinkForward() would hand back that dead link.
 func (pm *peerManager) applyPeerUplink(id string) {
 	pm.mu.Lock()
 	rt := pm.peers[id]
@@ -506,10 +521,12 @@ func (pm *peerManager) applyPeerUplink(id string) {
 	sealed := rt.cfg.TokenSealed
 	pm.mu.Unlock()
 
-	cur, curTok := pm.srv.uplinkForwardTarget()
-	if cur == peerURL && curTok != "" {
+	cur, curTok, curName := pm.srv.uplinkForwardState()
+	if cur == peerURL && curTok != "" && curName == id {
 		return
 	}
+	nameChangedUnderSameTarget := cur == peerURL && curTok != ""
+
 	store, err := pm.srv.peerCredentials()
 	if err != nil {
 		log.Printf("[peers] %s: uplink wiring skipped, credential store unavailable: %v", id, err)
@@ -521,6 +538,11 @@ func (pm *peerManager) applyPeerUplink(id string) {
 		return
 	}
 	pm.srv.SetForwardServerID(id)
+	if nameChangedUnderSameTarget {
+		pm.srv.RetireForwarder()
+		log.Printf("[peers] %s: uplink re-declared — retired the live link, next forward names %s", id, id)
+		return
+	}
 	pm.srv.SetUplinkForwardTarget(peerURL, raw)
 	log.Printf("[peers] %s: uplink wired — forward target set to %s (peer adoption)", id, peerURL)
 }

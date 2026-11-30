@@ -739,13 +739,24 @@ func (s *Server) cleanupRelaySession(session *relaySession) {
 		s.ClearTokenExpiry(vc.agentID)
 	}
 
+	// P30-13: the delete RE-VALIDATES ownership. It used to fire on the first
+	// check, taken before peerLost (store I/O) ran, so a session that
+	// registered under the same relay_id inside that window was deleted by its
+	// predecessor's teardown: the upstream logged the link up and then held no
+	// session for it. Any fast redial can hit that window, and the declaration
+	// this unit makes durable travels on exactly that registration.
+	//
+	// P22-02 ordering is preserved: the record is written BEFORE the session
+	// leaves the map, so a killed relay reads as down rather than vanishing.
 	s.relayMu.Lock()
 	current := s.relays[session.relayID] == session
 	s.relayMu.Unlock()
 	if current {
 		s.peerLost(session, session.reasonForDown())
 		s.relayMu.Lock()
-		delete(s.relays, session.relayID)
+		if s.relays[session.relayID] == session { // re-check: a newer session may have arrived
+			delete(s.relays, session.relayID)
+		}
 		s.relayMu.Unlock()
 	} else {
 		// A newer socket took this id; its record is the truth now.
