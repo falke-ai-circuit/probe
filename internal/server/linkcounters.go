@@ -138,6 +138,26 @@ func (st *linkStatStore) ids() []string {
 	return out
 }
 
+// drop removes one relay's record and reports whether it existed.
+//
+// P30-18: the store deliberately outlives a SESSION (a reconnect inherits its
+// counters), but it must not outlive a ROW. handleV1Chain replays the last
+// observed chain for every id still in this map, so a record left behind after
+// an operator deletes the relay keeps rendering a degraded chain for a relay the
+// inventory says does not exist — the dead-row defect on a third surface.
+//
+// Callers must not hold relayMu; every other site in this file releases it
+// before touching the store, and this keeps that order.
+func (st *linkStatStore) drop(relayID string) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if _, ok := st.links[relayID]; !ok {
+		return false
+	}
+	delete(st.links, relayID)
+	return true
+}
+
 // registration is called when a relay's uplink socket is admitted: the link is
 // up, its listen address is refreshed, and the failure that took it down (if
 // any) is cleared.

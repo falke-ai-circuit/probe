@@ -541,6 +541,13 @@ func (s *Server) registerV1Routes() {
 	// rotate one node's credential.
 	s.mux.HandleFunc("GET /api/v1/relays", s.handleV1Relays)
 	s.mux.HandleFunc("POST /api/v1/relays/{id}/rotate", s.handleV1RotateRelayCredential)
+	// P30-18: a dead relay row must be clearable without a restart, and the
+	// delete must clear BOTH inventories the row appears in. Served under the
+	// /servers path as well: the row an operator sees at GET /api/v1/servers
+	// is the one they try to delete, and a 404 on that path is what made the
+	// dead rows permanent.
+	s.mux.HandleFunc("DELETE /api/v1/relays/{id}", s.handleV1DeleteRelay)
+	s.mux.HandleFunc("DELETE /api/v1/servers/{id}", s.handleV1DeleteRelay)
 
 	// P18-04 (§11.4): read-only surface for the effective network/security
 	// toggle values. Secrets-free by type construction (P17-03).
