@@ -1,93 +1,25 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
 import { Maximize2, Minimize2, RefreshCw, X } from 'lucide-react'
+import {
+  computeLayout,
+  type TopologyData,
+  type TopologyNode,
+  type PositionedNode,
+  type LayoutRing,
+} from './topologyLayout'
 
-// --- Types ---
+// Re-exported so existing consumers (Network.tsx) keep importing the payload
+// types from the component. The layout itself lives in topologyLayout.ts.
+export type { TopologyData, TopologyNode }
 
-export interface TopologyNode {
-  id: string
-  name: string
-  version?: string
-  type: 'server' | 'agent' | 'relay'
-  connected: boolean
-  active: boolean
-  parent?: string  // parent node id (for edge drawing)
-  relayed?: boolean // true if connection goes through a relay
-}
-
-export interface TopologyData {
-  server: { id: string; name: string; version?: string; connected: boolean; active: boolean }
-  agents: TopologyNode[]
-  relays: TopologyNode[]
-}
-
-// --- Layout helpers ---
-
-interface PositionedNode extends TopologyNode {
-  x: number
-  y: number
-}
-
-function computeLayout(data: TopologyData, width: number): { nodes: PositionedNode[]; edges: { from: string; to: string; relayed: boolean }[] } {
-  const nodes: PositionedNode[] = []
-  const edges: { from: string; to: string; relayed: boolean }[] = []
-  const cx = width / 2
-  const rowGap = 110
-
-  // Server at top center
-  nodes.push({ ...data.server, type: 'server', connected: true, x: cx, y: 50 })
-
-  const directAgents = data.agents.filter(a => !a.relayed).sort((a, b) => a.id.localeCompare(b.id))
-  const relayedAgents = data.agents.filter(a => a.relayed).sort((a, b) => a.id.localeCompare(b.id))
-  const relays = (data.relays || []).sort((a, b) => a.id.localeCompare(b.id))
-
-  // Row 2: direct agents and relays. When BOTH groups exist they occupy
-  // disjoint x-ranges (direct group left of cx, relay group right of cx) so
-  // the server→direct and server→relay edges render as two distinct segments
-  // instead of overlapping at cx. Single-group layouts keep the exact same
-  // geometry as before (both centers collapse to cx).
-  const bothGroups = directAgents.length > 0 && relays.length > 0
-  const directCenter = bothGroups ? cx / 2 : cx
-  const directSpacing = Math.min(140, width / Math.max(directAgents.length, 1))
-  const directStart = directCenter - (directAgents.length - 1) * directSpacing / 2
-  directAgents.forEach((a, i) => {
-    const x = directAgents.length === 1 ? directCenter : directStart + i * directSpacing
-    nodes.push({ ...a, type: 'agent', x, y: 50 + rowGap })
-    edges.push({ from: data.server.id, to: a.id, relayed: false })
-  })
-
-  // Relays in row 2 (offset right of the direct-agent range when both exist)
-  const relaySpacing = Math.min(180, width / Math.max(relays.length, 1))
-  const relayCenter = bothGroups ? cx + (width - cx) / 2 : cx
-  relays.forEach((r, i) => {
-    const x = relayCenter - (relays.length - 1) * relaySpacing / 2 + i * relaySpacing
-    nodes.push({ ...r, type: 'relay', x, y: 50 + rowGap })
-    edges.push({ from: data.server.id, to: r.id, relayed: false })
-  })
-
-  // Relayed agents branch down from their parent relay
-  const agentsPerRelay: Record<string, TopologyNode[]> = {}
-  relayedAgents.forEach(a => {
-    const parent = a.parent || ''
-    if (!agentsPerRelay[parent]) agentsPerRelay[parent] = []
-    agentsPerRelay[parent].push(a)
-  })
-
-  Object.entries(agentsPerRelay).forEach(([relayId, agentList]) => {
-    const relay = nodes.find(n => n.id === relayId)
-    if (!relay) return
-    const spacing = 100
-    const start = relay.x - (agentList.length - 1) * spacing / 2
-    agentList.forEach((a, i) => {
-      const x = agentList.length === 1 ? relay.x : start + i * spacing
-      nodes.push({ ...a, type: 'agent', x, y: relay.y + rowGap })
-      edges.push({ from: relayId, to: a.id, relayed: true })
-    })
-  })
-
-  return { nodes, edges }
-}
+// margin kept clear of the canvas edge when fitting the rings to the viewport
+const FIT_MARGIN = 24
+// radial room reserved outside the outermost ring for its labels
+const RING_LABEL_ROOM = 76
+// panel height when not fullscreen (the canvas is measured, this is its box)
+const DEFAULT_HEIGHT = 340
 
 // --- Node shape renderers ---
 
@@ -105,6 +37,12 @@ function NodeShape({ node, onClick, onDragStart }: {
   const rawVer = node.version || ''
   const sub = rawVer ? (rawVer.startsWith('v') ? rawVer : `v${rawVer}`) : ''
   const statusLabel = active ? '' : 'INACTIVE'
+  // Labels sit on the outside of the ring, at the node's own angle, so they
+  // never cross the edge that arrives from the centre. Dragging a node moves
+  // its label with it — the offsets are relative to (x, y), not absolute.
+  const lx = node.x + node.labelDx
+  const ly = node.y + node.labelDy
+  const anchor = node.labelAnchor
 
   if (node.type === 'server') {
     // Hexagon
@@ -136,9 +74,9 @@ function NodeShape({ node, onClick, onDragStart }: {
         <rect x={node.x - s} y={node.y - s} width={s * 2} height={s * 2} rx={4}
           fill="rgba(0,255,65,0.08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
           style={{ filter: `drop-shadow(${glow})` }} />
-        <text x={node.x} y={node.y + 42} textAnchor="middle" fill={color} fontSize={11} fontFamily="monospace">{label}</text>
-        {sub && <text x={node.x} y={node.y + 56} textAnchor="middle" fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
-        {statusLabel && <text x={node.x} y={node.y + 70} textAnchor="middle" fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
+        <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} fontFamily="monospace">{label}</text>
+        {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
+        {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
       </g>
     )
   }
@@ -149,9 +87,9 @@ function NodeShape({ node, onClick, onDragStart }: {
     <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart}>
       <circle cx={node.x} cy={node.y} r={r} fill="rgba(0,255,65,0.08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
         style={{ filter: `drop-shadow(${glow})` }} />
-      <text x={node.x} y={node.y + 42} textAnchor="middle" fill={color} fontSize={11} fontFamily="monospace">{label}</text>
-      {sub && <text x={node.x} y={node.y + 56} textAnchor="middle" fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
-      {statusLabel && <text x={node.x} y={node.y + 70} textAnchor="middle" fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
+      <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} fontFamily="monospace">{label}</text>
+      {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
+      {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
     </g>
   )
 }
@@ -228,10 +166,46 @@ export function TopologyGraph({ data: externalData }: {
     return () => clearInterval(interval)
   }, [fetchTopology, externalData])
 
-  const width = fullscreen ? window.innerWidth - 40 : 900
-  const height = fullscreen ? window.innerHeight - 80 : 340
+  // Canvas size is MEASURED, not assumed: the container is 100% of the page in
+  // the normal view and 100vw in fullscreen, so the rings are centred on the
+  // real viewport rather than on a hard-coded 900px assumption.
+  const [size, setSize] = useState({ w: 900, h: fullscreen ? 600 : 340 })
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const measure = () => setSize({ w: el.clientWidth || 900, h: el.clientHeight || 340 })
+    measure()
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure)
+      return () => window.removeEventListener('resize', measure)
+    }
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [fullscreen])
 
-  const { nodes, edges } = data ? computeLayout(data, width) : { nodes: [] as PositionedNode[], edges: [] as { from: string; to: string; relayed: boolean }[] }
+  const width = size.w
+  const height = size.h
+
+  // Recompute only when the payload changes: a poll that returns the same
+  // topology must not move a single pixel, and the ring geometry is stable for
+  // the same input by construction.
+  const layout = useMemo(() => (data ? computeLayout(data) : null), [data])
+
+  // Fit the rings into the canvas. The picture is centred on the server and
+  // scaled so the outermost ring plus room for its radial labels stays inside
+  // the viewport — a fleet that outgrows the canvas shrinks, it never clips.
+  const fit = useMemo(() => {
+    if (!layout || !layout.outerRadius) return 1
+    const extent = 2 * (layout.outerRadius + RING_LABEL_ROOM)
+    const raw = Math.min((width - 2 * FIT_MARGIN) / extent, (height - 2 * FIT_MARGIN) / extent)
+    return Math.max(0.25, Math.min(1.4, raw))
+  }, [layout, width, height])
+
+  const scale = zoom * fit
+  const nodes = layout ? layout.nodes : []
+  const edges = layout ? layout.edges : []
+  const rings = layout ? layout.rings : []
 
   // Apply drag overrides
   const positionedNodes = nodes.map(n => {
@@ -296,8 +270,12 @@ export function TopologyGraph({ data: externalData }: {
   const handleMouseMove = (e: React.MouseEvent) => {
     if (!dragState.current) return
     const ds = dragState.current
-    const dx = (e.clientX - ds.startX) / zoom
-    const dy = (e.clientY - ds.startY) / zoom
+    // Screen pixels -> layout pixels. Both the user's zoom AND the automatic
+    // fit scale sit between the two, so a drag over a shrunk canvas still moves
+    // the node under the cursor by the same on-screen distance.
+    const eff = zoom * fit
+    const dx = (e.clientX - ds.startX) / eff
+    const dy = (e.clientY - ds.startY) / eff
     if (ds.type === 'pan') {
       setPan(prev => ({ x: prev.x + (e.clientX - ds.startX), y: prev.y + (e.clientY - ds.startY) }))
       dragState.current = { ...ds, startX: e.clientX, startY: e.clientY }
@@ -318,7 +296,9 @@ export function TopologyGraph({ data: externalData }: {
     top: fullscreen ? 0 : 'auto',
     left: fullscreen ? 0 : 'auto',
     width: fullscreen ? '100vw' : '100%',
-    height: fullscreen ? '100vh' : height,
+    // Fixed, never derived from the measurement: the measurement reads this
+    // element's own height, so feeding it back would be a layout loop.
+    height: fullscreen ? '100vh' : DEFAULT_HEIGHT,
     background: '#0a0f0a',
     border: '1px solid var(--border-glow)',
     borderRadius: 4,
@@ -354,7 +334,30 @@ export function TopologyGraph({ data: externalData }: {
           onWheel={handleWheel}
           style={{ cursor: dragState.current?.type === 'pan' ? 'grabbing' : 'default' }}
         >
-          <g transform={`translate(${pan.x},${pan.y}) scale(${zoom})`}>
+          <g transform={`translate(${width / 2 + pan.x},${height / 2 + pan.y}) scale(${scale})`}>
+            {/* Hop rings — one dashed circle per depth, captioned with the hop
+                count. These are what make "how far is this node" readable. */}
+            {rings.map(ring => (
+              <g key={`ring-${ring.depth}`}>
+                <circle
+                  cx={0} cy={0} r={ring.radius}
+                  fill="none"
+                  stroke="#1a2a1a"
+                  strokeWidth={1}
+                  strokeDasharray="2,6"
+                />
+                <text
+                  x={Math.cos(ring.labelAngle) * ring.radius}
+                  y={Math.sin(ring.labelAngle) * ring.radius}
+                  textAnchor="middle"
+                  fill="#3a4a3a"
+                  fontSize={9}
+                  fontFamily="monospace"
+                >
+                  {ring.depth} hop{ring.depth === 1 ? '' : 's'}
+                </text>
+              </g>
+            ))}
             {/* Edges */}
             {edges.map((edge, i) => {
               const from = nodeById(edge.from)
