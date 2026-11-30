@@ -152,6 +152,12 @@ type TopologyEdge struct {
 	StateReason string        `json:"state_reason,omitempty"`
 	ConnectedAt string        `json:"connected_at,omitempty"`
 	Peer        *peerIdentity `json:"peer,omitempty"`
+	// P30-20: the ws(s):// URL this server dials for an uplink edge. The
+	// measured defect was that the network view named no upstream at all, and
+	// a node label alone does not answer "where does this server go" — the
+	// address does. Emitted only on `type:"uplink"` edges; absent everywhere
+	// else, so no other edge changes shape.
+	Upstream string `json:"upstream,omitempty"`
 }
 
 // identityClaim is what one registration asserts about the machine it runs on.

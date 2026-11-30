@@ -92,6 +92,14 @@ type peerRuntime struct {
 	stop    chan struct{}
 	stopped bool
 	dialNow chan struct{} // dial-now signal (§2 action)
+	// P30-20: the last peer_hello this peer's upstream pushed down, retained
+	// across a reconnect. The relay object is rebuilt on every retry (§4), so
+	// the runtime is the only place a DOWN link's last known upstream can
+	// survive — which is what makes a degraded uplink edge name its peer
+	// instead of dropping to an anonymous address.
+	lastPeer  *relay.PeerHello
+	lastUpAt  string
+	lastError string
 	// P30-16: the in-process agent this dialling server runs for the peer, so
 	// the id the upstream already lists for this host resolves to a real
 	// commandable agent instead of refusing AGENT_UNAVAILABLE. Owned by this
@@ -171,6 +179,18 @@ func (s *Server) peerManagerFor() *peerManager {
 	if s.peers == nil {
 		s.peers = &peerManager{srv: s, peers: make(map[string]*peerRuntime)}
 	}
+	return s.peers
+}
+
+// existingPeerManager returns the manager only when it already exists.
+//
+// P30-20: the topology endpoint reads this server's uplinks on every poll. It
+// must not be the thing that CREATES the peer backend — a read-only view that
+// allocates a manager (and, through it, a credential store) is a side effect on
+// a GET. A server with no peer backend simply has no peer uplinks to report.
+func (s *Server) existingPeerManager() *peerManager {
+	s.peersMu.Lock()
+	defer s.peersMu.Unlock()
 	return s.peers
 }
 
@@ -360,6 +380,13 @@ func (pm *peerManager) spawnLoop(id string) {
 		// Transport drop after having been up → retrying (§4).
 		rt.state = peerStateRetrying
 		rt.detail = linkStateDetail{}
+		// P30-20: name the failure for the network view. The relay object is
+		// about to be replaced, and its own error text goes with it.
+		if runErr != nil {
+			rt.lastError = runErr.Error()
+		} else if rt.lastError == "" {
+			rt.lastError = "peer link dropped and is retrying"
+		}
 		pm.mu.Unlock()
 		_ = runErr // the state machine above IS the handling of the return
 
@@ -444,6 +471,22 @@ func (pm *peerManager) attachRelay(id string, rl *relay.Relay) {
 		if hello != nil {
 			peerVer = hello.Version
 		}
+		// P30-20: retain the last known upstream on the RUNTIME. The relay
+		// that reported it is rebuilt on the next retry, so without this the
+		// network view loses the identity the moment the link drops — the
+		// degraded edge would name an address with no peer, which is the
+		// half-answer the P21-03 comment promises not to give.
+		pm.mu.Lock()
+		if rt := pm.peers[id]; rt != nil {
+			if hello != nil {
+				cp := *hello
+				rt.lastPeer = &cp
+			}
+			rt.lastUpAt = time.Now().UTC().Format(time.RFC3339Nano)
+			rt.lastError = ""
+		}
+		pm.mu.Unlock()
+
 		if peerVersionMismatch(peerVer) {
 			pm.transition(id, peerStateVersionMismatch, linkStateDetail{
 				PeerVersion: peerVer, RequiredMin: peerReadyLevelMin,
@@ -717,6 +760,77 @@ func (pm *peerManager) registerConnector(rec defaultPeerRecord) {
 	}
 	pm.registerRuntime(rec)
 	go pm.spawnLoop(rec.ID)
+}
+
+// peerUplinkReadings renders every configured peer's uplink for the server's
+// own network view (P30-20).
+//
+// The reading comes from the running relay, not from the config record: the
+// record says where the operator WANTS this peer to go, the relay says where
+// this process actually dialled and whether that socket is live. A peer that is
+// enabled but has not dialled yet is reported down with the reason the dialling
+// path is not up, which is the honest answer and the one an operator acts on.
+//
+// A disabled peer is not a configured-but-down link — the operator turned it
+// off — so it publishes nothing (absence stays absence).
+func (pm *peerManager) peerUplinkReadings() []uplinkReading {
+	pm.mu.Lock()
+	type peerSnapshot struct {
+		id       string
+		upstream string
+		rl       *relay.Relay
+		state    string
+		peer     *relay.PeerHello
+		upAt     string
+		lastErr  string
+	}
+	snaps := make([]peerSnapshot, 0, len(pm.peers))
+	for id, rt := range pm.peers {
+		if rt == nil || rt.stopped || !rt.cfg.Enabled {
+			continue
+		}
+		var peerCopy *relay.PeerHello
+		if rt.lastPeer != nil {
+			p := *rt.lastPeer
+			peerCopy = &p
+		}
+		snaps = append(snaps, peerSnapshot{
+			id: id, upstream: rt.cfg.Upstream, rl: rt.relay, state: rt.state,
+			peer: peerCopy, upAt: rt.lastUpAt, lastErr: rt.lastError,
+		})
+	}
+	pm.mu.Unlock()
+
+	out := make([]uplinkReading, 0, len(snaps))
+	for _, sn := range snaps {
+		r := uplinkReading{
+			Upstream:    normalizeUpstreamURL(sn.upstream),
+			State:       "down",
+			StateReason: "peer link is dialling: no registration completed yet",
+			ConnectedAt: sn.upAt,
+		}
+		if sn.peer != nil {
+			r.Peer = &peerIdentity{
+				ID:         sn.peer.ID,
+				Name:       sn.peer.Name,
+				Version:    sn.peer.Version,
+				ListenAddr: sn.peer.ListenAddr,
+			}
+			r.Version = sn.peer.Version
+		}
+		if sn.lastErr != "" {
+			r.StateReason = sn.lastErr
+		}
+		// The live relay is the authority on liveness while it exists.
+		if sn.rl != nil && sn.rl.UplinkConnected() {
+			r.State = "up"
+			r.StateReason = ""
+		}
+		r.To, r.Name = uplinkNodeIdentity(r)
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Upstream < out[j].Upstream })
+	return out
 }
 
 // snapshot renders the peers view: config (fp only — never the secret) +

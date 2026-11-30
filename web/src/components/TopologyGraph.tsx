@@ -20,6 +20,22 @@ export interface TopologyData {
   server: { id: string; name: string; version?: string; connected: boolean; active: boolean }
   agents: TopologyNode[]
   relays: TopologyNode[]
+  // P30-20: this server's OWN uplinks, as the payload reports them. The graph
+  // must draw them: the measured defect was a driver that fetched /topology,
+  // read nodes only, and rendered a server with no upstream at all even when
+  // the payload named one. An uplink edge is the only edge whose source is the
+  // server and whose state can be `down` while the link is still named.
+  uplinks?: TopologyUplink[]
+}
+
+export interface TopologyUplink {
+  from: string
+  to: string
+  upstream?: string   // the ws(s):// URL this server dials
+  state?: string      // 'up' | 'down'
+  state_reason?: string
+  connected_at?: string
+  peer?: { id?: string; name?: string; version?: string; listen_addr?: string }
 }
 
 // --- Layout helpers ---
@@ -27,16 +43,75 @@ export interface TopologyData {
 interface PositionedNode extends TopologyNode {
   x: number
   y: number
+  // P30-20: set on an uplink node only. `stateReason` is drawn under the label
+  // when the link is down, so the operator reads WHY without hovering — a
+  // degraded edge that only explains itself in a tooltip is the same silent
+  // graph the unit was dispatched to fix.
+  stateReason?: string
 }
 
-function computeLayout(data: TopologyData, width: number): { nodes: PositionedNode[]; edges: { from: string; to: string; relayed: boolean }[] } {
+// GraphEdge is one drawn segment. relayed = dashed (a client behind a relay);
+// uplink/degraded/reason/address are the P30-20 additions: an uplink segment
+// that is named but DOWN still draws, dashed and grey, and the reason travels
+// with it so the operator can read WHY instead of seeing a missing arrow.
+interface GraphEdge {
+  from: string
+  to: string
+  relayed: boolean
+  uplink?: boolean
+  degraded?: boolean
+  reason?: string
+  address?: string
+}
+
+// computeLayout places every node and returns the edges to draw. An uplink
+// (P30-20) is placed in a row ABOVE the server: this server dials outward, so
+// the upstream sits upstream of it on screen, and the arrow leaves the server's
+// top edge instead of sharing the client row below. The edge carries its own
+// `state`/`degraded` flags so a named-but-down link draws dashed and grey
+// rather than disappearing.
+function computeLayout(data: TopologyData, width: number): { nodes: PositionedNode[]; edges: GraphEdge[] } {
   const nodes: PositionedNode[] = []
-  const edges: { from: string; to: string; relayed: boolean }[] = []
+  const edges: GraphEdge[] = []
   const cx = width / 2
   const rowGap = 110
 
   // Server at top center
-  nodes.push({ ...data.server, type: 'server', connected: true, x: cx, y: 50 })
+  // Row 0: this server's own uplinks, above the server (P30-20). The server
+  // moves down by one row only when such a link exists, so a server with no
+  // uplink keeps the exact geometry it had before this unit.
+  const uplinks = data.uplinks || []
+  const uplinkSpacing = Math.min(180, width / Math.max(uplinks.length, 1))
+  const uplinkStart = cx - (uplinks.length - 1) * uplinkSpacing / 2
+  const serverY = uplinks.length > 0 ? 50 + rowGap : 50
+
+  nodes.push({ ...data.server, type: 'server', connected: true, x: cx, y: serverY })
+
+  uplinks.forEach((u, i) => {
+    const x = uplinks.length === 1 ? cx : uplinkStart + i * uplinkSpacing
+    const label = u.peer?.name || u.peer?.id || u.upstream || u.to
+    const up = u.state !== 'down'
+    nodes.push({
+      id: u.to,
+      name: label,
+      version: u.peer?.version,
+      type: 'relay',
+      connected: up,
+      active: up,
+      x,
+      y: 50,
+      stateReason: up ? undefined : (u.state_reason || 'uplink down'),
+    })
+    edges.push({
+      from: data.server.id,
+      to: u.to,
+      relayed: false,
+      uplink: true,
+      degraded: !up,
+      reason: u.state_reason,
+      address: u.upstream,
+    })
+  })
 
   const directAgents = data.agents.filter(a => !a.relayed).sort((a, b) => a.id.localeCompare(b.id))
   const relayedAgents = data.agents.filter(a => a.relayed).sort((a, b) => a.id.localeCompare(b.id))
@@ -139,6 +214,7 @@ function NodeShape({ node, onClick, onDragStart }: {
         <text x={node.x} y={node.y + 42} textAnchor="middle" fill={color} fontSize={11} fontFamily="monospace">{label}</text>
         {sub && <text x={node.x} y={node.y + 56} textAnchor="middle" fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
         {statusLabel && <text x={node.x} y={node.y + 70} textAnchor="middle" fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
+        {node.stateReason && <text x={node.x} y={node.y + 84} textAnchor="middle" fill="#ff8c42" fontSize={8} fontFamily="monospace" data-uplink-reason={node.stateReason}>{node.stateReason}</text>}
       </g>
     )
   }
@@ -209,6 +285,10 @@ export function TopologyGraph({ data: externalData }: {
         server: serverNode ? { id: serverNode.id, name: serverNode.name, version: serverNode.version, connected: true, active: true } : { id: 'server', name: 'server', connected: true, active: true },
         agents: agentNodes.map(transform),
         relays: relayNodes.map(transform),
+        // P30-20: the server's own uplinks. Without this the component fetched
+        // a payload that named the upstream and still drew no arrow — the
+        // reported defect. Absent/empty means this server dials nothing.
+        uplinks: (raw.edges || []).filter((e: any) => e.type === 'uplink'),
       }
       setData(transformed)
       setError('')
@@ -231,7 +311,7 @@ export function TopologyGraph({ data: externalData }: {
   const width = fullscreen ? window.innerWidth - 40 : 900
   const height = fullscreen ? window.innerHeight - 80 : 340
 
-  const { nodes, edges } = data ? computeLayout(data, width) : { nodes: [] as PositionedNode[], edges: [] as { from: string; to: string; relayed: boolean }[] }
+  const { nodes, edges } = data ? computeLayout(data, width) : { nodes: [] as PositionedNode[], edges: [] as GraphEdge[] }
 
   // Apply drag overrides
   const positionedNodes = nodes.map(n => {
@@ -361,15 +441,35 @@ export function TopologyGraph({ data: externalData }: {
               const to = nodeById(edge.to)
               if (!from || !to) return null
               const edgeActive = to.active !== false && to.connected
+              // P30-20: an uplink segment is drawn edge-to-edge on the node
+              // silhouettes (server top → upstream bottom) so it reads as a
+              // link between two boxes rather than a line through them. When
+              // degraded it keeps drawing — dashed and grey, with the reason
+              // in a <title> — because "down but named" is the promise; a
+              // suppressed line would render the link as absent, which is the
+              // defect this unit removes.
+              const short = edge.uplink ? 24 : 0
+              const dx = to.x - from.x
+              const dy = to.y - from.y
+              const len = Math.hypot(dx, dy) || 1
+              const ux = dx / len
+              const uy = dy / len
               return (
                 <line
                   key={i}
-                  x1={from.x} y1={from.y} x2={to.x} y2={to.y}
+                  x1={from.x + ux * short} y1={from.y + uy * short}
+                  x2={to.x - ux * short} y2={to.y - uy * short}
                   stroke={edgeActive ? '#00ff41' : '#4a5a4a'}
                   strokeWidth={1.5}
-                  strokeDasharray={edge.relayed ? '6,4' : (edgeActive ? 'none' : '4,3')}
+                  strokeDasharray={edge.relayed || edge.degraded ? '6,4' : (edgeActive ? 'none' : '4,3')}
                   opacity={edgeActive ? 0.6 : 0.3}
-                />
+                  data-edge-type={edge.uplink ? 'uplink' : (edge.relayed ? 'relayed' : 'direct')}
+                  data-edge-state={edge.uplink ? (edge.degraded ? 'down' : 'up') : undefined}
+                >
+                  {edge.uplink && (
+                    <title>{`${edge.address || ''}${edge.degraded ? ` — down: ${edge.reason || 'no reason reported'}` : ' — up'}`}</title>
+                  )}
+                </line>
               )
             })}
             {/* Nodes */}

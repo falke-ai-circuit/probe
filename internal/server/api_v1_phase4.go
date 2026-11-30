@@ -226,10 +226,50 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// P21-03: this server's own uplink, read from the relay that carries it.
-	// The read is bounded (uplinkStatusTimeout); the previous snapshot is
-	// retained on failure so a dead link is degraded and named, not absent.
-	if edgeAddr, st, err := s.uplinkSnapshot(); edgeAddr != "" {
+	// P30-20: this server's own uplink, read IN PROCESS from the objects that
+	// dial it (a configured peer's relay, the forward policy's link). The
+	// measured defect: the edge existed only when an operator had typed a
+	// second address into --relay-status, so a server with a live link but no
+	// flag drew no upstream at all. The reading below needs no flag: a server
+	// that dials something already holds the truth.
+	//
+	// A server that dials NOTHING gets no edge — absence stays absence.
+	for _, u := range s.selfUplinks() {
+		known := make(map[string]bool, len(nodes))
+		for _, n := range nodes {
+			known[n.ID] = true
+		}
+		if !known[u.To] {
+			nodes = append(nodes, TopologyNode{
+				ID:      u.To,
+				Type:    "relay",
+				Name:    u.Name,
+				Active:  u.State == "up",
+				Version: u.Version,
+			})
+		}
+		edges = append(edges, TopologyEdge{
+			From:        "server",
+			To:          u.To,
+			Type:        "uplink",
+			Upstream:    u.Upstream,
+			State:       u.State,
+			StateReason: u.StateReason,
+			ConnectedAt: u.ConnectedAt,
+			Peer:        u.Peer,
+		})
+	}
+
+	// P21-03, retained: the loopback relay-status read an operator points at
+	// with --relay-status / PROBE_RELAY_STATUS. It answers a DIFFERENT question
+	// from the reading above — it reports a relay process this server does not
+	// own (a sidecar relay it forwards through) — so it is additive, not a
+	// replacement. The read is bounded (uplinkStatusTimeout); the previous
+	// snapshot is retained on failure so a dead link is degraded and named.
+	//
+	// Skipped when the in-process reading already covered this address: one
+	// link published twice is the duplication this family of units removes.
+	if edgeAddr, st, err := s.uplinkSnapshot(); edgeAddr != "" && !s.uplinkEdgePublished(edges, edgeAddr) {
 		to := "relay:" + edgeAddr
 		state := "down"
 		reason := ""
@@ -284,6 +324,7 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 			From:        "server",
 			To:          to,
 			Type:        "uplink",
+			Upstream:    legacyUplinkURL(edgeAddr, st),
 			State:       state,
 			StateReason: reason,
 			ConnectedAt: connectedAt,

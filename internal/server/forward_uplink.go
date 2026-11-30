@@ -105,6 +105,14 @@ type UplinkForwarder struct {
 	links     map[uint32]*uplinkChannel // upstream channel -> local deliver + refusal hook
 	closed    bool
 	onLoss    func() // mirror liveness callback
+	// P30-20: what this link knows about its own upstream, for the server's
+	// network view. connectedAt and peer are stamped once at registration and
+	// RETAINED when the socket dies — they are the last known facts, which is
+	// what a down edge has to name. upstreamErr is the failure that took it
+	// down. Guarded by mu, like conn and closed.
+	upstreamConnectedAt string
+	upstreamPeer        *peerIdentity
+	upstreamErr         string
 }
 
 // NewUplinkForwarder builds a forwarder for an upstream URL. linkID is this
@@ -148,6 +156,49 @@ func (f *UplinkForwarder) SetOwnerListen(listen string) { f.ownerListen = listen
 // LinkID is this hop's identity as the upstream will record it.
 func (f *UplinkForwarder) LinkID() string { return f.linkID }
 
+// selfUplinkReading reports this forwarder's own link for the server's network
+// view (P30-20). It is the only object that knows both facts the operator came
+// to look at: the URL this process dials, and whether the socket is live right
+// now.
+//
+// The reading is deliberately what the FORWARDER holds and not what the peer
+// record says: after a target change or a rename the record is the new
+// declaration while this socket is the old link, and a view that renders the
+// record would claim a connection this object is not carrying. url is the
+// normalised ws URL dialled by connect(); connectedAt and the last peer_hello
+// are set at registration and RETAINED when the socket dies, so a dropped link
+// stays named with its last known upstream and connect time instead of
+// vanishing.
+//
+// lastErr is the failure that took the link down. close() has no error to
+// report, so a deliberate teardown still states why the link is not live: an
+// empty reason would render a down edge with nothing to act on, which is the
+// half of the P21-03 promise the flag-fed path never had to keep.
+func (f *UplinkForwarder) selfUplinkReading() (up bool, connectedAt string, peer *peerIdentity, lastErr, url string) {
+	f.mu.Lock()
+	conn := f.conn
+	closed := f.closed
+	url = f.upstreamURL
+	connectedAt = f.upstreamConnectedAt
+	lastErr = f.upstreamErr
+	if f.upstreamPeer != nil {
+		p := *f.upstreamPeer
+		peer = &p
+	}
+	f.mu.Unlock()
+
+	switch {
+	case conn != nil:
+		return true, connectedAt, peer, "", url
+	case lastErr != "":
+		return false, connectedAt, peer, lastErr, url
+	case closed:
+		return false, connectedAt, peer, "forward link was closed: no live upstream carries it", url
+	default:
+		return false, connectedAt, peer, "forward link has no live socket", url
+	}
+}
+
 // Close tears the uplink down. Every forwarded link reports a stale upstream
 // afterwards, which is the truth: there is nothing to write through.
 func (f *UplinkForwarder) Close() {
@@ -155,6 +206,9 @@ func (f *UplinkForwarder) Close() {
 	c := f.conn
 	f.conn = nil
 	f.closed = true
+	if f.upstreamErr == "" {
+		f.upstreamErr = "forward link was closed: no live upstream carries it"
+	}
 	f.mu.Unlock()
 	if c != nil {
 		c.Close()
@@ -241,10 +295,15 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 		c.Close()
 		return fmt.Errorf("forward: registration answer unparseable: %w", ferr)
 	}
+	// The upstream's answer is its peer_hello on success. Parse it for the
+	// identity the network view publishes (P30-20): the upstream names itself
+	// here, and that name is what its own topology will show on the other end.
+	var hello *peerIdentity
 	var ctrl struct {
 		Type   string `json:"type"`
 		Code   string `json:"code"`
 		Reason string `json:"reason"`
+		Peer   *peerIdentity `json:"peer"`
 	}
 	if err := json.Unmarshal(body, &ctrl); err != nil || chanID != 0 {
 		c.Close()
@@ -253,6 +312,7 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 	switch ctrl.Type {
 	case "peer_hello":
 		// accepted
+		hello = ctrl.Peer
 	case "forward_refused":
 		c.Close()
 		return &ForwardRefusalError{Code: ctrl.Code, Reason: ctrl.Reason}
@@ -266,6 +326,10 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 
 	f.mu.Lock()
 	f.conn = c
+	f.closed = false
+	f.upstreamErr = ""
+	f.upstreamConnectedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	f.upstreamPeer = hello
 	f.mu.Unlock()
 	go f.dispatch()
 	return nil
@@ -287,6 +351,10 @@ func (f *UplinkForwarder) dispatch() {
 			f.mu.Lock()
 			f.conn = nil
 			f.closed = true
+			// P30-20: the failure that took the link down is what a degraded
+			// edge has to state. The last known peer and connect time stay
+			// untouched — they are the last facts, not this error's.
+			f.upstreamErr = fmt.Sprintf("forward link lost its upstream: %v", err)
 			f.mu.Unlock()
 			c.Close()
 			if f.onLoss != nil {

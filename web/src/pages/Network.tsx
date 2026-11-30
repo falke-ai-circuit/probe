@@ -31,7 +31,11 @@ type TopoRaw = {
 // with the via/origin relay preserved as the parent edge). Agents served
 // through a relay arrive NESTED in the relay node's children (server
 // topology shape), so they are flattened into the agent list here.
-function transformTopology(raw: TopoRaw | null): TopologyData | null {
+// Exported for the P30-20 render test: the transform is where an uplink edge
+// would be DROPPED (it builds parentMap from every edge but the graph only
+// draws nodes it knows), so the cell has to exercise this function and not a
+// hand-built fixture of its output.
+export function transformTopology(raw: TopoRaw | null): TopologyData | null {
   if (!raw || !raw.nodes) return null
   const parentMap: Record<string, string> = {}
   for (const e of raw.edges || []) {
@@ -65,6 +69,11 @@ function transformTopology(raw: TopoRaw | null): TopologyData | null {
       : { id: 'server', name: 'server', connected: true, active: true },
     agents: agents.map(transform),
     relays: (raw.nodes || []).filter(n => n.type === 'relay').map(transform),
+    // P30-20: this server's own uplinks, straight off the payload's edges. The
+    // Network tab is where an operator checks "where does this box go"; before
+    // this the edge was in the payload and thrown away here, so the graph drew
+    // a server with no upstream.
+    uplinks: (raw.edges || []).filter(e => e.type === 'uplink') as TopoRaw['edges'],
   }
 }
 
