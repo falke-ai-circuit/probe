@@ -299,9 +299,27 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.RUnlock()
 
+	// P30-16: a dialling server now runs a host agent under the SAME id the
+	// upstream lists it by, so the peer node above already carries this id. A
+	// second node with that id renders as two boxes for one host and splits the
+	// graph's edges (the same defect P30-01 removed for sessions). The peer node
+	// IS the host, and it is now commandable: the operator clicks it, the id is
+	// an agent id, and the agent detail page resolves it. So the direct-agent
+	// node is dropped when the id is already on the graph, and every other
+	// direct agent is emitted exactly as before.
+	knownNode := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		knownNode[n.ID] = true
+	}
+
 	for _, agentInfo := range agents {
 		// Skip relayed agents (they start with "relay/")
 		if strings.HasPrefix(agentInfo.AgentID, "relay/") {
+			continue
+		}
+		// P30-16: already on the graph as a peer/relay node (a dialling
+		// server's host agent). Its own node carries the id.
+		if knownNode[agentInfo.AgentID] {
 			continue
 		}
 		node := TopologyNode{

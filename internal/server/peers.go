@@ -44,6 +44,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/falke-ai-circuit/probe/internal/agent"
 	"github.com/falke-ai-circuit/probe/internal/relay"
 )
 
@@ -91,6 +92,12 @@ type peerRuntime struct {
 	stop    chan struct{}
 	stopped bool
 	dialNow chan struct{} // dial-now signal (§2 action)
+	// P30-16: the in-process agent this dialling server runs for the peer, so
+	// the id the upstream already lists for this host resolves to a real
+	// commandable agent instead of refusing AGENT_UNAVAILABLE. Owned by this
+	// runtime: started on adoption, stopped by the same teardown that stops
+	// the relay, so a removed peer cannot leave a live agent upstream.
+	hostAgent *agent.Agent
 }
 
 // peerManager owns every configured default_peer.
@@ -461,6 +468,7 @@ func (pm *peerManager) attachRelay(id string, rl *relay.Relay) {
 		// Config is re-read by id inside applyPeerUplink (hook contract:
 		// capture id, never the runtime pointer).
 		pm.applyPeerUplink(id)
+		pm.startHostAgent(id)
 		pm.srv.auditPeer(id, "peer.registered", "", map[string]any{"state": peerStateConnected})
 	})
 
@@ -613,8 +621,13 @@ func (pm *peerManager) stopRuntime(id string) {
 	rt.stopped = true
 	close(rt.stop)
 	rl := rt.relay
+	a := rt.hostAgent
+	rt.hostAgent = nil
 	delete(pm.peers, id)
 	pm.mu.Unlock()
+	if a != nil {
+		a.Stop()
+	}
 	if rl != nil {
 		rl.Stop()
 	}
@@ -643,7 +656,19 @@ func (pm *peerManager) applyConfig(rec defaultPeerRecord) {
 			rt.relay.Stop()
 		}
 	}
+	// P30-16: a replaced config is a new lifetime for this peer id. The host
+	// agent belongs to the OLD one — left running it would keep presenting the
+	// retired id (and, after a rename, the retired credential) upstream while
+	// the new runtime starts its own.
+	var superseded *agent.Agent
+	if rt != nil {
+		superseded = rt.hostAgent
+		rt.hostAgent = nil
+	}
 	pm.mu.Unlock()
+	if superseded != nil {
+		superseded.Stop()
+	}
 
 	if !rec.Enabled {
 		pm.mu.Lock()
