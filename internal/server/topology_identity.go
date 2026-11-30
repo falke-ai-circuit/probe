@@ -273,24 +273,56 @@ func mergeProof(claim identityClaim, existing []TopologyNode) (canonical, confid
 				return n.ID, IdentityExplicit, true
 			}
 		}
+		// P30-11: the claim NAMED its server and this topology does not list
+		// that name. For such a registration the name IS its attribution, and
+		// the named server is absent, so there is nothing to attribute it to.
+		// Falling through to HostID here is exactly the defect this unit
+		// removes: on a box with two listener servers the host-id guess
+		// credits the :443 server's forwarded client to the :7701 server —
+		// wrong, and invisible. Keeping its own node is the honest answer.
+		log.Printf("[server] topology: %s declares server_id %q and no relay node carries that name — keeping its own node instead of merging on host_id %q",
+			claim.SelfID, claim.ServerID, claim.HostID)
+		return "", "", false
 	}
-	if claim.HostID != "" {
-		for _, n := range existing {
-			if n.Type != "relay" {
-				continue
-			}
-			if n.HostID != claim.HostID {
-				continue
-			}
-			// Equal HostID is necessary, not sufficient: see
-			// hostIDMayProve. A pair that fails here keeps two nodes.
-			if !hostIDMayProve(claim, n) {
-				continue
-			}
-			return n.ID, IdentityHostID, true
+	if claim.HostID == "" {
+		return "", "", false
+	}
+	// P30-11 guard: collect EVERY node the host-id claim could fold into
+	// before answering. The previous body returned the FIRST match, which is
+	// a guess dressed as a proof whenever more than one same-host relay node
+	// exists (measured: two listeners on one box, both same-host, both
+	// acceptable to hostIDMayProve, first one takes every link). One
+	// candidate is a proof; two are an ambiguity, and an ambiguity is
+	// refused — two nodes is correct-and-ugly, a wrong fold is
+	// incorrect-and-invisible.
+	candidate := ""
+	matches := 0
+	rejected := ""
+	for _, n := range existing {
+		if n.Type != "relay" || n.HostID != claim.HostID {
+			continue
 		}
+		// Equal HostID is necessary, not sufficient: see hostIDMayProve.
+		// A pair that fails here is not a candidate at all.
+		if !hostIDMayProve(claim, n) {
+			continue
+		}
+		if matches == 0 {
+			candidate = n.ID
+		} else if rejected == "" {
+			rejected = n.ID
+		}
+		matches++
 	}
-	return "", "", false
+	if matches == 0 {
+		return "", "", false
+	}
+	if matches > 1 {
+		log.Printf("[server] topology: %s declares host_id %q and %d relay nodes on that host could own it (%s, %s, ...) with no listener on the claim — refusing the merge, both nodes stay",
+			claim.SelfID, claim.HostID, matches, candidate, rejected)
+		return "", "", false
+	}
+	return candidate, IdentityHostID, true
 }
 
 // containsString reports whether list holds want. Small and local: the lists

@@ -349,6 +349,20 @@ func (s *Server) uplinkForwardTarget() (addr, token string) {
 	return s.forwardURL, s.forwardToken
 }
 
+// SetForwardServerID names the server a forwarder link will declare as its
+// owner (P30-11). It is the id the upstream already lists this box under: the
+// adopted peer record's id, which is the relay id this server registers with
+// upstream. Empty means "not known from a peer record", and uplinkForward then
+// falls back to this server's own chain id.
+//
+// Set before SetUplinkForwardTarget: a target change tears the live link down,
+// and the next link must be built with the name that is current at that point.
+func (s *Server) SetForwardServerID(id string) {
+	s.forwardMu.Lock()
+	s.forwardServerID = strings.TrimSpace(id)
+	s.forwardMu.Unlock()
+}
+
 // SetUplinkForwardTarget points this server at the upstream it forwards
 // clients into. An empty address means no uplink: relay/relay_all terminate
 // here as a chain root, which is also the default for every standalone
@@ -382,6 +396,17 @@ func (s *Server) uplinkForward() *UplinkForwarder {
 		// P30-01: declare this box so the upstream can fold this forwarder
 		// link into the peer node it already lists for the same machine.
 		nf.SetHostID(s.ownHostID())
+		// P30-11: and declare WHICH server this link belongs to, when this
+		// server knows a name the upstream already lists — the adopted peer
+		// record's id. That is the only name a link can use: an id the
+		// upstream has never seen would make mergeProof refuse a fold that
+		// is correct, so an unknown owner declares NOTHING and the guarded
+		// host-id fallback answers instead (one candidate folds, two
+		// refuse). This is why the value is not defaulted: "no claim" is a
+		// truthful state, and an invented name is not.
+		if s.forwardServerID != "" {
+			nf.SetServerID(s.forwardServerID)
+		}
 		nf.SetLossCallback(func() { s.setMirrorUpstreamLive(nf.LinkID(), false) })
 		s.forwarder = nf
 	}

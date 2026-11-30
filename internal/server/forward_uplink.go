@@ -49,6 +49,14 @@ type ForwardMetadata struct {
 	// are one node, and the defect P30-01 exists to remove comes straight
 	// back — the forwarder link is exactly the second identity.
 	HostID string `json:"host_id,omitempty"`
+	// P30-11: the SERVER that declared this link. HostID says which box the
+	// link runs on; on a box with two listener servers that is not enough to
+	// say which of them the link belongs to, and the host-id merge then
+	// attributes the :443 server's clients to the :7701 server (measured).
+	// This names the declaring server, so the upstream can attribute by name
+	// instead of taking the first same-host candidate. Empty = a forwarder
+	// too old to declare one (host-id fallback, guarded — see mergeProof).
+	ServerID string `json:"server_id,omitempty"`
 }
 
 // UplinkForwarder carries agents to one upstream server over one socket.
@@ -62,6 +70,10 @@ type UplinkForwarder struct {
 	// registration so the link can be proven to belong to a host already
 	// listed instead of becoming a second node for one box.
 	hostID string
+	// P30-11: the server id this link declares as its owner, so a box with
+	// more than one listener server attributes the link by name rather than
+	// by the first same-host guess.
+	serverID string
 
 	writeMu sync.Mutex // one writer per socket
 	// connectMu serializes dial+registration: the conn==nil check and the
@@ -100,6 +112,15 @@ func NewUplinkForwarder(upstreamURL, token, linkID string) *UplinkForwarder {
 // registration metadata so the upstream can prove this link belongs to a host
 // it already lists rather than drawing it a second time (P30-01).
 func (f *UplinkForwarder) SetHostID(hostID string) { f.hostID = hostID }
+
+// SetServerID declares which server this link belongs to, sent in the same
+// registration metadata (P30-11). On a box with one listener server the host
+// id is enough; with two, the host id cannot say which of them a link speaks
+// for, and the upstream's host-id fallback then attributes both links to the
+// first node it sees. Naming the server makes the attribution a declaration
+// instead of a guess. Empty means "no claim" — a forwarder too old to send
+// one, which the upstream handles by its guarded host-id path.
+func (f *UplinkForwarder) SetServerID(serverID string) { f.serverID = serverID }
 
 // LinkID is this hop's identity as the upstream will record it.
 func (f *UplinkForwarder) LinkID() string { return f.linkID }
@@ -172,7 +193,7 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 		"type":     "relay_register",
 		"relay_id": f.linkID,
 		"token":    f.token,
-		"metadata": ForwardMetadata{Upstream: f.upstreamURL, Chain: chain, HostID: f.hostID},
+		"metadata": ForwardMetadata{Upstream: f.upstreamURL, Chain: chain, HostID: f.hostID, ServerID: f.serverID},
 	}
 	payload, err := json.Marshal(reg)
 	if err != nil {

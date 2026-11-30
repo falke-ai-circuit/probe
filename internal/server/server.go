@@ -242,9 +242,15 @@ type Server struct {
 	forwarderID    string
 	forwardURL     string
 	forwardToken   string
-	relayAllowlist RelayAllowlist
-	mirror         mirrorStore
-	forwardStats   forwardCounters
+	// P30-11: the server id this server's forwarder links declare as their
+	// owner. Empty means "not known" and the link falls back to this
+	// server's own chain id. Set from the adopted peer record, because that
+	// record's id is what the upstream lists this box's peer link under —
+	// the only name a link can use that is guaranteed to match a node.
+	forwardServerID string
+	relayAllowlist  RelayAllowlist
+	mirror          mirrorStore
+	forwardStats    forwardCounters
 
 	// P21-07: relay identity. relayIdentities is the persisted record
 	// (fingerprints only); relaySecrets is the in-memory credential list per

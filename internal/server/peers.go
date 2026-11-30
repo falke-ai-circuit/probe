@@ -520,6 +520,7 @@ func (pm *peerManager) applyPeerUplink(id string) {
 		log.Printf("[peers] %s: uplink wiring skipped, token unsealable: %v", id, err)
 		return
 	}
+	pm.srv.SetForwardServerID(id)
 	pm.srv.SetUplinkForwardTarget(peerURL, raw)
 	log.Printf("[peers] %s: uplink wired — forward target set to %s (peer adoption)", id, peerURL)
 }
