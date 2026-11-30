@@ -107,19 +107,19 @@ function NodeShape({ node, onClick, onDragStart }: {
   const statusLabel = active ? '' : 'INACTIVE'
 
   if (node.type === 'server') {
-    // Hexagon
-    const s = 28
-    const pts = [
-      [node.x, node.y - s],
-      [node.x + s * 0.866, node.y - s * 0.5],
-      [node.x + s * 0.866, node.y + s * 0.5],
-      [node.x, node.y + s],
-      [node.x - s * 0.866, node.y + s * 0.5],
-      [node.x - s * 0.866, node.y - s * 0.5],
-    ].map(p => p.join(',')).join(' ')
+    // Rectangular (P30-19). This was a hexagon — a six-point <polygon> — and
+    // the operator could not tell the server box from the relay square at a
+    // glance. The server is now a SHARP-CORNERED WIDE rectangle and the relay
+    // below stays the ROUNDED square: two different silhouettes, so the shape
+    // says which is which without reading the label. Widening it (rather than
+    // squaring it) is what keeps the two glyphs distinct even when they sit on
+    // the same row.
+    const halfW = 34
+    const halfH = 22
     return (
       <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart}>
-        <polygon points={pts} fill="rgba(0,255,65,0.08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
+        <rect x={node.x - halfW} y={node.y - halfH} width={halfW * 2} height={halfH * 2}
+          fill="rgba(0,255,65,0.08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
           style={{ filter: `drop-shadow(${glow})` }} />
         <text x={node.x} y={node.y + 48} textAnchor="middle" fill={color} fontSize={11} fontFamily="monospace">{label}</text>
         {sub && <text x={node.x} y={node.y + 62} textAnchor="middle" fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
