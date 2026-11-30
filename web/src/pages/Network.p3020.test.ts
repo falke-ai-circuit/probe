@@ -160,10 +160,26 @@ describe('P30-20 network view renders the server’s own uplink', () => {
     const lines = p3020Lines(host)
     expect(lines.length, `no-uplink graph drew ${lines.length} segments, want 1 (the client edge only)`).toBe(1)
 
-    // The server keeps its pre-P30-20 geometry when nothing is above it: y=50
-    // is the unshifted row, so the layout change is conditional on a real link.
-    const serverText = Array.from(host.querySelectorAll('text')).find(t => (t.textContent || '').trim() === 'radxa-e54c')
-    expect(serverText, 'server node missing').toBeDefined()
-    expect(Number(serverText!.getAttribute('y')), 'server moved down with no uplink present').toBe(98)
+    // The server keeps its geometry when nothing is above it. In the ring
+    // layout (P30-02) the server IS the centre, so the invariant is that its
+    // glyph sits at the origin — and, the P30-20 claim, that a real uplink does
+    // not displace it: the peer is drawn on the vertical axis beyond the rings,
+    // the centre does not move. Checked against the no-uplink graph here and
+    // re-checked against the with-uplink payload so "conditional on a real
+    // link" is measured rather than asserted.
+    const serverCentre = (h: HTMLElement) => {
+      const rect = Array.from(h.querySelectorAll('rect')).find(r => !r.getAttribute('rx'))
+      expect(rect, 'server rect missing').toBeDefined()
+      return {
+        x: Number(rect!.getAttribute('x')) + Number(rect!.getAttribute('width')) / 2,
+        y: Number(rect!.getAttribute('y')) + Number(rect!.getAttribute('height')) / 2,
+      }
+    }
+    const withoutUplink = serverCentre(host)
+    expect(withoutUplink.x, `server left the centre: x=${withoutUplink.x}`).toBe(0)
+    expect(withoutUplink.y, `server left the centre: y=${withoutUplink.y}`).toBe(0)
+
+    const withUplink = serverCentre(await p3020Render(transformTopology(p3020Payload('up'))!))
+    expect(withUplink, 'a live uplink moved the server node').toEqual(withoutUplink)
   })
 })

@@ -160,3 +160,69 @@ func (s *Server) PersistForwardPolicies() (string, error) {
 // the acceptance run that has to name the file it corrupted. Empty means
 // persistence is not configured.
 func (s *Server) ForwardPoliciesPath() string { return s.forwardPoliciesPath() }
+// forwardPolicyKeysForDelete names every policy key that belongs to the agent
+// being deleted. Two keys can: the exact registry id, and — for a relayed
+// client, whose registry id is relay/<link>/<name> — no second form. The
+// trailing-name fallback forwardPolicyFor uses is deliberately NOT applied
+// here: a bare name may be a different agent's row, and a delete must never
+// drop a policy that still governs a live neighbour. So one key, named.
+func (s *Server) forwardPolicyKeysForDelete(agentID string) []string {
+	if agentID == "" {
+		return nil
+	}
+	s.forwardMu.RLock()
+	defer s.forwardMu.RUnlock()
+	if _, ok := s.forwardPolicies[agentID]; !ok {
+		return nil
+	}
+	return []string{agentID}
+}
+
+// ForgetForwardPolicy drops one agent's durable policy row — the delete path's
+// cleanup, so a removed agent leaves nothing behind.
+//
+// Measured defect (probe-radxa, P30-03): two agents were deleted from the
+// roster and GET /api/v1/forward-policies still answered {"count":2,...} for
+// ids nothing else could name. Registry.Remove touches the agent map only, by
+// design; the policy document is a second store and needs its own removal.
+//
+// One mechanism, same as the setter: build the candidate document, write it
+// atomically, and only then drop the in-memory row. A failed write returns an
+// error and leaves the row in place, so the caller (the delete handler) can
+// refuse the whole delete instead of producing a half-removed agent. Absent
+// key is not an error — deleting an agent that never had a policy is normal.
+//
+// Only the exact key is dropped. forwardPolicyFor also resolves a relayed
+// client's trailing name, but that segment can belong to a different live
+// agent, and deleting one row must never silently re-policy another.
+func (s *Server) ForgetForwardPolicy(agentID string) error {
+	if agentID == "" {
+		return nil
+	}
+	path := s.forwardPoliciesPath()
+	s.forwardMu.Lock()
+	defer s.forwardMu.Unlock()
+	if _, ok := s.forwardPolicies[agentID]; !ok {
+		return nil
+	}
+	if path != "" {
+		candidate := make(map[string]string, len(s.forwardPolicies))
+		for id, pol := range s.forwardPolicies {
+			if id == agentID {
+				continue
+			}
+			candidate[id] = pol
+		}
+		if err := s.saveForwardPoliciesLocked(path, candidate); err != nil {
+			return fmt.Errorf("forward policy for %s NOT dropped (agent kept): %w", agentID, err)
+		}
+	}
+	delete(s.forwardPolicies, agentID)
+	if path != "" {
+		log.Printf("[forward] policy row dropped with agent=%s path=%s", agentID, path)
+	} else {
+		log.Printf("[forward] policy row dropped with agent=%s (in memory only: no store dir configured)", agentID)
+	}
+	return nil
+}
+

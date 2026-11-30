@@ -3,7 +3,12 @@ import { Link } from 'react-router-dom'
 import { api } from '../api/client'
 import type { AgentRecord } from '../api/types'
 import { StatusBadge } from '../components/StatusBadge'
-import { Settings2, ExternalLink, Search, Wrench } from 'lucide-react'
+import { Settings2, ExternalLink, Search, Wrench, Trash2 } from 'lucide-react'
+import {
+  deleteAgentHonest,
+  looksDeletable,
+  purgeInactive,
+} from './agentDelete'
 
 const ALL_CAPS = ['exec', 'filesystem', 'process', 'tunnel', 'mitm', 'debug', 'capture', 'input', 'clipboard']
 
@@ -17,6 +22,13 @@ export default function Agents() {
   const [redeployMsg, setRedeployMsg] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState('all')
+  // P30-03: nothing here removes a row optimistically. confirmDelete and
+  // confirmPurge hold the operator's pending intent until they say so, and the
+  // list rendered after any attempt is the list a fresh GET returned.
+  const [confirmDelete, setConfirmDelete] = useState<AgentRecord | null>(null)
+  const [confirmPurge, setConfirmPurge] = useState<string[] | null>(null)
+  const [deleteBusy, setDeleteBusy] = useState(false)
+  const [deleteMsg, setDeleteMsg] = useState<{ kind: 'error' | 'success'; text: string } | null>(null)
 
   useEffect(() => {
     const load = async () => { try { const a = await api.listAgents(); setAgents((a || []).sort((x, y) => (x.name || x.agent_id).localeCompare(y.name || y.agent_id))); setError('')} catch (e) { setError((e as Error).message) } finally { setLoading(false) } }
@@ -41,10 +53,42 @@ export default function Agents() {
   const toggleCap = (cap: string) => { setCaps(prev => prev.includes(cap) ? prev.filter(c => c !== cap) : [...prev, cap]) }
   const redeploy = async () => { if (!selectedAgent) return; setRedeploying(true); setRedeployMsg(''); try { const res = await api.redeployAgent(selectedAgent.agent_id, caps); setRedeployMsg(`Build started: ${res.build_id} (status: ${res.status}). Agent will auto-update when build completes.`) } catch (e) { setRedeployMsg(`Error: ${(e as Error).message}`) } finally { setRedeploying(false) } }
 
+  // Looks deletable is a display hint only: an agent with a live route can read
+  // idle here, and the server refuses that case with 409 AGENT_CONNECTED. The
+  // refusal is surfaced, not hidden.
+  const staleAgents = useMemo(() => agents.filter(looksDeletable), [agents])
+
+  const requestDelete = (a: AgentRecord) => { setDeleteMsg(null); setConfirmDelete(a) }
+  const requestPurge = () => { setDeleteMsg(null); setConfirmPurge(staleAgents.map(a => a.agent_id)) }
+
+  const applyOutcome = (list: AgentRecord[] | null, message: string, ok: boolean) => {
+    if (list) setAgents([...list].sort((x, y) => (x.name || x.agent_id).localeCompare(y.name || y.agent_id)))
+    setDeleteMsg({ kind: ok ? 'success' : 'error', text: message })
+  }
+
+  const runDelete = async () => {
+    if (!confirmDelete) return
+    setDeleteBusy(true)
+    const out = await deleteAgentHonest(api, confirmDelete.agent_id)
+    applyOutcome(out.agents, out.message, out.ok)
+    setConfirmDelete(null)
+    setDeleteBusy(false)
+  }
+
+  const runPurge = async () => {
+    if (!confirmPurge) return
+    setDeleteBusy(true)
+    const out = await purgeInactive(api, confirmPurge)
+    applyOutcome(out.agents, out.message, out.verified && out.failed.length === 0 && out.stillListed.length === 0)
+    setConfirmPurge(null)
+    setDeleteBusy(false)
+  }
+
   return (
     <div>
       <div className="page-header"><h1>Agents</h1><p>Connected remote agents and their status</p></div>
       {error && <div className="error-msg">{error}</div>}
+      {deleteMsg && <div className={deleteMsg.kind === 'error' ? 'error-msg' : 'success-msg'} data-testid="delete-banner">{deleteMsg.text}</div>}
       {loading ? <div className="loading">Loading agents…</div> :
        agents.length === 0 ? (
         <div className="card">
@@ -79,6 +123,11 @@ export default function Agents() {
             <option value="disconnected">Disconnected</option>
           </select>
           <span className="dim" style={{ fontSize: 12 }}>{filteredAgents.length} / {agents.length}</span>
+          {staleAgents.length > 0 && (
+            <button className="btn btn-sm btn-danger" onClick={requestPurge} data-testid="purge-inactive">
+              <Trash2 size={14} /> Remove all inactive ({staleAgents.length})
+            </button>
+          )}
         </div>
         <div className="card"><div className="table-container"><table>
          <thead><tr><th>Name</th><th>OS / Arch</th><th>Status</th><th>Health</th><th>Capabilities</th><th>Via relay</th><th>Connected</th><th>Actions</th></tr></thead>
@@ -102,6 +151,11 @@ export default function Agents() {
              <td><div className="flex gap-8">
                <Link to={`/agents/${encodeURIComponent(a.agent_id)}`} className="btn btn-sm"><ExternalLink size={14} /> Manage</Link>
                <button className="btn btn-sm" onClick={() => openCapEditor(a)}><Settings2 size={14} /> Caps</button>
+               {looksDeletable(a) && (
+                 <button className="btn btn-sm btn-danger" onClick={() => requestDelete(a)} data-testid={`delete-${a.agent_id}`}>
+                   <Trash2 size={14} /> Delete
+                 </button>
+               )}
              </div></td>
            </tr>
          ))}</tbody>
@@ -125,6 +179,51 @@ export default function Agents() {
             <div className="flex gap-8">
               <button className="btn btn-primary btn-sm" onClick={redeploy} disabled={redeploying}>{redeploying ? 'Building…' : '↻ Redeploy Agent'}</button>
               <button className="btn btn-sm" onClick={() => setSelectedAgent(null)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmDelete && (
+        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 110 }} onClick={() => !deleteBusy && setConfirmDelete(null)}>
+          <div className="card" style={{ width: 460, maxWidth: '90vw' }} onClick={e => e.stopPropagation()}>
+            <div className="card-title">Delete agent?</div>
+            <p style={{ fontSize: 13, marginBottom: 6 }}>
+              This removes <span className="mono green">{confirmDelete.agent_id}</span> from the roster, along with its
+              forward policy. Its history is not kept.
+            </p>
+            <p className="dim" style={{ fontSize: 12, marginBottom: 16 }}>
+              {confirmDelete.status === 'active'
+                ? 'This agent reads as active — the server will refuse until it is disconnected.'
+                : 'The server refuses to delete an agent that still holds a live connection.'}
+            </p>
+            <div className="flex gap-8">
+              {/* Focus lands on Cancel: the destructive control is never the default. */}
+              <button className="btn btn-sm" onClick={() => setConfirmDelete(null)} disabled={deleteBusy} autoFocus>Cancel</button>
+              <button className="btn btn-danger btn-sm" onClick={runDelete} disabled={deleteBusy} data-testid="confirm-delete">
+                {deleteBusy ? 'Deleting…' : `Delete ${confirmDelete.agent_id}`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmPurge && (
+        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 110 }} onClick={() => !deleteBusy && setConfirmPurge(null)}>
+          <div className="card" style={{ width: 520, maxWidth: '90vw' }} onClick={e => e.stopPropagation()}>
+            <div className="card-title">Remove {confirmPurge.length} inactive agents?</div>
+            <p style={{ fontSize: 13, marginBottom: 8 }}>
+              Each id is deleted individually and its forward policy with it. Any agent that still holds a live
+              connection is refused and stays.
+            </p>
+            <div className="mono dim" style={{ fontSize: 12, marginBottom: 16, maxHeight: 160, overflowY: 'auto' }} data-testid="purge-ids">
+              {confirmPurge.map(id => <div key={id}>{id}</div>)}
+            </div>
+            <div className="flex gap-8">
+              <button className="btn btn-sm" onClick={() => setConfirmPurge(null)} disabled={deleteBusy} autoFocus>Cancel</button>
+              <button className="btn btn-danger btn-sm" onClick={runPurge} disabled={deleteBusy} data-testid="confirm-purge">
+                {deleteBusy ? 'Removing…' : `Remove ${confirmPurge.length}`}
+              </button>
             </div>
           </div>
         </div>

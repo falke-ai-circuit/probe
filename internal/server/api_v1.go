@@ -665,6 +665,29 @@ func (s *Server) handleV1DeleteAgent(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("agent %s is connected; disconnect it before deleting", agentID))
 		return
 	}
+	// Existence first: a delete that names nothing must not drop a policy row
+	// that some other live agent's policy is keyed by.
+	if _, err := s.registry.GetHealth(agentID); err != nil {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("agent %s not found", agentID))
+		return
+	}
+	// P30-03: the durable forward-policy row is a SECOND store and it must not
+	// outlive the agent. Measured on probe-radxa: two agents already deleted
+	// from the roster still answered from GET /api/v1/forward-policies
+	// ({"count":2,...}), because Registry.Remove only touches the agent map.
+	//
+	// Order is the atomicity: drop the policy row FIRST, and refuse the whole
+	// delete if that write fails. Registry.Remove has no error to return (its
+	// save is best-effort by long-standing design), so doing it first would
+	// make a policy-write failure unreportable — the agent would be gone with
+	// its policy still listed. This way a failure leaves the agent present,
+	// visible and retryable, with a named error instead of a silent orphan.
+	for _, key := range s.forwardPolicyKeysForDelete(agentID) {
+		if err := s.ForgetForwardPolicy(key); err != nil {
+			writeError(w, http.StatusInternalServerError, "POLICY_DROP_FAILED", err.Error())
+			return
+		}
+	}
 	if !s.registry.Remove(agentID) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("agent %s not found", agentID))
 		return

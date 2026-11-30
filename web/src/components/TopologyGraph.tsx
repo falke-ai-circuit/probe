@@ -1,168 +1,25 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
 import { Maximize2, Minimize2, RefreshCw, X } from 'lucide-react'
+import {
+  computeLayout,
+  dataFromRaw,
+  type TopologyData,
+  type TopologyNode,
+  type PositionedNode,
+} from './topologyLayout'
 
-// --- Types ---
+// Re-exported so existing consumers (Network.tsx) keep importing the payload
+// types from the component. The layout itself lives in topologyLayout.ts.
+export type { TopologyData, TopologyNode, TopologyUplink } from './topologyLayout'
 
-export interface TopologyNode {
-  id: string
-  name: string
-  version?: string
-  type: 'server' | 'agent' | 'relay'
-  connected: boolean
-  active: boolean
-  parent?: string  // parent node id (for edge drawing)
-  relayed?: boolean // true if connection goes through a relay
-}
-
-export interface TopologyData {
-  server: { id: string; name: string; version?: string; connected: boolean; active: boolean }
-  agents: TopologyNode[]
-  relays: TopologyNode[]
-  // P30-20: this server's OWN uplinks, as the payload reports them. The graph
-  // must draw them: the measured defect was a driver that fetched /topology,
-  // read nodes only, and rendered a server with no upstream at all even when
-  // the payload named one. An uplink edge is the only edge whose source is the
-  // server and whose state can be `down` while the link is still named.
-  uplinks?: TopologyUplink[]
-}
-
-export interface TopologyUplink {
-  from: string
-  to: string
-  upstream?: string   // the ws(s):// URL this server dials
-  state?: string      // 'up' | 'down'
-  state_reason?: string
-  connected_at?: string
-  peer?: { id?: string; name?: string; version?: string; listen_addr?: string }
-}
-
-// --- Layout helpers ---
-
-interface PositionedNode extends TopologyNode {
-  x: number
-  y: number
-  // P30-20: set on an uplink node only. `stateReason` is drawn under the label
-  // when the link is down, so the operator reads WHY without hovering — a
-  // degraded edge that only explains itself in a tooltip is the same silent
-  // graph the unit was dispatched to fix.
-  stateReason?: string
-}
-
-// GraphEdge is one drawn segment. relayed = dashed (a client behind a relay);
-// uplink/degraded/reason/address are the P30-20 additions: an uplink segment
-// that is named but DOWN still draws, dashed and grey, and the reason travels
-// with it so the operator can read WHY instead of seeing a missing arrow.
-interface GraphEdge {
-  from: string
-  to: string
-  relayed: boolean
-  uplink?: boolean
-  degraded?: boolean
-  reason?: string
-  address?: string
-}
-
-// computeLayout places every node and returns the edges to draw. An uplink
-// (P30-20) is placed in a row ABOVE the server: this server dials outward, so
-// the upstream sits upstream of it on screen, and the arrow leaves the server's
-// top edge instead of sharing the client row below. The edge carries its own
-// `state`/`degraded` flags so a named-but-down link draws dashed and grey
-// rather than disappearing.
-function computeLayout(data: TopologyData, width: number): { nodes: PositionedNode[]; edges: GraphEdge[] } {
-  const nodes: PositionedNode[] = []
-  const edges: GraphEdge[] = []
-  const cx = width / 2
-  const rowGap = 110
-
-  // Server at top center
-  // Row 0: this server's own uplinks, above the server (P30-20). The server
-  // moves down by one row only when such a link exists, so a server with no
-  // uplink keeps the exact geometry it had before this unit.
-  const uplinks = data.uplinks || []
-  const uplinkSpacing = Math.min(180, width / Math.max(uplinks.length, 1))
-  const uplinkStart = cx - (uplinks.length - 1) * uplinkSpacing / 2
-  const serverY = uplinks.length > 0 ? 50 + rowGap : 50
-
-  nodes.push({ ...data.server, type: 'server', connected: true, x: cx, y: serverY })
-
-  uplinks.forEach((u, i) => {
-    const x = uplinks.length === 1 ? cx : uplinkStart + i * uplinkSpacing
-    const label = u.peer?.name || u.peer?.id || u.upstream || u.to
-    const up = u.state !== 'down'
-    nodes.push({
-      id: u.to,
-      name: label,
-      version: u.peer?.version,
-      type: 'relay',
-      connected: up,
-      active: up,
-      x,
-      y: 50,
-      stateReason: up ? undefined : (u.state_reason || 'uplink down'),
-    })
-    edges.push({
-      from: data.server.id,
-      to: u.to,
-      relayed: false,
-      uplink: true,
-      degraded: !up,
-      reason: u.state_reason,
-      address: u.upstream,
-    })
-  })
-
-  const directAgents = data.agents.filter(a => !a.relayed).sort((a, b) => a.id.localeCompare(b.id))
-  const relayedAgents = data.agents.filter(a => a.relayed).sort((a, b) => a.id.localeCompare(b.id))
-  const relays = (data.relays || []).sort((a, b) => a.id.localeCompare(b.id))
-
-  // Row 2: direct agents and relays. When BOTH groups exist they occupy
-  // disjoint x-ranges (direct group left of cx, relay group right of cx) so
-  // the server→direct and server→relay edges render as two distinct segments
-  // instead of overlapping at cx. Single-group layouts keep the exact same
-  // geometry as before (both centers collapse to cx).
-  const bothGroups = directAgents.length > 0 && relays.length > 0
-  const directCenter = bothGroups ? cx / 2 : cx
-  const directSpacing = Math.min(140, width / Math.max(directAgents.length, 1))
-  const directStart = directCenter - (directAgents.length - 1) * directSpacing / 2
-  directAgents.forEach((a, i) => {
-    const x = directAgents.length === 1 ? directCenter : directStart + i * directSpacing
-    nodes.push({ ...a, type: 'agent', x, y: 50 + rowGap })
-    edges.push({ from: data.server.id, to: a.id, relayed: false })
-  })
-
-  // Relays in row 2 (offset right of the direct-agent range when both exist)
-  const relaySpacing = Math.min(180, width / Math.max(relays.length, 1))
-  const relayCenter = bothGroups ? cx + (width - cx) / 2 : cx
-  relays.forEach((r, i) => {
-    const x = relayCenter - (relays.length - 1) * relaySpacing / 2 + i * relaySpacing
-    nodes.push({ ...r, type: 'relay', x, y: 50 + rowGap })
-    edges.push({ from: data.server.id, to: r.id, relayed: false })
-  })
-
-  // Relayed agents branch down from their parent relay
-  const agentsPerRelay: Record<string, TopologyNode[]> = {}
-  relayedAgents.forEach(a => {
-    const parent = a.parent || ''
-    if (!agentsPerRelay[parent]) agentsPerRelay[parent] = []
-    agentsPerRelay[parent].push(a)
-  })
-
-  Object.entries(agentsPerRelay).forEach(([relayId, agentList]) => {
-    const relay = nodes.find(n => n.id === relayId)
-    if (!relay) return
-    const spacing = 100
-    const start = relay.x - (agentList.length - 1) * spacing / 2
-    agentList.forEach((a, i) => {
-      const x = agentList.length === 1 ? relay.x : start + i * spacing
-      nodes.push({ ...a, type: 'agent', x, y: relay.y + rowGap })
-      edges.push({ from: relayId, to: a.id, relayed: true })
-    })
-  })
-
-  return { nodes, edges }
-}
+// margin kept clear of the canvas edge when fitting the rings to the viewport
+const FIT_MARGIN = 24
+// radial room reserved outside the outermost ring for its labels
+const RING_LABEL_ROOM = 76
+// panel height when not fullscreen (the canvas is measured, this is its box)
+const DEFAULT_HEIGHT = 340
 
 // --- Node shape renderers ---
 
@@ -180,6 +37,14 @@ function NodeShape({ node, onClick, onDragStart }: {
   const rawVer = node.version || ''
   const sub = rawVer ? (rawVer.startsWith('v') ? rawVer : `v${rawVer}`) : ''
   const statusLabel = active ? '' : 'INACTIVE'
+  // Labels sit on the outside of the ring, at the node's own angle, so they
+  // never cross the edge that arrives from the centre. Dragging a node moves
+  // its label with it — the offsets are relative to (x, y), not absolute.
+  // The server's own offsets (labelDy 48, middle anchor) come from the layout,
+  // so its label keeps sitting directly under the box at the centre.
+  const lx = node.x + node.labelDx
+  const ly = node.y + node.labelDy
+  const anchor = node.labelAnchor
 
   if (node.type === 'server') {
     // Rectangular (P30-19). This was a hexagon — a six-point <polygon> — and
@@ -196,25 +61,27 @@ function NodeShape({ node, onClick, onDragStart }: {
         <rect x={node.x - halfW} y={node.y - halfH} width={halfW * 2} height={halfH * 2}
           fill="rgba(0,255,65,0.08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
           style={{ filter: `drop-shadow(${glow})` }} />
-        <text x={node.x} y={node.y + 48} textAnchor="middle" fill={color} fontSize={11} fontFamily="monospace">{label}</text>
-        {sub && <text x={node.x} y={node.y + 62} textAnchor="middle" fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
-        {statusLabel && <text x={node.x} y={node.y + 76} textAnchor="middle" fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
+        <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} fontFamily="monospace">{label}</text>
+        {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
+        {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
       </g>
     )
   }
 
   if (node.type === 'relay') {
-    // Square
+    // Square. Also the glyph for this server's upstream peer: a peer that is
+    // named but down keeps its square, dashed and grey, because "down but
+    // named" must not read as "absent" (P30-20).
     const s = 24
     return (
       <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart}>
         <rect x={node.x - s} y={node.y - s} width={s * 2} height={s * 2} rx={4}
           fill="rgba(0,255,65,0.08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
           style={{ filter: `drop-shadow(${glow})` }} />
-        <text x={node.x} y={node.y + 42} textAnchor="middle" fill={color} fontSize={11} fontFamily="monospace">{label}</text>
-        {sub && <text x={node.x} y={node.y + 56} textAnchor="middle" fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
-        {statusLabel && <text x={node.x} y={node.y + 70} textAnchor="middle" fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
-        {node.stateReason && <text x={node.x} y={node.y + 84} textAnchor="middle" fill="#ff8c42" fontSize={8} fontFamily="monospace" data-uplink-reason={node.stateReason}>{node.stateReason}</text>}
+        <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} fontFamily="monospace">{label}</text>
+        {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
+        {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
+        {node.stateReason && <text x={lx} y={ly + 42} textAnchor={anchor} fill="#ff8c42" fontSize={8} fontFamily="monospace" data-uplink-reason={node.stateReason}>{node.stateReason}</text>}
       </g>
     )
   }
@@ -225,9 +92,9 @@ function NodeShape({ node, onClick, onDragStart }: {
     <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart}>
       <circle cx={node.x} cy={node.y} r={r} fill="rgba(0,255,65,0.08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
         style={{ filter: `drop-shadow(${glow})` }} />
-      <text x={node.x} y={node.y + 42} textAnchor="middle" fill={color} fontSize={11} fontFamily="monospace">{label}</text>
-      {sub && <text x={node.x} y={node.y + 56} textAnchor="middle" fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
-      {statusLabel && <text x={node.x} y={node.y + 70} textAnchor="middle" fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
+      <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} fontFamily="monospace">{label}</text>
+      {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
+      {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
     </g>
   )
 }
@@ -258,39 +125,11 @@ export function TopologyGraph({ data: externalData }: {
   const fetchTopology = useCallback(async () => {
     try {
       const raw = await api.getTopology() as { nodes: any[]; edges: any[] }
-      // Transform API response to component-expected format
-      const serverNode = raw.nodes.find(n => n.type === 'server')
-      const agentNodes = raw.nodes.filter(n => n.type === 'agent')
-      const relayNodes = raw.nodes.filter(n => n.type === 'relay')
-
-      // Build parent map from edges
-      // API emits parent→child edges ({from: server, to: agent}); map child → parent
-      const parentMap: Record<string, string> = {}
-      for (const e of raw.edges || []) {
-        parentMap[e.to] = e.from
-      }
-
-      const transform = (n: any): TopologyNode => ({
-        id: n.id,
-        name: n.name,
-        version: n.version,
-        type: n.type,
-        connected: n.active !== false,
-        active: n.active !== false,
-        parent: parentMap[n.id],
-        relayed: n.relayed || n.id.startsWith('relay/'),
-      })
-
-      const transformed: TopologyData = {
-        server: serverNode ? { id: serverNode.id, name: serverNode.name, version: serverNode.version, connected: true, active: true } : { id: 'server', name: 'server', connected: true, active: true },
-        agents: agentNodes.map(transform),
-        relays: relayNodes.map(transform),
-        // P30-20: the server's own uplinks. Without this the component fetched
-        // a payload that named the upstream and still drew no arrow — the
-        // reported defect. Absent/empty means this server dials nothing.
-        uplinks: (raw.edges || []).filter((e: any) => e.type === 'uplink'),
-      }
-      setData(transformed)
+      // Transform lives in topologyLayout.ts so the real payload can be run
+      // through it in a test — the nesting rule is where a hop goes missing —
+      // and so the server's OWN uplink edges (P30-20) arrive in the layout
+      // instead of being dropped on the floor by the component's own copy.
+      setData(dataFromRaw(raw))
       setError('')
     } catch (e) {
       setError((e as Error).message)
@@ -308,10 +147,46 @@ export function TopologyGraph({ data: externalData }: {
     return () => clearInterval(interval)
   }, [fetchTopology, externalData])
 
-  const width = fullscreen ? window.innerWidth - 40 : 900
-  const height = fullscreen ? window.innerHeight - 80 : 340
+  // Canvas size is MEASURED, not assumed: the container is 100% of the page in
+  // the normal view and 100vw in fullscreen, so the rings are centred on the
+  // real viewport rather than on a hard-coded 900px assumption.
+  const [size, setSize] = useState({ w: 900, h: fullscreen ? 600 : DEFAULT_HEIGHT })
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const measure = () => setSize({ w: el.clientWidth || 900, h: el.clientHeight || DEFAULT_HEIGHT })
+    measure()
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure)
+      return () => window.removeEventListener('resize', measure)
+    }
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [fullscreen])
 
-  const { nodes, edges } = data ? computeLayout(data, width) : { nodes: [] as PositionedNode[], edges: [] as GraphEdge[] }
+  const width = size.w
+  const height = size.h
+
+  // Recompute only when the payload changes: a poll that returns the same
+  // topology must not move a single pixel, and the ring geometry is stable for
+  // the same input by construction.
+  const layout = useMemo(() => (data ? computeLayout(data) : null), [data])
+
+  // Fit the rings into the canvas. The picture is centred on the server and
+  // scaled so the outermost ring plus room for its radial labels stays inside
+  // the viewport — a fleet that outgrows the canvas shrinks, it never clips.
+  const fit = useMemo(() => {
+    if (!layout || !layout.outerRadius) return 1
+    const extent = 2 * (layout.outerRadius + RING_LABEL_ROOM)
+    const raw = Math.min((width - 2 * FIT_MARGIN) / extent, (height - 2 * FIT_MARGIN) / extent)
+    return Math.max(0.25, Math.min(1.4, raw))
+  }, [layout, width, height])
+
+  const scale = zoom * fit
+  const nodes = layout ? layout.nodes : []
+  const edges = layout ? layout.edges : []
+  const rings = layout ? layout.rings : []
 
   // Apply drag overrides
   const positionedNodes = nodes.map(n => {
@@ -376,8 +251,12 @@ export function TopologyGraph({ data: externalData }: {
   const handleMouseMove = (e: React.MouseEvent) => {
     if (!dragState.current) return
     const ds = dragState.current
-    const dx = (e.clientX - ds.startX) / zoom
-    const dy = (e.clientY - ds.startY) / zoom
+    // Screen pixels -> layout pixels. Both the user's zoom AND the automatic
+    // fit scale sit between the two, so a drag over a shrunk canvas still moves
+    // the node under the cursor by the same on-screen distance.
+    const eff = zoom * fit
+    const dx = (e.clientX - ds.startX) / eff
+    const dy = (e.clientY - ds.startY) / eff
     if (ds.type === 'pan') {
       setPan(prev => ({ x: prev.x + (e.clientX - ds.startX), y: prev.y + (e.clientY - ds.startY) }))
       dragState.current = { ...ds, startX: e.clientX, startY: e.clientY }
@@ -398,7 +277,9 @@ export function TopologyGraph({ data: externalData }: {
     top: fullscreen ? 0 : 'auto',
     left: fullscreen ? 0 : 'auto',
     width: fullscreen ? '100vw' : '100%',
-    height: fullscreen ? '100vh' : height,
+    // Fixed, never derived from the measurement: the measurement reads this
+    // element's own height, so feeding it back would be a layout loop.
+    height: fullscreen ? '100vh' : DEFAULT_HEIGHT,
     background: '#0a0f0a',
     border: '1px solid var(--border-glow)',
     borderRadius: 4,
@@ -434,7 +315,30 @@ export function TopologyGraph({ data: externalData }: {
           onWheel={handleWheel}
           style={{ cursor: dragState.current?.type === 'pan' ? 'grabbing' : 'default' }}
         >
-          <g transform={`translate(${pan.x},${pan.y}) scale(${zoom})`}>
+          <g transform={`translate(${width / 2 + pan.x},${height / 2 + pan.y}) scale(${scale})`}>
+            {/* Hop rings — one dashed circle per depth, captioned with the hop
+                count. These are what make "how far is this node" readable. */}
+            {rings.map(ring => (
+              <g key={`ring-${ring.depth}`}>
+                <circle
+                  cx={0} cy={0} r={ring.radius}
+                  fill="none"
+                  stroke="#1a2a1a"
+                  strokeWidth={1}
+                  strokeDasharray="2,6"
+                />
+                <text
+                  x={Math.cos(ring.labelAngle) * ring.radius}
+                  y={Math.sin(ring.labelAngle) * ring.radius}
+                  textAnchor="middle"
+                  fill="#3a4a3a"
+                  fontSize={9}
+                  fontFamily="monospace"
+                >
+                  {ring.depth} hop{ring.depth === 1 ? '' : 's'}
+                </text>
+              </g>
+            ))}
             {/* Edges */}
             {edges.map((edge, i) => {
               const from = nodeById(edge.from)
@@ -442,13 +346,13 @@ export function TopologyGraph({ data: externalData }: {
               if (!from || !to) return null
               const edgeActive = to.active !== false && to.connected
               // P30-20: an uplink segment is drawn edge-to-edge on the node
-              // silhouettes (server top → upstream bottom) so it reads as a
-              // link between two boxes rather than a line through them. When
-              // degraded it keeps drawing — dashed and grey, with the reason
-              // in a <title> — because "down but named" is the promise; a
+              // silhouettes (server edge → upstream edge) so it reads as a link
+              // between two shapes rather than a line through them. When
+              // degraded it keeps drawing — dashed and grey, with the reason in
+              // a <title> — because "down but named" is the promise; a
               // suppressed line would render the link as absent, which is the
-              // defect this unit removes.
-              const short = edge.uplink ? 24 : 0
+              // defect P30-20 removes.
+              const inset = edge.uplink ? 24 : 0
               const dx = to.x - from.x
               const dy = to.y - from.y
               const len = Math.hypot(dx, dy) || 1
@@ -457,8 +361,8 @@ export function TopologyGraph({ data: externalData }: {
               return (
                 <line
                   key={i}
-                  x1={from.x + ux * short} y1={from.y + uy * short}
-                  x2={to.x - ux * short} y2={to.y - uy * short}
+                  x1={from.x + ux * inset} y1={from.y + uy * inset}
+                  x2={to.x - ux * inset} y2={to.y - uy * inset}
                   stroke={edgeActive ? '#00ff41' : '#4a5a4a'}
                   strokeWidth={1.5}
                   strokeDasharray={edge.relayed || edge.degraded ? '6,4' : (edgeActive ? 'none' : '4,3')}
