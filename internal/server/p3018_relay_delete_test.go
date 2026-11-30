@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/falke-ai-circuit/probe/internal/relay"
 )
@@ -55,11 +56,53 @@ func p3018NewRig(t *testing.T) *p3018Rig {
 	ts := httptest.NewServer(srv.mux)
 	rig := &p3018Rig{srv: srv, ts: ts, dir: dir}
 	t.Cleanup(func() {
+		// p3018Quiesce first: the server writes servers.json / registry.json
+		// from each relay's read-loop goroutine after a socket closes, so a
+		// TempDir removal that starts while a peer-down write is still in
+		// flight fails with "directory not empty" — measured as an A2 failure
+		// whose assertions had all passed. Wait for the writes, do not sleep
+		// at them.
+		rig.quiesce()
 		ts.CloseClientConnections()
 		ts.Close()
 		srv.registry.Stop()
 	})
 	return rig
+}
+
+// quiesce closes every relay socket the server still holds and waits, bounded,
+// until the teardown has finished writing into the store directory.
+//
+// peerLost runs BEFORE the session leaves s.relays (P22-02 ordering: the record
+// is written before the map delete), so "no sessions left" is proof that every
+// pending peer-down write has returned. Taking the store lock afterwards then
+// waits out any write that was already inside it.
+func (rig *p3018Rig) quiesce() {
+	var closers []func()
+	rig.srv.relayMu.RLock()
+	for _, rs := range rig.srv.relays {
+		c := rs.conn
+		closers = append(closers, func() { _ = c.Close() })
+	}
+	rig.srv.relayMu.RUnlock()
+	for _, closeIt := range closers {
+		closeIt()
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		rig.srv.relayMu.RLock()
+		n := len(rig.srv.relays)
+		rig.srv.relayMu.RUnlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	st := rig.srv.inventory()
+	st.mu.Lock()
+	st.mu.Unlock()
 }
 
 // p3018Do issues one request through the production mux with the server token.
