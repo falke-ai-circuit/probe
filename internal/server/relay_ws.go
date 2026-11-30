@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -288,6 +289,20 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 		err := refLoop(relayID, chain)
 		log.Printf("[server] relay %s refused: %v", relayID, err)
 		s.refuseRelayRegistration(conn, magic, err)
+		return
+	}
+
+	// P30-17: ONE server-to-server uplink per host. A second registration that
+	// claims a host already holding a live uplink is refused with its own code
+	// and the winner's name, never listed beside its twin. Placed after the
+	// allowlist gate so a relay that is not allowed at all is not told about
+	// another host's listeners, and before bindRelayIdentity so a refused
+	// registration binds no credential.
+	if derr := s.refuseDuplicateHostUplink(relayID, meta); derr != nil {
+		duplicateUplinkRefusals.refused(duplicateUplinkClass, relayID, strings.TrimSpace(meta.HostID))
+		log.Printf("[server] relay %s refused: %v", relayID, derr)
+		s.auditPeer(relayID, "relay.refused", derr.Error(), map[string]any{"code": RefusalDuplicateHostUplink})
+		s.refuseRelayRegistration(conn, magic, derr)
 		return
 	}
 

@@ -148,6 +148,11 @@ var plaintextHelloRefusals = newRefusalLogThrottle(refusalLogWindow, refusalLogM
 // plaintext in a loop.
 var plaintextFrameRefusals = newRefusalLogThrottle(refusalLogWindow, refusalLogMaxLinesPerWindow)
 
+// duplicateUplinkRefusals bounds the P30-17 registration refusal. A duplicate
+// container whose supervisor restarts it dials once per crash; unbounded, that
+// is the same disk-filling shape as P28-01's reconnect loop.
+var duplicateUplinkRefusals = newRefusalLogThrottle(refusalLogWindow, refusalLogMaxLinesPerWindow)
+
 var (
 	// helloRefusalClass is the hello refusal's log shape. The wording of the
 	// first line is preserved from the pre-P28-01 line (it is what made the
@@ -162,5 +167,14 @@ var (
 		key:     "plaintext-frame",
 		first:   "[server] e2e: plaintext frame from %s on an e2e-active server — refusing (E2E_KEY_REQUIRED) remote=%s",
 		summary: "[server] e2e: refused %d plaintext frame(s) since last report from %s (throttled log only; every one was refused)",
+	}
+	// duplicateUplinkClass is the P30-17 refusal of a second uplink from one
+	// host. The first field is the host_id, the last is the refused relay id.
+	// Throttled for the same reason as the two above: a duplicate container in
+	// a restart loop dials on every crash, and each attempt is one line.
+	duplicateUplinkClass = refusalClass{
+		key:     "duplicate-host-uplink",
+		first:   "[server] one uplink per host: host_id %s already holds an uplink — refusing this registration (relay=%s)",
+		summary: "[server] one uplink per host: refused %d duplicate registration(s) since last report (every one was refused and closed, last relay=%s)",
 	}
 )
