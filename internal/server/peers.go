@@ -522,10 +522,6 @@ func (pm *peerManager) applyPeerUplink(id string) {
 	pm.mu.Unlock()
 
 	cur, curTok, curName := pm.srv.uplinkForwardState()
-	if cur == peerURL && curTok != "" && curName == id {
-		return
-	}
-	nameChangedUnderSameTarget := cur == peerURL && curTok != ""
 
 	store, err := pm.srv.peerCredentials()
 	if err != nil {
@@ -537,14 +533,49 @@ func (pm *peerManager) applyPeerUplink(id string) {
 		log.Printf("[peers] %s: uplink wiring skipped, token unsealable: %v", id, err)
 		return
 	}
-	pm.srv.SetForwardServerID(id)
-	if nameChangedUnderSameTarget {
-		pm.srv.RetireForwarder()
-		log.Printf("[peers] %s: uplink re-declared — retired the live link, next forward names %s", id, id)
+
+	// B4 (P30-15): the token half is an EQUALITY test against the unsealed
+	// credential, not a presence test. `curTok != ""` read "a token exists" as
+	// "the token is right", so a record deleted and recreated under the same id
+	// and upstream with a ROTATED token took the early return: the live link kept
+	// the retired credential and connect()'s re-dial after any drop presented it.
+	// The name half is unchanged and stays correct — an unchanged name is not a
+	// declaration change (P30-14 axis 3), so only the rotated-token case changes
+	// behaviour here.
+	sameDeclaration := cur == peerURL && curTok != "" && curName == id && curTok == raw
+
+	// Same target, different declaration under it. Two shapes, one repair: a
+	// changed NAME (retire and re-declare it) and a changed CREDENTIAL (rebuild
+	// the link on the new secret). Both are the same operation, and the third
+	// shape — no link wired at all — is the ordinary adoption.
+	nameChangedUnderSameTarget := cur == peerURL && curName != id
+	credentialRotated := cur == peerURL && curTok != "" && curTok != raw
+	firstWiring := cur != peerURL || curTok == ""
+
+	if sameDeclaration {
 		return
 	}
-	pm.srv.SetUplinkForwardTarget(peerURL, raw)
-	log.Printf("[peers] %s: uplink wired — forward target set to %s (peer adoption)", id, peerURL)
+
+	// P30-15 (B1): retirement and re-declaration are ONE operation. Retiring
+	// alone left every client already forwarded on the link stranded — open
+	// socket, local row still "relayed", every frame refused MirrorStale, and
+	// s.forwardLinks still holding the retired link so the operator's own
+	// repair affordance answered "already forwarded". ReDeclareUpstream stores
+	// the new declaration AND carries those clients onto the new link.
+	n, rerr := pm.srv.ReDeclareUpstream(peerURL, raw, id)
+	switch {
+	case nameChangedUnderSameTarget:
+		log.Printf("[peers] %s: uplink re-declared — retired the live link, next forward names %s, %d carried client(s) re-forwarded", id, id, n)
+	case credentialRotated:
+		log.Printf("[peers] %s: uplink credential rotated — link rebuilt on the new token, %d carried client(s) re-forwarded", id, n)
+	case firstWiring:
+		log.Printf("[peers] %s: uplink wired — forward target set to %s (peer adoption), %d carried client(s) re-forwarded", id, peerURL, n)
+	default:
+		log.Printf("[peers] %s: uplink re-declared — %d carried client(s) re-forwarded", id, n)
+	}
+	if rerr != nil {
+		log.Printf("[peers] %s: %d carried client(s) could not be re-forwarded: %v", id, n, rerr)
+	}
 }
 
 // transition updates the state machine with the §7 audit trail. Safe to call

@@ -33,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -652,7 +653,48 @@ func (s *Server) peerRegistered(session *relaySession) {
 
 // peerLost marks a peer down BEFORE its session is deleted. The record is the
 // only thing a later reader can cite for "down" rather than "absent".
+//
+// P30-15 (B2): the write is ownership-checked, re-tested INSIDE the store lock.
+// A displaced predecessor's teardown reaches here with a live replacement in
+// s.relays, and the pre-fix body indexed st.doc.Peers[session.relayID] and wrote
+// state_reason/last_seen/down_since/max_agents regardless — so /api/v1/servers
+// (the surface P22-02 exists to keep honest) reported a live peer as down with
+// its max_agents wiped. P30-13's comment "a newer socket took this id; its
+// record is the truth now" was true of the map and false of the record.
+//
+// The test is taken under st.mu because "record before map" alone does not save
+// the fresher write: a predecessor that passed its check before registering can
+// still land afterwards. No path holds st.mu and then takes relayMu (verified:
+// every relayMu site releases before touching the store), so this nesting cannot
+// close a lock cycle.
+//
+// peerLostEnterHook is the fault-injection seam FIX 5 asks for: a cell blocks
+// here to register a replacement inside the window. Nil in production.
+//
+// It is an atomic pointer, not a plain package var: peerLost runs on the HTTP
+// goroutine that owns the dying socket while the cell that installs the hook
+// and the defer that clears it run on the test goroutine, so a plain var is a
+// data race under -race even though the value is stable for the window itself.
+var peerLostEnterHook atomic.Pointer[func(session *relaySession)]
+
+// setPeerLostEnterHook installs or clears the FIX 5 seam. Returns the previous
+// value so a cell can restore it; nil clears.
+func setPeerLostEnterHook(fn func(session *relaySession)) func(session *relaySession) {
+	var p *func(session *relaySession)
+	if fn != nil {
+		p = &fn
+	}
+	prev := peerLostEnterHook.Swap(p)
+	if prev == nil {
+		return nil
+	}
+	return *prev
+}
+
 func (s *Server) peerLost(session *relaySession, reason string) {
+	if h := peerLostEnterHook.Load(); h != nil {
+		(*h)(session)
+	}
 	if reason == "" {
 		reason = stateReasonSocketClosed
 	}
@@ -668,6 +710,17 @@ func (s *Server) peerLost(session *relaySession, reason string) {
 
 	st.mu.Lock()
 	st.loadLocked()
+	// The ownership re-check the map delete got, taken where the write is:
+	// holding st.mu means a registration that has already put its session in
+	// s.relays cannot slip between this test and the mutation below.
+	s.relayMu.RLock()
+	owned := s.relays[session.relayID] == session
+	s.relayMu.RUnlock()
+	if !owned {
+		st.mu.Unlock()
+		log.Printf("[servers] peer down id=%s: displaced session's teardown left the live record untouched", session.relayID)
+		return
+	}
 	rec := st.doc.Peers[session.relayID]
 	if rec == nil {
 		rec = &peerRecord{

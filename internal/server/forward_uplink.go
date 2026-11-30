@@ -396,7 +396,33 @@ func (f *UplinkForwarder) ForwardAgent(req ForwardRegistration, first []byte) (*
 		f.links[chID] = &uplinkChannel{deliver: req.Deliver, onRefused: req.OnRefused}
 	}
 	c := f.conn
+	closed := f.closed
 	f.mu.Unlock()
+
+	// P30-15 (FIX 6): the same guard Send already carries for this field. A
+	// retired forwarder has conn=nil and closed=true, and connect() returns
+	// early on both — so control reaches the write below with a nil socket.
+	// RetireForwarder widened the only path to a cleared pointer from "target
+	// change" (P21-04's stated out-of-scope case) to "any peer rename
+	// concurrent with an inbound arrival", which makes the bare use a
+	// reproducible nil-pointer panic on an operator action. Refuse by name
+	// instead, and release the channel slot this call just reserved: a
+	// refused registration never happened, so it must not leave a wired slot
+	// behind for a later dispatch.
+	if c == nil {
+		f.mu.Lock()
+		delete(f.links, chID)
+		f.mu.Unlock()
+		reason := fmt.Sprintf("link %s is retired: the forwarder was dropped before this registration", f.linkID)
+		if closed {
+			reason = fmt.Sprintf("link %s is closed: no live upstream carries this registration", f.linkID)
+		}
+		return nil, &ForwardRefusalError{
+			Code:    RefusalMirrorStale,
+			AgentID: req.AgentID,
+			Reason:  fmt.Sprintf("mirror is read-only: agent %s relayed via %s has no live upstream (%s)", req.AgentID, f.linkID, reason),
+		}
+	}
 
 	open, _ := json.Marshal(map[string]interface{}{
 		"type": "channel_open", "channel_id": chID, "relay_id": f.linkID,

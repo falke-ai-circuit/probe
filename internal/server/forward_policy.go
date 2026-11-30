@@ -360,6 +360,12 @@ func (s *Server) uplinkForwardState() (addr, token, serverID string) {
 // is the target-change path, and it leaves the retired pointer in place (see
 // the P21-04 note on forwarder). Clearing the pointer is what makes the next
 // uplinkForward() build a link that declares the current name.
+//
+// P30-15: retirement ALONE strands every client already forwarded on the link —
+// it keeps an open socket and a local row that still says relayed, while every
+// frame it sends is refused MirrorStale and the upstream row goes inactive. The
+// retirement is therefore only half of a re-declaration; ReDeclareUpstream is
+// the whole of it. This remains for callers that want the drop and nothing else.
 func (s *Server) RetireForwarder() {
 	s.forwardMu.Lock()
 	f := s.forwarder
@@ -368,6 +374,119 @@ func (s *Server) RetireForwarder() {
 	if f != nil {
 		go f.Close()
 	}
+}
+
+// ReDeclareUpstream re-points this server's uplink at (addr, token) declaring
+// serverID, and carries the clients the old link served onto the new one.
+//
+// P30-15 (B1): a rename repairs the declaration and, done alone, strands every
+// client already forwarded on the retired link — the socket stays open, the
+// local row still reads relayed, and every frame is dropped with
+// FORWARD_MIRROR_HAS_NO_LIVE_UPSTREAM while the operator's own repair
+// affordance answers "already forwarded". Retirement and re-declaration are one
+// operation, so they are one call: the target/token/name are stored, the old
+// forwarder is dropped, and every s.forwardLinks entry that named it is
+// re-forwarded on a link built from the new declaration.
+//
+// A client whose re-forward FAILS is deliberately forgotten from s.forwardLinks:
+// a stale entry makes openForwardPolicy report "already forwarded" for work that
+// did not happen, and a truthful "not forwarded" is what lets the operator (or
+// the client's next arrival) repair it. The returned count is how many were
+// carried onto the new link; the error is the first failure, already logged.
+func (s *Server) ReDeclareUpstream(addr, token, serverID string) (int, error) {
+	s.forwardMu.Lock()
+	old := s.forwarder
+	s.forwardURL = strings.TrimSpace(addr)
+	s.forwardToken = token
+	s.forwardServerID = strings.TrimSpace(serverID)
+	s.forwarder = nil
+	s.forwardMu.Unlock()
+	if old != nil {
+		go old.Close()
+	}
+	return s.reforwardCarriedLinks(old)
+}
+
+// reforwardCarriedLinks re-registers every client whose owned link was built on
+// old (any link when old is nil) and rebinds it to the current forwarder. The
+// client's socket and local row are untouched — only its upstream channel moves,
+// which is the whole point: the client never notices a peer rename.
+func (s *Server) reforwardCarriedLinks(old *UplinkForwarder) (int, error) {
+	type carried struct {
+		agent string
+		link  *ForwardedLink
+	}
+	s.forwardMu.RLock()
+	list := make([]carried, 0, len(s.forwardLinks))
+	for agentID, link := range s.forwardLinks {
+		if link == nil {
+			continue
+		}
+		if old != nil && link.f != old {
+			continue // this client is already on a newer link
+		}
+		list = append(list, carried{agent: agentID, link: link})
+	}
+	s.forwardMu.RUnlock()
+	if len(list) == 0 {
+		return 0, nil
+	}
+
+	var firstErr error
+	done := 0
+	for _, c := range list {
+		if err := s.reforwardOne(c.agent); err != nil {
+			// Forget the stale entry: it must never answer "already
+			// forwarded" for a link that cannot carry a frame.
+			s.forgetForwardLink(c.agent)
+			if firstErr == nil {
+				firstErr = err
+			}
+			log.Printf("[forward] agent %s NOT re-declared after the uplink change: %v — its stale link record is dropped so the policy can be applied again", c.agent, err)
+			continue
+		}
+		done++
+	}
+	log.Printf("[forward] uplink re-declared: %d of %d carried client(s) re-forwarded", done, len(list))
+	return done, firstErr
+}
+
+// reforwardOne moves ONE carried client onto the current forwarder. A direct
+// client's frames are delivered to its own socket; a relayed client's inbound
+// frames keep flowing through the channel's sink, which is rebound to the new
+// link. Both kinds are re-registered with the same agent_info frame the arrival
+// path sends, so the new link is indistinguishable from a fresh arrival.
+func (s *Server) reforwardOne(agentID string) error {
+	// A relayed client: its channel owns a sink, and rebinding that is the
+	// whole repair (no local socket to deliver to).
+	s.mu.RLock()
+	conn := s.conns[agentID]
+	s.mu.RUnlock()
+	if vc, ok := conn.(*virtualConn); ok && vc != nil {
+		link, err := s.reRegisterAgentRow(agentID, func(p []byte) {
+			_ = vc.WriteMessage(websocket.TextMessage, p)
+		})
+		if err != nil {
+			return err
+		}
+		vc.sink = func(p []byte) { _ = link.Send(p) }
+		vc.onClose = link.Close
+		return nil
+	}
+
+	deliver := func(p []byte) {
+		tr, terr := s.resolveAgentTransport(agentID)
+		if terr != nil {
+			return
+		}
+		if tr.NeedsWriteLock && tr.WriteMu != nil {
+			tr.WriteMu.Lock()
+			defer tr.WriteMu.Unlock()
+		}
+		_ = tr.Conn.WriteMessage(websocket.TextMessage, p)
+	}
+	_, err := s.reRegisterAgentRow(agentID, deliver)
+	return err
 }
 
 // SetForwardServerID names the server a forwarder link will declare as its

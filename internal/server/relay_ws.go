@@ -716,20 +716,33 @@ func (s *Server) cleanupRelaySession(session *relaySession) {
 	swept := len(session.channels)
 
 	for _, vc := range sweep {
-		// P28-14: identical rule to the channel-close path above. The sweep is
-		// licensed to clean up ROUTING unconditionally (below), but it may only
-		// drop the map entries this virtual connection still owns: a relay that
-		// reconnects under the same client-supplied relay_id displaces the old
-		// session, and the old session's death must not delete the entries the
-		// new one now answers on.
+		// P28-14: identical rule to the channel-close path above, and
+		// P30-15 (B3): the WHOLE teardown is gated on it, not just the two map
+		// deletes. A relay that reconnects under the same client-supplied
+		// relay_id displaces the old session; before this gate the sweep
+		// dropped the replacement's route (resolveAgentTransport then answered
+		// ROUTE_GONE for a channel that is live), marked its agent inactive,
+		// removed its session and cleared its token expiry — every one of them
+		// for a channel the sweep does not own. The map deletes were already
+		// guarded; the four calls beside them were not, which is the same
+		// mistake in the same function.
 		s.mu.Lock()
-		if s.conns[vc.agentID] == Conn(vc) {
+		owned := s.conns[vc.agentID] == Conn(vc)
+		if owned {
 			delete(s.conns, vc.agentID)
 			if s.connWriteMu[vc.agentID] == &vc.session.writeMu {
 				delete(s.connWriteMu, vc.agentID)
 			}
 		}
 		s.mu.Unlock()
+		if !owned {
+			// A newer session runs the same namespaced id now. Its route, row
+			// and token are its own; this sweep may only let go of its own
+			// entries, which the guarded branch above already did (nothing).
+			log.Printf("[server] relay %s: swept channel %d (agent %s) is owned by a newer session — route and row untouched",
+				session.relayID, vc.channelID, vc.agentID)
+			continue
+		}
 		// P21-05: a link that dies takes every route it carried with it.
 		// The map is swept here, before the sockets' owners can be asked.
 		s.dropRelayRoute(vc.agentID)
