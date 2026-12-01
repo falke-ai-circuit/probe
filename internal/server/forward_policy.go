@@ -66,6 +66,12 @@ const (
 	RefusalLoop          = "FORWARD_LOOP"
 	RefusalAllowlist     = "FORWARD_ALLOWLIST_DENIED"
 	RefusalMirrorStale   = "FORWARD_MIRROR_HAS_NO_LIVE_UPSTREAM"
+	// RefusalAgentRevoked is the deny-list refusal. It carries the FORWARD_
+	// family marker (internal/relay.IsForwardRefusalCode) because it travels
+	// the same one-frame answer as every other forwarding refusal, and it is
+	// named separately from FORWARD_POLICY_DENIED so an operator can tell "a
+	// policy kept this client local" from "this identity is denied".
+	RefusalAgentRevoked = "FORWARD_AGENT_REVOKED"
 )
 
 // ForwardRefusalError is a named refusal from the forwarding path. Code is

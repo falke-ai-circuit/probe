@@ -493,6 +493,20 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 					}
 					// Prefix with relay path for topology visibility
 					agentID = fmt.Sprintf("relay/%s/%s", session.relayID, agentID)
+					// P31-F3: the deny list is an identity check and identity
+					// does not depend on the transport. It holds BARE names
+					// while this id is `relay/<link>/<name>`, so the question
+					// is asked through the canonicalisation, not with the
+					// composed id — that would answer "not revoked" forever.
+					// Checked BEFORE admission: the channel is answered with a
+					// named refusal and never becomes live, so a revoked agent
+					// cannot hold a session for even one frame.
+					if bare, revoked := s.agentRevoked(agentID, session.relayID); revoked {
+						s.refuseRelayChannel(session, chanID, revokeRefusal(agentID, bare))
+						log.Printf("[server] relayed agent %s REFUSED: revoked (link %s channel %d, matched bare name %q)",
+							agentID, session.relayID, chanID, bare)
+						continue
+					}
 					// P21-04: a relayed client is subject to the same
 					// admission as a direct one. Asserted here, at the point
 					// the client would become live, not assumed from the

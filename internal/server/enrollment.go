@@ -751,6 +751,14 @@ func (s *Server) handleV1RevokeAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("[server] agent %s revoked by operator", agentID)
+	// P31-F3: a revocation that only refuses the NEXT connection leaves the
+	// revoked agent running with every capability it was admitted with. The
+	// deny-list write above is the durable half; this is the live half, and it
+	// is transport-blind — a direct socket and a channel behind a relay are
+	// both terminated here by the same canonical bare name.
+	if dropped := s.closeSessionsFor(agentID); dropped > 0 {
+		log.Printf("[server] agent %s revoked: %d live session(s) terminated", agentID, dropped)
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"revoked": agentID})
 }
 
