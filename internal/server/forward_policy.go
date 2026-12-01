@@ -765,8 +765,33 @@ func (s *Server) refuseRelayRegistration(conn *websocket.Conn, magic byte, err e
 }
 
 // refuseRelayChannel answers one channel with a forward_refused control frame
-// carrying that channel's id, so the relay can fail the right client.
+// carrying that channel's id, so the relay can fail the right client, and then
+// RELEASES the channel.
+//
+// P31-33 (F1): the frame alone is not a refusal. A refusal that leaves the
+// pending virtualConn in session.channels is a demand for one max_agents slot
+// per attempt — channel_open counts len(session.channels) against the link's
+// limit (relay_ws.go:669), so a client that can name itself into a refusal can
+// deny every other agent on its relay. Measured at 487ca5e: 5 refusals left 5
+// channels [13 14 10 11 12]; on a link declaring max_agents:4, four denied
+// attempts and an innocent agent got FORWARD_MAX_AGENTS with
+// registered=false. The deletion mirrors channel_close — both maps, ownership
+// guarded — and is therefore a release, not a second teardown path with its
+// own rules.
 func (s *Server) refuseRelayChannel(session *relaySession, channelID uint32, err error) {
+	s.notifyRelayChannelRefused(session, channelID, err)
+	s.releaseRefusedRelayChannel(session, channelID)
+}
+
+// notifyRelayChannelRefused writes the one forward_refused control frame for a
+// channel without touching any server state. The revoke teardown
+// (closeSessionsFor) has already dropped its own channel and still has to tell
+// the relay, so the WIRE has one author and the two callers differ only in who
+// releases the slot.
+func (s *Server) notifyRelayChannelRefused(session *relaySession, channelID uint32, err error) {
+	if session == nil || session.conn == nil {
+		return
+	}
 	code, _ := isForwardRefusal(err)
 	if code == "" {
 		code = RefusalPolicyDenied
@@ -778,8 +803,14 @@ func (s *Server) refuseRelayChannel(session *relaySession, channelID uint32, err
 		"reason":     err.Error(),
 	})
 	session.writeMu.Lock()
-	defer session.writeMu.Unlock()
-	session.conn.WriteMessage(websocket.BinaryMessage, makeRelayFrame(session.magic, 0, payload))
+	writeErr := session.conn.WriteMessage(websocket.BinaryMessage, makeRelayFrame(session.magic, 0, payload))
+	session.writeMu.Unlock()
+	if writeErr != nil {
+		// The peer is already gone; the release that follows still matters,
+		// because a link can outlive one failed write (a half-closed socket).
+		log.Printf("[server] relay %s: refusal frame for channel %d not delivered: %v",
+			session.relayID, channelID, writeErr)
+	}
 }
 
 // forwardPolicyFor resolves the policy for an agent id as this server knows

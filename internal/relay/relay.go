@@ -504,6 +504,19 @@ func (r *Relay) dispatchFromServer() {
 					r.setToken(ctrl.Token)
 					log.Printf("[relay] credential rotated by upstream (token_fp=%s)", r.TokenFP())
 				}
+				// P31-33 (action 1): a per-channel forward_refused. Before
+				// this, the code was DISCARDED here and the downstream agent
+				// was left hanging until its own read timed out with no
+				// payload — the P31-29 measurement: `err=read ...: i/o
+				// timeout data=""`, the relay still counting the channel.
+				// A refusal names the channel it is about, so the relay can
+				// fail exactly the right client: log the code the peer chose,
+				// tell the downstream agent in the envelope shape it already
+				// parses (the same shape the server writes on the direct
+				// path), close the socket, and release the channel slot.
+				if ctrl.Type == "forward_refused" {
+					r.refuseDownstreamChannel(ctrl.ChannelID, ctrl.RefusalCode, ctrl.RefusalReason)
+				}
 			}
 			continue
 		}
@@ -563,6 +576,90 @@ func (r *Relay) readRegistrationAnswer(conn *websocket.Conn) error {
 	// Everything else is treated as acceptance so an unrelated control frame
 	// cannot wedge every registration.
 	return nil
+}
+
+// refuseDownstreamChannel is the relay's half of a per-channel refusal: the
+// upstream named a channel and a code, and this is the only party that can tell
+// the client behind it.
+//
+// P31-33 (action 1). Measured at 487ca5e: the server wrote a complete
+// forward_refused on channel 0, dispatchFromServer discarded it in a bare
+// `continue`, and the agent's own log recorded
+//
+//	read tcp 127.0.0.1:...: i/o timeout   data=""
+//
+// — told nothing, never closed, while the relay still counted the channel. The
+// code existed on the wire and reached nobody it was about.
+//
+// Three effects, in this order, and each one matters:
+//
+//  1. the code and reason reach the DOWNSTREAM AGENT, in the protocol Envelope
+//     shape the agent's read loop already parses (protocol.DecodeEnvelope →
+//     policyRefusalLine → the `[policy] admission refused: ...` line). The same
+//     shape the server writes on the direct path, so one client-side reader
+//     serves both transports and the agent's log names the refusal it got.
+//  2. the socket CLOSES. A refusal is terminal — no redial can change an
+//     operator's deny list — and a client left reading an open socket is the
+//     "orphaned, not terminated" shape P31-29 recorded for revoke.
+//  3. the channel leaves ChannelMap, so this relay's own downstream count (and
+//     its max_agents budget) is released rather than orphaned. The deferred
+//     close in pipeAgentToServer would eventually fire on the read error; doing
+//     it here is what makes the slot free at the moment of the refusal instead
+//     of at the next timeout.
+//
+// An unknown channel id is not an error: a refusal can arrive for a channel this
+// relay has already torn down (a client that dropped on its own), and a
+// duplicate close must be harmless.
+func (r *Relay) refuseDownstreamChannel(chanID uint32, code, reason string) {
+	if chanID == 0 {
+		// A refusal without a channel is a link-level statement; there is no
+		// downstream client to fail here (registration refusals are handled by
+		// readRegistrationAnswer / handleRefusal).
+		log.Printf("[relay] upstream refused the link: %s: %s", code, reason)
+		r.setRefusal(&ForwardRefusal{Code: code, Reason: reason})
+		return
+	}
+	ch := r.channels.Get(chanID)
+	if ch == nil {
+		log.Printf("[relay] upstream refused channel %d (%s) — channel already closed here, nothing to fail", chanID, code)
+		return
+	}
+
+	// The wire shape is the server's own refusal envelope — same field names, so
+	// a client cannot tell which hop refused it and its existing reader
+	// (protocol.DecodeEnvelope → policyRefusalLine) names the code.
+	payload, merr := json.Marshal(map[string]interface{}{
+		"type": "error",
+		"error": map[string]interface{}{
+			"code":    code,
+			"message": reason,
+		},
+	})
+	if merr != nil {
+		log.Printf("[relay] channel %d refusal not marshalled: %v", chanID, merr)
+	}
+
+	if ch.Conn != nil {
+		// Point the client at its own copy of the answer, then close: a policy
+		// refusal is terminal, so leaving the socket open is what produced the
+		// "told nothing, never closed" measurement.
+		_ = ch.Conn.WriteMessage(websocket.TextMessage, payload)
+		_ = ch.Conn.Close()
+	} else if ch.NestedWrite != nil {
+		// A nested relay's channel: the refusal travels down the nested link
+		// as a control frame, and the nested relay runs this same handler.
+		if frame, ferr := MakeControlFrame(r.magic, ControlMessage{
+			Type:          "forward_refused",
+			ChannelID:     chanID,
+			RefusalCode:   code,
+			RefusalReason: reason,
+		}); ferr == nil {
+			_ = ch.NestedWrite(chanID, frame)
+		}
+	}
+
+	r.channels.Close(chanID)
+	log.Printf("[relay] channel %d refused by upstream: %s — %s (downstream socket closed, slot released)", chanID, code, reason)
 }
 
 // handleRefusal records a policy refusal the way transport failures are

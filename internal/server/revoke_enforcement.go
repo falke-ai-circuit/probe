@@ -203,6 +203,26 @@ func revokeRefusal(relayedID, bare string) error {
 	}
 }
 
+// revocationsInForce reports whether this server holds a deny list at all: a
+// non-empty one, or one whose document could not be read (which fails closed
+// for every id).
+//
+// P31-33: it exists because a NAMELESS relayed client is admitted under a
+// server-minted id (relay-<link>-ch<n>) that is unique per channel and
+// therefore can never appear on a bare-name deny list. While no revocation
+// exists there is nothing for that to evade and the backward-compatible
+// admission stands; the moment a deny list is in force the minted id is
+// precisely the unaskable spelling, so the declaration has to be refused.
+func (s *Server) revocationsInForce() bool {
+	if s.revokedAgents == nil {
+		return false
+	}
+	if s.RevocationCompromised() {
+		return true
+	}
+	return len(s.revokedAgents.List()) > 0
+}
+
 // closeSessionsFor terminates every LIVE session this server holds for a
 // bare agent name, and reports how many it dropped.
 //
@@ -295,6 +315,13 @@ func (s *Server) closeSessionsFor(agentID string) int {
 			if session.link != nil {
 				session.link.agentGone(vc.agentID)
 			}
+			// P31-33: tell the RELAY that this channel is over, so it closes
+			// the agent's own socket. Without this the server-side teardown was
+			// complete and the client was still reading an open socket —
+			// P31-29's "terminated server-side only / orphaned at the client"
+			// finding, and its measured `POST-REVOKE agent socket: i/o timeout`.
+			// The named code is the same one a reconnect would get.
+			s.notifyRelayChannelRefused(session, vc.channelID, revokeRefusal(vc.agentID, agentID))
 			s.registry.Unregister(vc.agentID)
 			s.sessions.RemoveSession(vc.agentID)
 			s.ClearTokenExpiry(vc.agentID)

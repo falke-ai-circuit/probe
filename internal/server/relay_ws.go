@@ -502,6 +502,31 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 					// "relay/y/offender", and one hop of canonicalisation
 					// returned the name the operator never revoked. Refused by
 					// name here, before anything is built from it.
+					// P31-33 (action 2): an EMPTY name is not an identity when a
+					// deny list is in force. The minted fallback below is
+					// relay-<link>-ch<n>, unique per channel, so it can never be
+					// spelled on a bare-name deny list — meaning a revoked agent
+					// that simply omits `name` reconnects into the one identity
+					// the operator cannot revoke. The client chooses that empty
+					// string; the argument at revoke_enforcement.go:69-74 ("the
+					// client did not choose it") is about the MINTED id, and it
+					// does not survive the observation that the client chose the
+					// absence. Refused with the shape code, before anything is
+					// built from it, and only while a revocation exists: on a
+					// server that has revoked nobody there is nothing to evade,
+					// so pre-upgrade nameless clients keep working unchanged
+					// (TestP3133_NamelessAgentAdmittedWhenNoDenyList).
+					if info.Name == "" && s.revocationsInForce() {
+						reason := "relayed client declared no name — a server-minted id cannot be on the deny list; set a name on this client"
+						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
+							Code:    RefusalAgentNameShape,
+							AgentID: fmt.Sprintf("relay/%s/ch%d", session.relayID, chanID),
+							Reason:  fmt.Sprintf("relayed on link %s channel %d: %s", session.relayID, chanID, reason),
+						})
+						log.Printf("[server] relayed agent on link %s channel %d REFUSED: %s (nameless, deny list in force)",
+							session.relayID, chanID, RefusalAgentNameShape)
+						continue
+					}
 					if reason, bad := relayShapeRefusal(info.Name); bad {
 						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 							Code:    RefusalAgentNameShape,
@@ -764,6 +789,73 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 	case "heartbeat":
 		// Relay keepalive — nothing to do
 	}
+}
+
+// releaseRefusedRelayChannel deletes a refused channel from every map and
+// counter that admission put it in, so a refusal costs the link nothing.
+//
+// P31-33 (F1): channel_open counts len(session.channels) against the link's
+// declared max_agents, and a refusal used to leave its pending virtualConn in
+// that map forever. This is the release half of a refusal and it mirrors
+// channel_close exactly, for the same reason channel_close is written that way:
+//
+//   - session.channels is keyed by the channel id the RELAY chose, and the
+//     entry is deleted only when it is still THIS virtualConn. A newer session
+//     (or a re-used id after a reconnect) may already own that key; deleting by
+//     key alone would drop somebody else's live channel.
+//   - s.conns / s.connWriteMu are keyed by the COMPOSED agent id, which two
+//     lanes can share (a direct socket, or a displaced relay session). The
+//     delete is licensed only while this virtualConn is the value the map holds
+//     — the P28-14 rule — because the mutex entry is the only serialisation a
+//     live socket's writers have.
+//   - the route, the link's live set, the registry row, the session context and
+//     the token expiry are cleared ONLY when this channel owned the conns entry.
+//     P30-15 (B3) is the precedent: those four calls sat outside the identity
+//     guard once and tore down a live replacement's state.
+//   - vc.onClose releases whatever the channel owns upstream (a forwarded link).
+//
+// A channel refused BEFORE it was admitted (every deny/shape refusal) has an
+// empty agentID: only the map entry and onClose apply, and the guarded block is
+// skipped, because nobody registered under an id that was never assigned.
+func (s *Server) releaseRefusedRelayChannel(session *relaySession, channelID uint32) {
+	if session == nil {
+		return
+	}
+	session.channelsMu.Lock()
+	vc, ok := session.channels[channelID]
+	if ok && vc != nil {
+		delete(session.channels, channelID)
+	}
+	session.channelsMu.Unlock()
+	if !ok || vc == nil {
+		// The channel never opened (a refusal for an id the relay opened
+		// twice, or one already closed). Nothing was allocated.
+		return
+	}
+
+	owned := false
+	if vc.agentID != "" {
+		s.mu.Lock()
+		owned = s.conns[vc.agentID] == Conn(vc)
+		if owned {
+			delete(s.conns, vc.agentID)
+			if s.connWriteMu[vc.agentID] == &vc.session.writeMu {
+				delete(s.connWriteMu, vc.agentID)
+			}
+		}
+		s.mu.Unlock()
+	}
+	if owned {
+		s.dropRelayRoute(vc.agentID)
+		session.link.agentGone(vc.agentID)
+		s.registry.Unregister(vc.agentID)
+		s.sessions.RemoveSession(vc.agentID)
+		s.ClearTokenExpiry(vc.agentID)
+	}
+	if vc.onClose != nil {
+		vc.onClose()
+	}
+	log.Printf("[server] relay %s: refused channel %d released (agent %q)", session.relayID, channelID, vc.agentID)
 }
 
 // cleanupRelaySession removes all agents from a disconnected relay.
