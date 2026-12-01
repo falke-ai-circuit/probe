@@ -175,6 +175,16 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		CheckOrigin:     func(r *http.Request) bool { return true },
 	}
 
+	// P31-21 (F5): the credential this socket was admitted with, captured
+	// BEFORE the upgrade so the relay path can bind identity from the header
+	// instead of from the registration body. It is the same value this
+	// function just admitted on — not a second source of truth — and it is
+	// never logged.
+	presented := ""
+	if strings.HasPrefix(authHeader, "Bearer ") {
+		presented = strings.TrimPrefix(authHeader, "Bearer ")
+	}
+
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("[server] upgrade failed: %v", err)
@@ -216,14 +226,14 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if derr != nil {
 				// P23-12 classification by GCM auth: a frame that fails to
 				// decrypt is relay framing, not a broken agent key.
-				s.handleRelayConnection(conn, firstData)
+				s.handleRelayConnection(conn, firstData, presented)
 				return
 			}
 			// E2E-sealed agent hello: continue with the plaintext envelope.
 			firstData = plaintext
 		} else {
 			// E2E inactive: a binary first frame can only be relay framing.
-			s.handleRelayConnection(conn, firstData)
+			s.handleRelayConnection(conn, firstData, presented)
 			return
 		}
 	}

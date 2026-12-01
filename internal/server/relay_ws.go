@@ -228,7 +228,14 @@ func (vc *virtualConn) Close() error {
 
 // handleRelayConnection processes a WebSocket connection that has been
 // identified as a relay (first message was BinaryMessage).
-func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
+//
+// presented is the credential the socket was ADMITTED with — the Bearer header
+// value, captured before the upgrade. It is passed in rather than read from the
+// registration body on purpose (P31-21 / F5): the body copy of the credential
+// was removed from every producer because the header already authenticates the
+// same socket, and a receiver that still sourced identity from the body would
+// keep the removed field load-bearing.
+func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, presented string) {
 	// Parse the first frame (relay registration)
 	magic, chanID, payload, err := parseRelayFrame(firstData)
 	if err != nil {
@@ -246,9 +253,19 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 	var reg struct {
 		Type        string          `json:"type"`
 		RelayID     string          `json:"relay_id"`
-		Token       string          `json:"token"`
 		Fingerprint string          `json:"fingerprint,omitempty"`
 		Metadata    json.RawMessage `json:"metadata,omitempty"`
+		// P31-21 (F5): an older relay still puts its credential here. The key
+		// stays decodable so a mixed-version peer registers normally, but the
+		// value is DELIBERATELY NOT READ — not for identity, not for a check,
+		// not for a log. The credential in force is the one the socket was
+		// admitted with (the Bearer header, passed in as `presented`).
+		//
+		// Accepting-and-ignoring is the whole backward-compat requirement: an
+		// upgrade that started refusing old registrations would take the fleet
+		// down at cutover, and a field that was always a copy of the header
+		// carries no admission decision to lose.
+		Token string `json:"token"`
 	}
 	if err := json.Unmarshal(payload, &reg); err != nil {
 		log.Printf("[server] relay registration parse error: %v", err)
@@ -314,10 +331,20 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 		return
 	}
 
-	// P21-07: bind the presented credential to this relay's identity. The
-	// record returned carries the fingerprint only; the credential itself
-	// stays out of the session and out of every response.
-	ident, ierr := s.bindRelayIdentity(relayID, reg.Token, refFingerprint(reg.Fingerprint))
+	// P21-07: bind the credential this socket was ADMITTED with to this
+	// relay's identity. P31-21 (F5) changed only the SOURCE: it is the Bearer
+	// header (authHeader, captured before the upgrade) rather than the
+	// registration body, which no longer carries a credential. The record
+	// returned carries the fingerprint only; the credential itself stays out
+	// of the session and out of every response.
+	//
+	// An empty `presented` is the honest reading of two different peers: a
+	// server with auth disabled (nothing to present) and a relay whose header
+	// this build did not capture. bindRelayIdentity already states the policy
+	// for that case — a shared-scope record accepts the absence, a per-node
+	// one refuses — so the removal does not weaken that rule, it only stops
+	// feeding it a copy.
+	ident, ierr := s.bindRelayIdentity(relayID, presented, refFingerprint(reg.Fingerprint))
 	if ierr != nil {
 		log.Printf("[server] relay %s refused: %v", relayID, ierr)
 		s.refuseRelayRegistration(conn, magic, ierr)

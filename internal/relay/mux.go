@@ -20,6 +20,14 @@ type ControlMessage struct {
 	Type      string          `json:"type"` // "relay_register", "channel_open", "channel_close", "heartbeat", "peer_hello"
 	ChannelID uint32          `json:"channel_id,omitempty"`
 	RelayID   string          `json:"relay_id,omitempty"`
+	// P31-21 (F5): NOT used on relay_register any more. The uplink credential
+	// is presented in the Bearer header of the same socket and that header is
+	// what authenticates; carrying a second plaintext copy in the body put a
+	// live credential into a frame anyone reading ws:// (or any log capturing
+	// it) could keep. The field survives for credential_rotate, which is a
+	// server→relay push and has no header to ride on, and it remains decodable
+	// so a registration from an older relay still parses (the server ignores
+	// the value; see handleRelayConnection).
 	Token     string          `json:"token,omitempty"`
 	AgentInfo json.RawMessage `json:"agent_info,omitempty"` // for channel_open: the agent's AgentInfo envelope
 	Metadata  *RelayMetadata  `json:"metadata,omitempty"`   // Phase 4: relay topology metadata

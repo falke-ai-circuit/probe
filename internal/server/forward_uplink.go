@@ -269,7 +269,9 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 	reg := map[string]interface{}{
 		"type":     "relay_register",
 		"relay_id": f.linkID,
-		"token":    f.token,
+		// P31-21 (F5): no "token" key. The Bearer header set above is the
+		// credential and the thing the upstream admits on; a body copy only
+		// added a plaintext credential to a ws:// frame.
 		"metadata": ForwardMetadata{Upstream: f.upstreamURL, Chain: chain, HostID: f.hostID, ServerID: f.serverID, OwnerListen: f.ownerListen},
 	}
 	payload, err := json.Marshal(reg)

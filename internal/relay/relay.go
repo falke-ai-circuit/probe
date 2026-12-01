@@ -392,7 +392,14 @@ func (r *Relay) adoptUpstream(idx int, conn *websocket.Conn) error {
 	reg := ControlMessage{
 		Type:    "relay_register",
 		RelayID: relayID,
-		Token:   r.Token(),
+		// P31-21 (F5): the uplink credential is NOT in this body. It rode
+		// here in plaintext once per connection over ws://, where the Bearer
+		// header on the same socket already carries it and is what actually
+		// authenticates (candidates.go dial()). A body copy is a second,
+		// loggable, frame-capturable copy of a live credential for no
+		// authentication benefit. An upstream that still *requires* the body
+		// field is not supported forward; one that merely tolerated it loses
+		// nothing, because the field was a copy of the header all along.
 		Metadata: &RelayMetadata{
 			ListenAddr: r.cfg.ListenAddr,
 			MaxAgents:  r.cfg.MaxAgents,
@@ -967,10 +974,17 @@ func (r *Relay) handleNestedRelay(conn *websocket.Conn, ctrl *ControlMessage, ip
 	r.upstreamMu.Lock()
 	if r.upstream != nil && r.upstreamOK.Load() {
 		// Build a relay_register for the nested relay, prefixed with our relay ID
+		//
+		// P31-21 (F5): this is a THIRD body-token site, found by blast radius
+		// rather than named in the brief — a nested relay's credential was
+		// re-emitted onto our own uplink registration. It is dropped for the
+		// same reason as the other two, and more sharply: this socket already
+		// presents OUR credential in its Bearer header, so the nested peer's
+		// value never authenticated anything here — it was pure carriage of a
+		// credential that belongs to a different link.
 		nestedReg := ControlMessage{
 			Type:     "relay_register",
 			RelayID:  fmt.Sprintf("%s/relay/%s", r.cfg.RelayID, nestedRelayID),
-			Token:    ctrl.Token,
 			Metadata: ctrl.Metadata,
 		}
 		frame, _ := MakeControlFrame(r.magic, nestedReg)
