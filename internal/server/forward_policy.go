@@ -72,6 +72,13 @@ const (
 	// named separately from FORWARD_POLICY_DENIED so an operator can tell "a
 	// policy kept this client local" from "this identity is denied".
 	RefusalAgentRevoked = "FORWARD_AGENT_REVOKED"
+	// RefusalAgentNameShape is the P31-32 admission refusal for an advertised
+	// name that claims a topology position the client does not hold — a name
+	// carrying "relay/" or any '/' at all. Separate from RefusalAgentRevoked
+	// because the fix is different: this client was not denied, it was told
+	// to stop composing ids. It stays in the FORWARD_ family so it rides the
+	// same one-frame answer and lands in the agent's own policy log line.
+	RefusalAgentNameShape = "FORWARD_AGENT_NAME_SHAPE"
 )
 
 // ForwardRefusalError is a named refusal from the forwarding path. Code is

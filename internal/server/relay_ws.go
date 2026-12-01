@@ -157,6 +157,14 @@ type virtualConn struct {
 	channelID uint32
 	session   *relaySession
 	agentID   string
+	// P31-32: bareName is the name the SERVER recorded for this channel at
+	// admission — the advertised name as the relayed client declared it, or
+	// the server-built fallback when it declared none. It exists so every later
+	// identity question (is this peer revoked? which session does a revoke
+	// terminate?) is answered from a value the client cannot re-spell after the
+	// fact. Re-deriving it from agentID is possible — that is what
+	// canonicalAgentID does — but only the recorded copy is proof.
+	bareName string
 	// P21-04: sink carries this channel's inbound frames further up the
 	// uplink when the policy re-forwards a relayed client. nil means the
 	// client is served here.
@@ -486,22 +494,44 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 			var info protocol.AgentInfo
 			if env.Result != nil {
 				if err := json.Unmarshal(env.Result, &info); err == nil {
+					// P31-32: the advertised name must be a NAME before it can
+					// be an identity. A relayed client that spells "relay/" or
+					// any '/' into it is composing an id the server alone
+					// composes, which is exactly how the 8b01c2e bypass landed:
+					// the deny list held "offender", the client sent
+					// "relay/y/offender", and one hop of canonicalisation
+					// returned the name the operator never revoked. Refused by
+					// name here, before anything is built from it.
+					if reason, bad := relayShapeRefusal(info.Name); bad {
+						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
+							Code:    RefusalAgentNameShape,
+							AgentID: fmt.Sprintf("relay/%s/ch%d", session.relayID, chanID),
+							Reason:  fmt.Sprintf("relayed on link %s channel %d: %s", session.relayID, chanID, reason),
+						})
+						log.Printf("[server] relayed agent on link %s channel %d REFUSED: %s (%s)",
+							session.relayID, chanID, RefusalAgentNameShape, reason)
+						continue
+					}
 					// Apply relay prefix: relay/{relay_id}/{agent_name}
-					agentID := info.Name
+					// bare is the server's record of the name this channel was
+					// admitted under; agentID is the id the topology shows.
+					bare := info.Name
+					agentID := bare
 					if agentID == "" {
 						agentID = fmt.Sprintf("relay-%s-ch%d", session.relayID, chanID)
+						bare = agentID
 					}
 					// Prefix with relay path for topology visibility
 					agentID = fmt.Sprintf("relay/%s/%s", session.relayID, agentID)
-					// P31-F3: the deny list is an identity check and identity
-					// does not depend on the transport. It holds BARE names
-					// while this id is `relay/<link>/<name>`, so the question
-					// is asked through the canonicalisation, not with the
-					// composed id — that would answer "not revoked" forever.
-					// Checked BEFORE admission: the channel is answered with a
-					// named refusal and never becomes live, so a revoked agent
-					// cannot hold a session for even one frame.
-					if bare, revoked := s.agentRevoked(agentID, session.relayID); revoked {
+					// P31-F3 + P31-32: the deny list is an identity check and
+					// identity does not depend on the transport. It holds BARE
+					// names while this id is `relay/<link>/<name>`, so the
+					// question is asked with the BARE name recorded above —
+					// never with a name parsed back out of the advertised
+					// string. Checked BEFORE admission: the channel is answered
+					// with a named refusal and never becomes live, so a revoked
+					// agent cannot hold a session for even one frame.
+					if bare, revoked := s.agentDenyForChannel(agentID, bare, session.relayID); revoked {
 						s.refuseRelayChannel(session, chanID, revokeRefusal(agentID, bare))
 						log.Printf("[server] relayed agent %s REFUSED: revoked (link %s channel %d, matched bare name %q)",
 							agentID, session.relayID, chanID, bare)
@@ -522,8 +552,15 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 					// objects under channelsMu.RLock; the unlocked write
 					// here is the vc.agentID data race the -race run on
 					// the P15-12 concurrency test caught.
+					//
+					// P31-32: bareName is recorded in the same critical
+					// section as agentID — one admission decision, one
+					// write. A later deny or revoke question reads it back
+					// instead of re-parsing the composed id, so the two
+					// fields can never disagree about what was admitted.
 					session.channelsMu.Lock()
 					vc.agentID = agentID
+					vc.bareName = bare
 					session.channelsMu.Unlock()
 					// P21-04: policy decides whether this relayed client is
 					// served here or carried further up OUR uplink. relay_all

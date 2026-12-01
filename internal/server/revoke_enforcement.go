@@ -27,6 +27,86 @@ import (
 // resolver below; a second literal is how the two drift apart.
 const relayIDPrefix = "relay/"
 
+// maxBareNameLen bounds an advertised name. The shape rule below is about
+// WHICH characters a bare name may contain; this bound keeps a name from
+// becoming its own log-flood (the refusal quotes the name it refused).
+const maxBareNameLen = 128
+
+// relayShapeRefusal reports whether an ADVERTISED name is one this server must
+// refuse, and names the offending byte if so.
+//
+// P31-32 — this is the defence that does not depend on parsing. One hop of
+// canonicalisation is sound only when the id it strips was built by THIS
+// server; it is worthless while the name inside that id is chosen by the
+// client, because the client can simply spell its way into a namespace the
+// deny list does not hold. Measured at 8b01c2e: a revoked agent that set its
+// config `name` to "relay/x/offender" registered on both transports.
+//
+// Three properties, and they are the whole reason this is a shape rule rather
+// than another strip:
+//
+//   - A name may not contain "relay/" at all. A composed id is something the
+//     server writes when it knows both halves — the link it is speaking on and
+//     the name it was told — and a client that writes one itself is claiming a
+//     topology position it does not hold. That claim is not a naming taste: on
+//     the direct path it lands in the same conns/registry key space as a real
+//     relayed client (relay/<link>/<name>), so it can displace or shadow one.
+//   - A name may not contain '/' at all. Any slash in an advertised name is a
+//     separator this server did not put there, and the deny list keys on the
+//     exact string the operator revoked; every slash is one more way to spell
+//     a name the operator never revoked. Refusing the character removes the
+//     whole family rather than the one spelling that was measured.
+//   - The refusal is named. An operator sees the code, the offending name and
+//     the remediation; an honest client that picked "prod/db-01" learns why in
+//     one line instead of being dropped silently.
+//
+// This is an admission rule for ADVERTISED names on both transports. It is not
+// a substitute for binding name->authenticated session (P31-07, P31-23): an
+// attacker who names itself "offender-2" is still a different string to the
+// deny list. See P31-32_F3_BYPASS_FIX.md — MITIGATION, not closure.
+func relayShapeRefusal(name string) (string, bool) {
+	switch {
+	case name == "":
+		// An empty name makes no shape claim. Both transports substitute a
+		// server-built id for it (a0-<hostname> direct, relay-<link>-ch<n>
+		// relayed) and that substituted id is what identity uses, so the
+		// backward-compatible fallback is not a bypass: the client did not
+		// choose it.
+		return "", false
+	case len(name) > maxBareNameLen:
+		return fmt.Sprintf("advertised agent name is longer than %d bytes", maxBareNameLen), true
+	case strings.Contains(name, relayIDPrefix):
+		return fmt.Sprintf("advertised agent name %q contains %q — a relayed id is composed by the server, never by the client", name, relayIDPrefix), true
+	case strings.ContainsRune(name, '/'):
+		return fmt.Sprintf("advertised agent name %q contains '/' — names are bare; the server composes relay/<link>/<name> itself", name), true
+	}
+	return "", false
+}
+
+// denyDecision is the ONE place the deny question is answered for a name this
+// server holds.
+//
+// composed is the id the server built for the peer ("" when nothing was
+// composed, i.e. the direct transport); bare is the name the server recorded at
+// admission. The bare spelling is consulted because that is what an operator
+// revokes and what revoked_agents.json holds; the composed spelling second,
+// because an operator who revoked one relayed instance should deny exactly that
+// instance. Neither widens access — a hit on either is a denial.
+//
+// Callers pass a bare value that came from admission bookkeeping, never one
+// re-derived from an id the client supplied: re-deriving is what made the
+// 8b01c2e bypass possible.
+func (s *Server) denyDecision(composed, bare string) bool {
+	if bare == "" {
+		// Cannot name the peer, so cannot prove it is not the revoked agent.
+		return true
+	}
+	if s.IsAgentRevoked(bare) {
+		return true
+	}
+	return composed != "" && composed != bare && s.IsAgentRevoked(composed)
+}
+
 // canonicalAgentID recovers the BARE agent name an id denotes.
 //
 // A relayed client's id is composed as relay/<relayID>/<name>, so the bare
@@ -38,19 +118,18 @@ const relayIDPrefix = "relay/"
 // match.
 //
 // relayID == "" means the caller has no relay context: the id is direct, and
-// a direct id IS the bare name, returned unchanged. That is the shape the
-// existing caller (server_ws.go:275) passes today.
+// a direct id IS the bare name, returned unchanged.
 //
 // Fail closed: ok is false when no name can be determined — empty id, empty
 // name after the prefix, or an id that does not carry this link's prefix. A
-// caller must refuse rather than admit on !ok; returning the id unchanged in
-// that case is exactly the "silently matches nothing" failure this function
-// exists to prevent.
+// caller must refuse rather than admit on !ok.
 //
-// No recursion: one hop is stripped per call. An agent whose advertised name
-// is itself shaped like a relayed id is a different id to the operator, and
-// inventing a second strip would let the resolver answer for names the caller
-// never composed.
+// No recursion: one hop is stripped per call. That is sound ONLY because the
+// id being stripped is server-built — an advertised name may not contain
+// "relay/" at all (relayShapeRefusal), so there is no client-supplied nested
+// name for a second strip to answer for. Before P31-32 the "no recursion"
+// argument was stated without that premise and was false: the name was
+// self-chosen, so one hop let "relay/x/offender" through on both transports.
 func canonicalAgentID(id, relayID string) (string, bool) {
 	if id == "" {
 		return "", false
@@ -70,18 +149,35 @@ func canonicalAgentID(id, relayID string) (string, bool) {
 	return bare, true
 }
 
+// agentDenyForChannel is the relayed path's deny answer: the composed id the
+// server built, plus the BARE name the server recorded at admission. It returns
+// the bare name the answer was decided on and whether the peer is denied.
+//
+// The bare value comes from admission bookkeeping (virtualConn.bareName), not
+// from canonicalAgentID(composed, relayID) — with the shape rule in place the
+// two agree, but only the recorded one cannot be steered by the client, and
+// that is the property the fix exists to hold. It falls back to the resolver
+// when a virtualConn predates the field (a link that reconnects keeps its
+// channels), where the shape rule has already refused a self-composed name.
+func (s *Server) agentDenyForChannel(composed, bare, relayID string) (string, bool) {
+	if bare == "" {
+		resolved, ok := canonicalAgentID(composed, relayID)
+		if !ok {
+			// Cannot name it, so cannot prove it is not the revoked agent.
+			return "", true
+		}
+		bare = resolved
+	}
+	return bare, s.denyDecision(composed, bare)
+}
+
 // agentRevoked answers the deny question for an id plus the relay context it
 // arrived under, and returns the bare name the answer was decided on so the
 // caller can log what actually matched.
 //
-// Both spellings are consulted: the bare name (what the operator revokes and
-// what revoked_agents.json holds) and the composed id (an operator who
-// revoked a specific relayed instance). Neither widens access — a hit on
-// either is a deliberate denial.
-//
-// Fail closed in both directions: an id that cannot be canonicalised is
-// answered as revoked, and RevokedAgents itself answers true for every id
-// while its on-disk document is unreadable.
+// Retained for the resolver cells and for callers that hold only an id; the
+// admission paths prefer denyRefusalForChannel/denyRefusalAtArrival, which take
+// the bare name from bookkeeping instead of re-deriving it.
 func (s *Server) agentRevoked(id, relayID string) (string, bool) {
 	bare, ok := canonicalAgentID(id, relayID)
 	if !ok {

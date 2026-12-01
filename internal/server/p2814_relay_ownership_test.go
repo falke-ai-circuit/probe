@@ -27,6 +27,7 @@ package server
 
 import (
 	"encoding/json"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,31 +41,50 @@ const (
 	p2814Mag  = 0x52
 )
 
+// p2814StubConn is a live DIRECT connection with no socket behind it. It exists
+// only to occupy the server-side identity the cells below are about (the conns
+// entry plus the connWriteMu entry that entry owns); every assertion in this
+// file reads map state, never the socket.
+//
+// P31-32: before this unit the cells obtained that state by dialling a direct
+// agent whose configured name WAS the namespaced id. P31-32 refuses an
+// advertised name containing "relay/" or any '/' (relayShapeRefusal) — the
+// client-facing route to a namespaced direct identity is gone by design. The
+// SERVER-side state it produced is still reachable without any client input:
+// two relay sessions presenting one client-supplied relay_id mint the identical
+// id (TestP2814_DuplicateRelayIDKeepsNewerSession, unchanged), and the
+// forwarding lane composes relay/<link id>/<name> on its own. So the invariant
+// these cells pin is still live; only the way the precondition is built changed.
+type p2814StubConn struct{}
+
+func (p2814StubConn) WriteJSON(interface{}) error     { return nil }
+func (p2814StubConn) WriteMessage(int, []byte) error  { return nil }
+func (p2814StubConn) Close() error                    { return nil }
+
+// p2814SeedLiveDirect installs the server-side state a live direct connection
+// answering to id leaves behind: a conns entry and the connWriteMu instance
+// that entry owns. Returns the mutex, which is the identity the cells assert on.
+func p2814SeedLiveDirect(srv *Server, id string) *sync.Mutex {
+	ownMu := &sync.Mutex{}
+	srv.mu.Lock()
+	srv.conns[id] = p2814StubConn{}
+	srv.connWriteMu[id] = ownMu
+	srv.mu.Unlock()
+	return ownMu
+}
+
 // TestP2814_RelayAdmissionKeepsLiveDirectMutex covers the overwrite at
 // relay_ws.go:477 and the channel-teardown delete at :565.
 //
-// A direct agent named exactly `relay/relay-p2814/agent-r` is registered and
-// live. A relay on link `relay-p2814` then admits an agent named `agent-r`,
-// which mints the identical id. Admission must not replace the direct socket's
-// mutex, and closing that channel must not delete it.
+// A live direct connection answering to `relay/relay-p2814/agent-r` exists. A
+// relay on link `relay-p2814` then admits an agent named `agent-r`, which mints
+// the identical id. Admission must not replace the direct socket's mutex, and
+// closing that channel must not delete it.
 func TestP2814_RelayAdmissionKeepsLiveDirectMutex(t *testing.T) {
 	srv, ts, cleanup := p2104Server(t)
 	defer cleanup()
 
-	direct := p2104DialAgent(t, ts, p2814ID)
-	defer direct.Close()
-	p2104Wait(t, "direct registration under the namespaced id", func() bool {
-		srv.mu.RLock()
-		defer srv.mu.RUnlock()
-		return srv.conns[p2814ID] != nil
-	})
-
-	srv.mu.RLock()
-	ownMu := srv.connWriteMu[p2814ID]
-	srv.mu.RUnlock()
-	if ownMu == nil {
-		t.Fatalf("PRECONDITION: the direct arrival registered no connWriteMu entry for %s", p2814ID)
-	}
+	ownMu := p2814SeedLiveDirect(srv, p2814ID)
 
 	relay := p2105RelaySocket(t, ts, p2814Link, string(rune(p2814Mag)), p2814Name, 1)
 	defer relay.Close()
@@ -113,17 +133,7 @@ func TestP2814_RelaySweepKeepsLiveDirectMutex(t *testing.T) {
 	srv, ts, cleanup := p2104Server(t)
 	defer cleanup()
 
-	direct := p2104DialAgent(t, ts, p2814ID)
-	defer direct.Close()
-	p2104Wait(t, "direct registration under the namespaced id", func() bool {
-		srv.mu.RLock()
-		defer srv.mu.RUnlock()
-		return srv.conns[p2814ID] != nil
-	})
-
-	srv.mu.RLock()
-	ownMu := srv.connWriteMu[p2814ID]
-	srv.mu.RUnlock()
+	ownMu := p2814SeedLiveDirect(srv, p2814ID)
 
 	relay := p2105RelaySocket(t, ts, p2814Link, string(rune(p2814Mag)), p2814Name, 1)
 	p2104Wait(t, "relayed admission of the same id", func() bool {

@@ -271,8 +271,35 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		agentID = fmt.Sprintf("a0-%s", hostname)
 	}
 
+	// P31-32: an advertised name is a CLAIM, not an identity. A direct client
+	// has no business advertising a composed id — "relay/" or any '/' in this
+	// field is a client writing a separator the server alone writes. Refuse it
+	// by name, before the deny check, so the answer is "your name is not a
+	// name" rather than a revocation miss. Measured bypass at 8b01c2e:
+	// name="relay/x/offender" registered here while "offender" was denied.
+	if reason, bad := relayShapeRefusal(info.Name); bad {
+		log.Printf("[server] direct agent %s REFUSED at arrival: %s (%s)", agentID, RefusalAgentNameShape, reason)
+		writeForwardRefusal(conn, nil, RefusalAgentNameShape, fmt.Errorf("%s: %s", RefusalAgentNameShape, reason))
+		conn.Close()
+		return
+	}
+
 	// Check if agent has been revoked — reject the connection.
-	if s.IsAgentRevoked(agentID) {
+	//
+	// P31-32: through the shared resolver (denyDecision), on the name the
+	// SERVER decided this arrival is. Reading IsAgentRevoked(agentID) raw here
+	// is what let a client pick the string the deny list was asked about; the
+	// resolver is the same one the relayed path uses, so both transports answer
+	// one way. A direct arrival has no relay context, so the composed id is
+	// empty and the bare name is the one just admitted above.
+	//
+	// The close stays SILENT, as it has always been on this path:
+	// TestP3120_DirectRevokedAgentStillRefused pins that contract ("the proof is
+	// the close, not a payload"), and answering a revocation here would be a
+	// behaviour change to a passing cell rather than to the defect being fixed.
+	// The shape gate above is the new refusal and it is the one that gets a
+	// name, because an honest client that mis-named itself must learn why.
+	if s.denyDecision("", agentID) {
 		log.Printf("[server] server: revoked agent %s attempted to connect — rejecting", agentID)
 		conn.Close()
 		return
