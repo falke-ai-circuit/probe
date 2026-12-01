@@ -284,6 +284,37 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// P31-35: an EMPTY advertised name is not an identity when a deny list is in
+	// force — the direct half of the branch P31-33 added at relay_ws.go:519.
+	//
+	// The minted fallback above is a0-<server hostname>, so every nameless
+	// direct client on this host collapses onto ONE id, and the deny list holds
+	// BARE names: "a0-6f686fd8394e" can never be spelled on it. A revoked agent
+	// that simply omits `name` therefore reconnects into the one identity the
+	// operator cannot revoke. Measured at e177bc5: with p3120Deny("some-other-agent")
+	// in force, p2104DialAgent(t, ts, "") registered as a0-6f686fd8394e.
+	//
+	// The condition is P31-33's, deliberately identical: on a server that has
+	// revoked nobody there is nothing for a nameless declaration to evade, so an
+	// honest pre-upgrade client keeps its backward-compatible admission
+	// (TestP3133_NamelessAgentAdmittedWhenNoDenyList is the relay control;
+	// TestP3135_NamelessDirectAgentAdmittedWhenNoDenyList is this transport's).
+	// The client chose the absence, so the argument at
+	// revoke_enforcement.go:69-74 ("the client did not choose the MINTED id")
+	// does not reach the decision to send no name at all.
+	//
+	// Refused with the same code and the same writer the shape gate above uses,
+	// so both transports answer one way and the client learns why: an agent that
+	// is told FORWARD_AGENT_NAME_SHAPE can set a name and reconnect, where a
+	// silent close is an unexplained redial loop.
+	if info.Name == "" && s.revocationsInForce() {
+		reason := "direct client declared no name — the server-minted a0-<hostname> id cannot be on the deny list; set a name on this client"
+		log.Printf("[server] direct agent %s REFUSED at arrival: %s (nameless, deny list in force)", agentID, RefusalAgentNameShape)
+		writeForwardRefusal(conn, nil, RefusalAgentNameShape, fmt.Errorf("%s: %s", RefusalAgentNameShape, reason))
+		conn.Close()
+		return
+	}
+
 	// Check if agent has been revoked — reject the connection.
 	//
 	// P31-32: through the shared resolver (denyDecision), on the name the
