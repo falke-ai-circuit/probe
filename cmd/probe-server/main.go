@@ -53,6 +53,11 @@ func main() {
 	relayAllowlist := flag.String("relay-allowlist", "", "comma-separated relay identities admitted to forward downstream clients: id, id:token_fp8, or *:token_fp8. Omitted = allow all; given empty = deny all.")
 	forwardAll := flag.Bool("forward-all", false, "server-wide relay_all default: every untagged client of this server is forwarded upstream (explicit per-agent 'local' rows always win). Default: untagged clients stay local.")
 	relayIdentityPath := flag.String("relay-identity-db", "", "relay identity records file (fingerprints only; default: PROBE_RELAY_IDENTITY_DB env or /tmp/probe-relay-identities.json)")
+	// P31-10: the sealed L2 handshake posture. `enforce` is deliberately not a
+	// documented value — parseAgentSecPosture refuses it BY NAME rather than
+	// downgrading it. Default is off: the release that first ships a mechanism
+	// is not the release that turns it on (the rule P31-23 states below).
+	agentSec := flag.String("agent-sec", "", "sealed L2 agent handshake posture: off (default) | dual. off = no handshake is offered or read, byte-identical to the pre-P31-10 path; dual = negotiate when the peer offers sec_hello, fall back to today's plaintext path when it does not (default: PROBE_AGENT_SEC env, else off)")
 	// P31-23: the design's own flag name and vocabulary (P31-03 §10, P31-07
 	// row: --route-verify=off|enforce), with `warn` added as the dual rung.
 	// Default is off and MUST stay off in the release that introduces the
@@ -146,6 +151,9 @@ func main() {
 	}
 	if *routeVerify == "" {
 		*routeVerify = os.Getenv("PROBE_ROUTE_VERIFY")
+	}
+	if *agentSec == "" {
+		*agentSec = os.Getenv("PROBE_AGENT_SEC")
 	}
 	if *advertisedAddr == "" {
 		*advertisedAddr = os.Getenv("PROBE_ADVERTISED_ADDR")

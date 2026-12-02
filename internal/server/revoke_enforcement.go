@@ -352,6 +352,21 @@ func (s *Server) closeSessionsFor(agentID string) int {
 	}
 	closed := 0
 
+	// P31-10: the negotiated keys and the "sealed" label are session state, and
+	// a revocation that closes the socket but leaves them behind is the F3
+	// class again — the record says terminated while a sealed session still
+	// exists for the id. Dropped FIRST, before any transport teardown, so no
+	// window exists in which the socket is gone and the keys are not.
+	//
+	// TestP3110_RevokeClosesLiveSealedSession proves the socket, not the
+	// record: after the revoke the agent's next read fails and its reconnect
+	// is refused, and AgentSecState answers "plaintext" because no sealed
+	// session survives.
+	if s.dropSealedSession(agentID) {
+		log.Printf("[server] revoke: dropped sealed session state for %s", agentID)
+		closed++
+	}
+
 	// Direct transport. One lookup; a relayed conn answering to the bare name
 	// is handled by the relay sweep below, where its channel bookkeeping is.
 	s.mu.RLock()

@@ -92,6 +92,18 @@ type AgentRecord struct {
 	LivenessSource string `json:"liveness_source"`           // "ws" | "relay" | "registry-only"
 	DispatchError  string `json:"dispatch_error,omitempty"`  // why, in a sentence, when not dispatchable
 
+	// P31-10 — what this session's link ACTUALLY carried: "plaintext" or
+	// "sealed". Same field name peers already use (peerRecord.SecState), so
+	// one vocabulary covers both surfaces and an operator reads one word.
+	//
+	// DERIVED on every read, never persisted, for the same reason
+	// Dispatchable is: "sealed" is a fact about a live negotiated session, not
+	// about a previous server process. A row restored from registry.json
+	// therefore cannot inherit a seal it never had, and a dual-mode session
+	// that fell back is labelled plaintext rather than promoted to sealed
+	// because the posture was dual.
+	SecState string `json:"sec_state,omitempty"`
+
 	// P23-09 — provenance. Via names the relay that actually carries this
 	// row's transport, derived on every read from the live relay route (or
 	// the forward mirror, on a server that handed the agent upstream). Empty

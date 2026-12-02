@@ -30,6 +30,15 @@ const CodeForwardMaxAgents = "FORWARD_MAX_AGENTS"
 // alias of this constant, never a second literal.
 const CodeAgentRouteIDMismatch = "AGENT_ROUTE_ID_MISMATCH"
 
+// CodePeerAdmittedDenied is P31-03 §11 E6's identity refusal: a peer presented
+// a key that is not the one pinned for it, or a signature that does not verify
+// over the handshake transcript. Defined here beside the other wire codes so
+// the SERVER that refuses and the AGENT that classifies agree on one string —
+// the same reason CodeAgentRouteIDMismatch lives here. §8.3/D13: one code for
+// both causes, because telling a peer which half it got wrong is an oracle.
+const CodePeerAdmittedDenied = "PEER_ADMITTED_DENIED"
+
+
 // AdmissionRefusal builds the typed refusal frame: the stable code, the human
 // reason (which quotes the limit and the link), and limit/current as structured
 // detail so a reader does not have to parse prose.

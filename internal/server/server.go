@@ -146,6 +146,16 @@ type Server struct {
 	// SetRouteVerify behaves exactly as it did before this unit.
 	routeVerify atomic.Int32
 
+	// P31-10 — the sealed L2 handshake (--agent-sec). agentSec is atomic for
+	// the same reason routeVerify is: a posture an operator can set must not
+	// race the arrival goroutine that reads it. Zero value is off, so a
+	// Server built without SetAgentSec registers exactly as it did before.
+	// sec is created lazily by secLedgerOf(): under off nothing is allocated,
+	// no key file is read and no pin is consulted.
+	agentSec atomic.Int32
+	secOnce  sync.Once
+	sec      *secLedger
+
 	// Agent builder: cross-compiles agent binaries with embedded config.
 	builder *BuilderManager
 

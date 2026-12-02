@@ -731,7 +731,15 @@ func TestP3105_GATE_NotYetArmed(t *testing.T) {
 			if rerr != nil {
 				return nil
 			}
-			for _, needle := range []string{"agent-sec", "uplink-sec"} {
+			// P31-10 narrowed this census by one entry, the same way P31-23 did for
+		// --route-verify. --agent-sec is P31-10's arming (the design assigns it
+		// that name, and the unit's whole brief is "the arming act"), so
+		// forbidding it here would mean the arming unit could not ship without
+		// deleting its own guard. The needle is REMOVED and replaced by the
+		// positive assertion in (a3) below, so this gate now pins WHERE the
+		// sealed handshake lives rather than claiming it exists nowhere.
+		// --uplink-sec is P31-09's and stays forbidden.
+		for _, needle := range []string{"uplink-sec"} {
 				for _, reg := range []string{`flag.String("` + needle, `flag.Bool("` + needle,
 					`flag.Int("` + needle, `flag.Duration("` + needle} {
 					if strings.Contains(string(b), reg) {
@@ -745,6 +753,26 @@ func TestP3105_GATE_NotYetArmed(t *testing.T) {
 	}
 	if len(flagged) > 0 {
 		t.Fatalf("a sec-negotiation flag is already present: %v — P31-05's table claims these are armed by later units; either the arming unit shipped or the table is stale", flagged)
+	}
+
+	// (a3) P31-10's flag IS present in the server entrypoint, as a POSTURE
+	// string whose default resolves to off. A bool could not express dual, and
+	// a non-empty default would arm the mechanism in the release that
+	// introduces it — both are the failure this half exists to catch.
+	agentSecFound := false
+	if b, rerr := os.ReadFile(filepath.Join(root, "cmd", "probe-server", "main.go")); rerr == nil {
+		if strings.Contains(string(b), `flag.String("agent-sec"`) {
+			agentSecFound = true
+		}
+		if strings.Contains(string(b), `flag.Bool("agent-sec"`) {
+			t.Fatalf("--agent-sec (P31-10) is registered as a bool — it cannot express off|dual")
+		}
+		if strings.Contains(string(b), `flag.String("agent-sec", ""`) == false {
+			t.Fatalf("--agent-sec (P31-10) does not default to \"\" (which resolves to off) — P31-10 ships OFF")
+		}
+	}
+	if !agentSecFound {
+		t.Fatalf("--agent-sec (P31-10) is not registered in cmd/probe-server — the arming unit moved or was removed; update this gate with its owner")
 	}
 
 	// (a2) P31-23's flag IS present, and it is a POSTURE string — a bool could

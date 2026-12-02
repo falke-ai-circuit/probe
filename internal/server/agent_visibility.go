@@ -391,6 +391,12 @@ func (s *Server) decorateAgentLiveness(rec *AgentRecord) {
 	// A row whose transport is a relay names that relay; a directly
 	// connected row leaves the field absent (omitempty), never an empty
 	// string and never the agent's own id.
+	// P31-10 — the sec_state label, from the same live truth as the rest of the
+	// row: "sealed" only while a negotiated session record exists AND the
+	// agent's transport is live. Under `off` (the default) this is always
+	// "plaintext", and no code path can make it read otherwise.
+	rec.SecState = s.AgentSecState(rec.AgentID)
+
 	rec.Via = ""
 	if source == LivenessSourceRelay {
 		if via, ok := s.agentCarrier(rec.AgentID); ok {

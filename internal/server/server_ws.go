@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 	"github.com/falke-ai-circuit/probe/internal/protocol"
+	"github.com/falke-ai-circuit/probe/internal/session"
 	"github.com/gorilla/websocket"
 )
 
@@ -264,6 +265,52 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// P31-10 — the sealed-hello OFFER is consumed here, before anything else
+	// reads the socket, and only when the posture admits it.
+	//
+	// `off` (the default) performs no read at all: agentSecAdmitsSealing()
+	// returns false, sealedOffer is never called, no challenge is written and
+	// no key is derived. That is what makes the default byte-identical to the
+	// pre-P31-10 path, and TestP3122/P3123's inert cells still pass over it.
+	//
+	// `dual` and an offer present: run §4.1. A refusal is CLOSED here (name the
+	// code, close the socket) rather than falling back to plaintext — a peer
+	// that asked for a sealed session and failed the pin gate must not be
+	// silently downgraded, because that turns "I am sealed" into a lie the
+	// operator cannot see.
+	//
+	// `dual` and NO offer: fall through untouched. This is the whole point of
+	// dual — an old peer that never sends sec_hello registers exactly as it
+	// always did, and its session is labelled plaintext.
+	sealedFor := ""
+	if s.agentSecAdmitsSealing() {
+		if hello, offered := sealedOffer(env); offered {
+			if _, serr := s.negotiateSealedHandshake(conn, hello, ""); serr != nil {
+				refuseSealedHandshake(conn, serr)
+				return
+			}
+			sealedFor = hello.AgentID // consumed at registration, below
+			// The offer is a HANDSHAKE frame, not a registration: read the
+			// peer's real agent_info next, under the deadline the handshake
+			// already proved the peer respects.
+			_ = conn.SetReadDeadline(time.Now().Add(secHandshakeTimeout))
+			_, next, rerr := conn.ReadMessage()
+			_ = conn.SetReadDeadline(time.Time{})
+			if rerr != nil {
+				log.Printf("[server] sealed session: no agent_info after handshake: %v", rerr)
+				conn.Close()
+				return
+			}
+			msgType, firstData = websocket.TextMessage, next
+			env = protocol.Envelope{}
+			if err := json.Unmarshal(firstData, &env); err != nil {
+				log.Printf("[server] sealed session: agent_info parse error: %v", err)
+				conn.Close()
+				return
+			}
+		}
+	}
+
 	var info protocol.AgentInfo
 	if env.Result != nil {
 		if err := json.Unmarshal(env.Result, &info); err != nil {
@@ -279,6 +326,29 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if agentID == "" {
 		hostname, _ := os.Hostname()
 		agentID = fmt.Sprintf("a0-%s", hostname)
+	}
+
+	// P31-10: a negotiated session is recorded under the id this server
+	// ADMITTED, not the string the offer spelled. The offer's agent_id was
+	// already required to be non-empty and is the key the pin was looked up
+	// under; registration is where the two must agree, so a disagreement is a
+	// refusal rather than a session that is sealed for one principal and
+	// serving another.
+	if sealedFor != "" {
+		if sealedFor != agentID {
+			refuseSealedHandshake(conn, fmt.Errorf("%w: handshake agent_id %q but registration names %q",
+				session.ErrTranscriptField, sealedFor, agentID))
+			return
+		}
+		// The record MUST be there: negotiateSealedHandshake wrote it under
+		// hello.AgentID, which was just required to equal agentID. A miss means
+		// the other half of this unit and this call site disagree, and the one
+		// outcome that must never happen is registration proceeding as if a
+		// session were sealed when no keys exist for it.
+		if !s.recordSealedState(agentID) {
+			refuseSealedHandshake(conn, fmt.Errorf("sealed session was negotiated for %q but no session record survives to registration", agentID))
+			return
+		}
 	}
 
 	// P31-32: an advertised name is a CLAIM, not an identity. A direct client

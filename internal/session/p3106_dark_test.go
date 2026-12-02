@@ -28,7 +28,30 @@ import (
 
 const p3106SelfImport = "github.com/falke-ai-circuit/probe/internal/session"
 
-// TestP3106SessionLibraryHasNoProductionCaller is the dark tripwire.
+// TestP3106SessionLibraryHasNoProductionCaller is the wire-in tripwire.
+//
+// P31-10 CHANGED WHAT IT ASSERTS, DELIBERATELY, AND THIS IS THE RECORD OF THAT
+// CHANGE. Until P31-10 the assertion was "zero production importers": this
+// library was dark and a comment could not keep it that way. P31-10 is the
+// arming act — it registers --agent-sec and wires the handshake into the agent
+// arrival path — so zero is now the WRONG answer, and a cell that still said
+// zero would have to be deleted to ship the unit.
+//
+// What it says instead: the set of production importers is EXACTLY the arming
+// allowlist below. That is a stronger statement than "some caller exists", in
+// both directions:
+//
+//   - a NEW importer fails the cell. The boundary stays countable, so the next
+//     unit that reaches into the handshake has to come here and say so;
+//   - an import that DISAPPEARS also fails the cell (the allowlist must be
+//     fully present), so silently reverting the arming — the failure mode where
+//     the mechanism ships "available" but nothing reaches it — turns this red
+//     rather than passing quietly.
+//
+// The P31-03 §10.1 hazard the old message quoted is unchanged and still worth
+// reading: per-agent ephemeral keys make relay_ws.go:451 unable to decrypt, so
+// the relayed transport must not grow a caller here without the blind-relay
+// path. The allowlist below is direct-arrival only for that reason.
 func TestP3106SessionLibraryHasNoProductionCaller(t *testing.T) {
 	root := moduleRoot(t)
 	self := filepath.Join(root, "internal", "session")
@@ -63,13 +86,42 @@ func TestP3106SessionLibraryHasNoProductionCaller(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walk %s: %v", root, err)
 	}
-	if len(offenders) > 0 {
-		t.Fatalf("internal/session is no longer dark: production caller(s) %v import it. "+
-			"P31-06 must not be enabled before P31-07 ships (P31-03 §10.1): relayed agents "+
-			"would stop registering because relay_ws.go:451 cannot decrypt a per-agent key.",
-			offenders)
+	// P31-10's arming allowlist: the two files that DO import the package, and
+	// no others. Both are the direct-arrival path (agent_sec.go is the driver,
+	// server_ws.go the call site); neither is relay_ws.go, for §10.1's reason.
+	want := map[string]bool{
+		filepath.Join("internal", "server", "agent_sec.go"):  false,
+		filepath.Join("internal", "server", "server_ws.go"): false,
 	}
-	t.Logf("dark: no production file imports %s", p3106SelfImport)
+	var unexpected []string
+	for _, off := range offenders {
+		if _, ok := want[off]; ok {
+			want[off] = true
+			continue
+		}
+		unexpected = append(unexpected, off)
+	}
+	if len(unexpected) > 0 {
+		t.Fatalf("internal/session grew production caller(s) %v that P31-10 did not arm. "+
+			"Since P31-10 the importer set is an ALLOWLIST (agent_sec.go + server_ws.go, the "+
+			"direct-arrival path). A new importer must be added here with its unit, and must not "+
+			"be relay_ws.go before the blind-relay path exists (P31-03 §10.1: relayed agents would "+
+			"stop registering because relay_ws.go:451 cannot decrypt a per-agent key).",
+			unexpected)
+	}
+	var missing []string
+	for path, seen := range want {
+		if !seen {
+			missing = append(missing, path)
+		}
+	}
+	if len(missing) > 0 {
+		t.Fatalf("P31-10's arming was REVERTED: %v no longer import %s, so --agent-sec would be a "+
+			"posture nothing reaches. The handshake is reachable only through these files; restoring "+
+			"the dark assertion instead of this allowlist is a deletion of the arming act, not a fix.",
+			missing, p3106SelfImport)
+	}
+	t.Logf("armed: production importers are exactly %v (allowlist, P31-10)", offenders)
 }
 
 // TestP3106NoNegotiationFlagRegistered pins the second half of the boundary:
@@ -101,8 +153,13 @@ func TestP3106NoNegotiationFlagRegistered(t *testing.T) {
 		// flag exists and is the route posture, so the guard now says "route
 		// verification landed HERE" instead of "nowhere yet". The crypto family
 		// above stays forbidden, which is what P31-06's darkness depends on.
+		// P31-10 narrowed this list by ONE entry, exactly as P31-23 did for
+		// --route-verify: --agent-sec IS P31-10's arming and the design assigns
+		// it that name (§10). Removing the needle is not the proof — the
+		// positive assertion below requires the flag to exist as a POSTURE
+		// string, so the guard now says "the sealed handshake landed HERE"
+		// instead of "nowhere yet". --uplink-sec is P31-09's and stays forbidden.
 		for _, needle := range []string{
-			`flag.String("agent-sec"`, `flag.Bool("agent-sec"`,
 			`flag.String("uplink-sec"`, `flag.Bool("uplink-sec"`,
 		} {
 			if strings.Contains(string(body), needle) {
@@ -111,7 +168,7 @@ func TestP3106NoNegotiationFlagRegistered(t *testing.T) {
 		}
 	}
 	if len(hits) > 0 {
-		t.Fatalf("a sec-negotiation flag was registered in this unit: %v — that is P31-06/P31-09's arming", hits)
+		t.Fatalf("a sec-negotiation flag was registered in this unit: %v — --uplink-sec is P31-09's arming, not this unit's", hits)
 	}
 
 	// The narrowed needle is replaced by a positive assertion: P31-23 owns
@@ -126,5 +183,24 @@ func TestP3106NoNegotiationFlagRegistered(t *testing.T) {
 	}
 	if strings.Contains(string(serverMain), `flag.Bool("route-verify"`) {
 		t.Fatalf("--route-verify is a bool: it cannot express off|warn|enforce")
+	}
+
+	// P31-10's positive half. --agent-sec must be a POSTURE string in the server
+	// entrypoint (off|dual); a bool could not express dual at all, and the flag
+	// is the only way an operator can reach the handshake this unit arms.
+	//
+	// The DEFAULT is asserted here too, on the source, because it is the whole
+	// safety property: a flag that shipped `dual` by default would negotiate on
+	// every fleet without an operator ever asking. The zero-value default ("")
+	// resolves to off in parseAgentSecPosture; test P3110 pins that resolution
+	// at runtime, this pins it at registration.
+	if !strings.Contains(string(serverMain), `flag.String("agent-sec"`) {
+		t.Fatalf("--agent-sec (P31-10) is not registered — the arming unit moved or was removed; if the flag moved, update this cell with the owning unit")
+	}
+	if strings.Contains(string(serverMain), `flag.Bool("agent-sec"`) {
+		t.Fatalf("--agent-sec is a bool: it cannot express off|dual")
+	}
+	if !strings.Contains(string(serverMain), `flag.String("agent-sec", ""`) {
+		t.Fatalf("--agent-sec does not default to the empty string (which resolves to off). A non-empty default would turn the mechanism on in the release that introduces it — P31-10 ships off.")
 	}
 }
