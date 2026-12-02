@@ -172,6 +172,12 @@ type virtualConn struct {
 	// onClose releases whatever the channel owns upstream (a forwarded link,
 	// if the policy re-forwarded it). nil when nothing is owned.
 	onClose func()
+	// P31-22: the route header the peer declared on channel_open, as the
+	// server recorded it. Display only — see route_claim.go: no identity,
+	// admission, deny, routing or registry decision reads this field.
+	// nil = no claim (the pre-P31-22 wire, or a channel with no readable
+	// agent name to claim).
+	routeClaim *recordedRouteClaim
 }
 
 // WriteJSON writes a JSON value as a framed message on the relay's
@@ -694,6 +700,12 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					}
 
 					log.Printf("[server] relayed agent registered: %s (relay=%s, channel=%d)", agentID, session.relayID, chanID)
+					// P31-22: the claim is read here and logged beside the
+					// id the server itself built. logRouteClaim returns
+					// nothing and no caller branches on it — the claim cannot
+					// change this admission because there is no expression
+					// here that could consume it.
+					s.logRouteClaim(session, chanID, vc, agentID)
 					continue
 				}
 			}
@@ -713,6 +725,11 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 		ChannelID uint32          `json:"channel_id"`
 		RelayID   string          `json:"relay_id"`
 		AgentInfo json.RawMessage `json:"agent_info"`
+		// P31-22: the route header, decoded from the same channel_open frame
+		// the peer already sends. Decoded here and ONLY recorded — it is not
+		// consulted by the max_agents guard above it, by the refusal paths
+		// below it, or by anything on the admission path (relay_ws.go:520-700).
+		Route *RouteClaim `json:"route,omitempty"`
 	}
 	if err := json.Unmarshal(payload, &ctrl); err != nil {
 		log.Printf("[server] relay control parse error: %v", err)
@@ -752,6 +769,21 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 			channelID: ctrl.ChannelID,
 			session:   session,
 			agentID:   "", // will be set when we get the agent's first message
+		}
+		// P31-22: record the peer's route claim beside the channel. This is
+		// the whole of the header's effect at the receiver: a stored value
+		// and (below, at admission) one log line. The max_agents guard above
+		// ran before this line; nothing below reads it.
+		//
+		// Ordering: this frame is read on the session's read loop, which
+		// handleRelayConnection only reaches after bindRelayIdentity
+		// (relay_ws.go:347) admitted the credential. So the claim is
+		// received AFTER the bind — never before it, and no check was moved
+		// to make it readable sooner (P31-04 B4 stays unapplied).
+		recordRouteClaim(session, vc, ctrl.Route)
+		if ctrl.Route != nil && (ctrl.Route.AgentID != "" || ctrl.Route.MinterID != "") {
+			log.Printf("[server] relay %s: channel %d opened with route claim agent_id=%q minter_id=%q v=%d (recorded, not consulted)",
+				session.relayID, ctrl.ChannelID, ctrl.Route.AgentID, ctrl.Route.MinterID, ctrl.Route.V)
 		}
 		session.channelsMu.Lock()
 		session.channels[ctrl.ChannelID] = vc

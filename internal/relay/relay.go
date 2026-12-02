@@ -1204,12 +1204,46 @@ func (r *Relay) sendChannelOpen(ch *Channel) {
 		Type:      "channel_open",
 		ChannelID: ch.ID,
 		RelayID:   r.cfg.RelayID,
+		// P31-22: the route header rides the frame that already precedes the
+		// first data frame, so it is visible to a reader of the wire rather
+		// than inferred from the payload.
+		Route: r.routeClaimFor(ch),
 	}
 	frame, _ := MakeControlFrame(r.magic, ctrl)
 	r.upstreamMu.Lock()
 	defer r.upstreamMu.Unlock()
 	if r.upstream != nil {
 		r.upstream.WriteMessage(websocket.BinaryMessage, frame)
+	}
+}
+
+// routeClaimFor is the route header this relay puts on a channel's open frame
+// (P31-22; design P31-03 §6.2).
+//
+// What it declares is exactly what this relay KNOWS: the id it composes for a
+// client whose name it read out of the client's own first frame, by the same
+// convention the receiver uses (clientID, relay.go:70). It is not a
+// cryptographic identity and cannot be one — §6.1 makes agent_id
+// SHA-256(minter_id ‖ pubkey) and this process holds no K2 material. It is a
+// claim of the strength "this is the id I would have built for this channel",
+// and the receiver records it without letting it decide anything.
+//
+// nil when there is nothing honest to declare: no relay id (so no namespace to
+// name) or no readable client name (a name invented here would be a claim about
+// a client the relay cannot identify). Absence is the pre-P31-22 wire, byte for
+// byte.
+func (r *Relay) routeClaimFor(ch *Channel) *RouteClaim {
+	if ch == nil || r.cfg.RelayID == "" {
+		return nil
+	}
+	name := clientNameFromFirstFrame(ch.FirstFrame)
+	if name == "" {
+		return nil
+	}
+	return &RouteClaim{
+		AgentID:  clientID(r.cfg.RelayID, name),
+		MinterID: r.cfg.RelayID,
+		V:        1,
 	}
 }
 

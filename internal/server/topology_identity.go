@@ -131,6 +131,18 @@ type TopologyNode struct {
 	// peer. nil elsewhere, so it never claims a meaning it does not have.
 	Forwarded *bool `json:"forwarded,omitempty"`
 
+	// P31-22: what the peer CLAIMED this channel carries, on the existing
+	// diagnostics surface (GET /api/v1/topology). Read by an operator, never by
+	// a decision — the node's ID above is still vc.agentID, built by this
+	// server, and a claim that names something else does not move it.
+	//
+	// Omitted when the peer made no claim, so a pre-P31-22 relay renders
+	// exactly as before. `claimed_agent_id` may differ from `id`; that
+	// difference IS the information, and it is displayed rather than acted on.
+	ClaimedAgentID  string `json:"claimed_agent_id,omitempty"`
+	ClaimedMinterID string `json:"claimed_minter_id,omitempty"`
+	ClaimedRouteV   int    `json:"claimed_route_v,omitempty"`
+
 	// ListenAddr is the listener this relay's own registration declared,
 	// carried on the node so the identity decision can be made
 	// behaviourally for a node built in an earlier pass of the same
@@ -662,6 +674,19 @@ func (s *Server) relayNodeFor(rs *relaySession, existing []TopologyNode) (Topolo
 		}
 		forwarded := true
 		agentNode.Forwarded = &forwarded
+		// P31-22: publish the claim beside the id this server admitted. The
+		// node's ID stays vc.agentID — the server-built value — so a hostile
+		// claim renders as a disagreement an operator can see and changes
+		// nothing about the node's identity.
+		//
+		// routeClaimLocked, not routeClaimOf: this loop already holds
+		// channelsMu.RLock (line 658), and a nested RLock deadlocks once a
+		// writer is queued (route_claim.go states the reasoning).
+		if claim := routeClaimLocked(vc); claim != nil {
+			agentNode.ClaimedAgentID = claim.AgentID
+			agentNode.ClaimedMinterID = claim.MinterID
+			agentNode.ClaimedRouteV = claim.V
+		}
 		if agentRecord, err := s.registry.GetHealth(vc.agentID); err == nil {
 			agentNode.Version = agentRecord.Version
 		}

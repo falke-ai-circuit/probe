@@ -43,6 +43,35 @@ type ControlMessage struct {
 	// server share one struct, one spelling, one hop.
 	RefusalCode   string `json:"code,omitempty"`
 	RefusalReason string `json:"reason,omitempty"`
+	// P31-22: the route this sender BELIEVES this channel carries
+	// (P31-03 §6.2). Additive on the existing channel_open frame — the
+	// 5-byte framing header is untouched, so a peer too old to know the key
+	// ignores it and a peer that never sends one is byte-identical to today.
+	//
+	// It is a CLAIM. Anyone able to open a channel can name any agent in it,
+	// so nothing in this struct may gate admission, a deny decision, routing
+	// or the registry — see the receiver's route_claim.go, which records it
+	// and consents to nothing.
+	Route *RouteClaim `json:"route,omitempty"`
+}
+
+// RouteClaim is the routing header P31-03 §6.2 puts on channel_open. Field
+// names are the design's, not this implementation's invention:
+//
+//	agent_id   the route id the sender believes the channel carries
+//	minter_id  the server the sender believes minted (named) that id
+//	v          header version, so a later shape change is decidable
+//
+// What it is NOT: a cryptographic identity. §6.1 makes agent_id
+// SHA-256(minter_id ‖ pubkey) in the design, and no producer in this unit can
+// compute that — internal/relay holds no K2 material. What a relay CAN honestly
+// declare is the id it composes for a channel it names itself
+// (relay/<relay_id>/<name>, internal/relay/relay.go:70). That is what it
+// writes, and the receiver treats it as a hint of exactly that strength.
+type RouteClaim struct {
+	AgentID  string `json:"agent_id,omitempty"`
+	MinterID string `json:"minter_id,omitempty"`
+	V        int    `json:"v,omitempty"`
 }
 
 // RelayMetadata carries relay topology information to the server.
