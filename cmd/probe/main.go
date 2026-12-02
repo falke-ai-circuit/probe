@@ -72,6 +72,11 @@ func main() {
 	case "guardian":
 		// Internal subcommand: detached-job cleanup executor (P8-04).
 		runGuardian(args)
+	case "k2-bindings":
+		// P31-39: operator diagnosis for agent_k2_bindings.json. A subcommand
+		// here (not a probe-server flag) because this is where the tree's
+		// operator surface lives — see cmd/probe/k2bindings.go's header.
+		runK2Bindings(args)
 	case "--version", "-version", "version":
 		fmt.Printf("PROBE %s\n", appVersion)
 	case "--help", "-h", "help":

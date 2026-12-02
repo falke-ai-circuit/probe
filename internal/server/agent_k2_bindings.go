@@ -111,27 +111,36 @@ func NewAgentK2Bindings() *AgentK2Bindings {
 	return &AgentK2Bindings{byName: make(map[string]agentK2Binding)}
 }
 
-// agentK2BindingsPath resolves the document beside the registry actually in use
-// — the same rule revokedAgentsPath and agentIdentitiesPath apply — so "beside
-// registry.json" is true in production and in a t.TempDir() test without a
-// second path knob.
+// ResolveAgentK2BindingsPath is the ONE path rule for the binding document:
+// PROBE_AGENT_K2_DB wins, otherwise the document sits beside the registry
+// actually in use. Exported for the operator surface (cmd/probe k2-bindings
+// verify), which must resolve the same file WITHOUT constructing a Server —
+// constructing one to ask where a file lives is how a "diagnose" command
+// acquires a boot's side effects.
 //
-// An empty registry path means no store dir was configured: persistence is
+// An empty registry path means no store dir is configured: persistence is
 // DISABLED (path "") rather than pointed at a shared temp file, because a shared
 // temp binding table would be adopted by the next unrelated server that boots.
-// PROBE_AGENT_K2_DB overrides.
-func (s *Server) agentK2BindingsPath() string {
+func ResolveAgentK2BindingsPath(registryPath string) string {
 	if p := strings.TrimSpace(os.Getenv("PROBE_AGENT_K2_DB")); p != "" {
 		return p
 	}
+	if registryPath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(registryPath), "agent_k2_bindings.json")
+}
+
+// agentK2BindingsPath resolves the document beside the registry actually in use
+// — the same rule revokedAgentsPath and agentIdentitiesPath apply — so "beside
+// registry.json" is true in production and in a t.TempDir() test without a
+// second path knob. The rule itself lives in ResolveAgentK2BindingsPath.
+func (s *Server) agentK2BindingsPath() string {
 	reg := ""
 	if s.registry != nil {
 		reg = s.registry.savePath
 	}
-	if reg == "" {
-		return ""
-	}
-	return filepath.Join(filepath.Dir(reg), "agent_k2_bindings.json")
+	return ResolveAgentK2BindingsPath(reg)
 }
 
 // AgentK2BindingsPath reports where bindings persist, for logs and for the
@@ -182,42 +191,29 @@ func (kb *AgentK2Bindings) loadFrom(path string) error {
 		kb.byName = make(map[string]agentK2Binding)
 	}
 
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			log.Printf("[k2-enroll] no K2 binding document at %s yet: starting empty", path)
-			return nil
-		}
-		return kb.compromiseLocked(fmt.Errorf("agent k2 bindings %s: unreadable: %w", path, err))
+	// P31-39: the read/parse/validate work lives in auditAgentK2Bindings
+	// (agent_k2_verify.go) so the operator's `probe k2-bindings verify` and this
+	// loader enforce ONE rule set. The audit adopts nothing; it hands back an
+	// Adoptable map ONLY when every entry validated, which is exactly the
+	// all-or-nothing posture P31-38 bought — now also the posture of the
+	// diagnostic that reads it.
+	a := auditAgentK2Bindings(path)
+	if !a.Exists && a.DocErr == nil {
+		log.Printf("[k2-enroll] no K2 binding document at %s yet: starting empty", path)
+		return nil
 	}
-
-	var doc agentK2BindingsDoc
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return kb.compromiseLocked(fmt.Errorf("agent k2 bindings %s: malformed document: %w", path, err))
+	if a.DocErr != nil {
+		return kb.compromiseLocked(a.DocErr)
 	}
-	if doc.Version > agentK2BindingsDocVersion {
-		// A newer writer's document may carry bindings this build cannot read.
-		// Refusing beats loading a subset and believing it complete.
-		return kb.compromiseLocked(fmt.Errorf("agent k2 bindings %s: document version %d, this build reads %d",
-			path, doc.Version, agentK2BindingsDocVersion))
-	}
-	loaded := make(map[string]agentK2Binding, len(doc.Bindings))
-	for name, b := range doc.Bindings {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		pub, derr := decodeK2Pub(b.PubB64)
-		if derr != nil || len(pub) != ed25519.PublicKeySize {
-			// A binding we cannot decode is not a binding we can pin with, and
-			// dropping it silently would make the next enrolment rotate a key
-			// some operator may already have published.
-			return kb.compromiseLocked(fmt.Errorf("agent k2 bindings %s: agent %q holds an unusable pub_b64: %v", path, name, derr))
-		}
-		loaded[name] = b
+	if bad := a.firstBad(); bad != nil {
+		// A binding we cannot decode is not a binding we can pin with, and
+		// dropping it silently would make the next enrolment rotate a key some
+		// operator may already have published.
+		return kb.compromiseLocked(fmt.Errorf("agent k2 bindings %s: agent %q holds an unusable pub_b64: %v",
+			path, bad.Name, bad.Err))
 	}
 	// Only now, with every entry validated, does the store adopt anything.
-	kb.byName = loaded
+	kb.byName = a.Adoptable
 	log.Printf("[k2-enroll] loaded %d enrolled K2 binding(s) from %s", len(kb.byName), path)
 	return nil
 }
