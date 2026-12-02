@@ -81,6 +81,40 @@ func p3114Str(t *testing.T, sec map[string]interface{}, key string) string {
 	return s
 }
 
+// p3114Quiesce drains the live transports and gives the unregister path one
+// settle pass, so the store directory is not removed while an arrival goroutine
+// is still persisting registry.json.
+//
+// Why this exists, measured: with a bare `defer cleanup()`, two raw sockets and
+// the http test server closing in one defer chain, the teardown raced the
+// arrival goroutine's unregister — `testing.go: TempDir RemoveAll cleanup:
+// unlinkat <dir>: directory not empty`, which presents as an intermittent red
+// cell (1 of 3 full-package runs, 2 of 10 repeated) whose product behaviour was
+// CORRECT. This is the same failure P31-13 fixed at the source with
+// p3113Quiesce; a flake in teardown is indistinguishable from a flake in the
+// pin gate to everyone who reads the suite later.
+func p3114Quiesce(t *testing.T, srv *Server, conns ...*websocket.Conn) {
+	t.Helper()
+	for _, c := range conns {
+		if c != nil {
+			c.Close()
+		}
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.RLock()
+		live := len(srv.conns)
+		srv.mu.RUnlock()
+		if live == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// One settle pass: the unregister path persists the registry just after it
+	// drops the connection, and that write must land before the directory goes.
+	time.Sleep(30 * time.Millisecond)
+}
+
 // ---------------------------------------------------------------------------
 // step 1 (B2) — the postures are the live ones
 // ---------------------------------------------------------------------------
@@ -324,7 +358,14 @@ func TestP3114A_ReportedCountsMatchTheCellsOwnObservation(t *testing.T) {
 func TestP3114A_PinSourceIsAdoptionNotFirstContact(t *testing.T) {
 	dir := t.TempDir()
 	srv, ts, cleanup := p3113Server(t, dir)
-	defer cleanup()
+	var conn, bareConn *websocket.Conn
+	// Teardown order is the fix, not housekeeping: close both sockets, wait for
+	// the arrival goroutines to finish persisting, and only THEN remove the
+	// store directory. See p3114Quiesce's comment for the measured failure.
+	defer func() {
+		p3114Quiesce(t, srv, conn, bareConn)
+		cleanup()
+	}()
 	if err := srv.SetAgentSec(AgentSecDual); err != nil {
 		t.Fatalf("SetAgentSec(dual): %v", err)
 	}
@@ -346,11 +387,22 @@ func TestP3114A_PinSourceIsAdoptionNotFirstContact(t *testing.T) {
 	}
 
 	// First sealed dial: the pin is ADOPTED from the enrolment record.
-	conn := p3110Dial(t, ts)
-	defer conn.Close()
+	conn = p3110Dial(t, ts)
 	p3110Handshake(t, conn, peer, peer.ident)
 	p3110SendInfo(t, conn, name)
 	p2104Wait(t, "the sealed registration", func() bool { return p2104RegistryHas(srv, name) })
+
+	// Wait for the state the cell asserts, not merely for the registry row.
+	//
+	// MEASURED RACE (not a product defect, and the same one P31-13's own cell
+	// documents): server_ws.go registers the agent id before it publishes the
+	// transport, so a single read taken the instant the row appears samples the
+	// window between those two writes. This cell was observed red 1 of 3 times
+	// under full-package load and green 10/10 in isolation on exactly that read.
+	// The honest cell waits for the terminal state with a bound, then asserts.
+	p2104Wait(t, "the adopted pin to be reported", func() bool {
+		return srv.AgentPinSource(name) == PinSourceEnrolled
+	})
 
 	if got := srv.AgentPinSource(name); got != PinSourceEnrolled {
 		t.Fatalf("after adoption, pin_source = %q, want %q — the row cannot tell an enrolled pin from an operator one", got, PinSourceEnrolled)
@@ -377,8 +429,7 @@ func TestP3114A_PinSourceIsAdoptionNotFirstContact(t *testing.T) {
 	// The third arm: a live agent with neither pin nor binding reports `none` —
 	// an unpinned row must be FINDABLE, which is why the field has no omitempty.
 	const bare = "p3114-pinsource-none"
-	bareConn := p3110Dial(t, ts)
-	defer bareConn.Close()
+	bareConn = p3110Dial(t, ts)
 	p3110SendInfo(t, bareConn, bare)
 	p2104Wait(t, "the bare registration", func() bool { return p2104RegistryHas(srv, bare) })
 	if row := p3110AgentRow(t, srv, bare); row == nil {
