@@ -703,8 +703,18 @@ func TestP3105_GATE_NotYetArmed(t *testing.T) {
 	root := p3105RepoRoot(t)
 	p3105LogCommit(t, root)
 
-	// (a) No sec-negotiation flag exists yet. "--agent-sec", "--uplink-sec",
-	// "--route-verify" are the three switches P31-06/-07/-09 introduce.
+	// (a) No CRYPTO NEGOTIATION flag exists yet. "--agent-sec" and
+	// "--uplink-sec" are the switches P31-06/-09 introduce, and both are still
+	// absent at this HEAD.
+	//
+	// P31-23 narrowed this census by one entry. The original list also held
+	// "--route-verify", on the reading that P31-07 had not shipped. P31-23 IS
+	// P31-07's enforcement half and the design assigns it that flag by name
+	// (P31-03 §10, P31-07 row: `--route-verify=off|enforce`), so the census now
+	// ASSERTS that flag exists instead of forbidding it (see (a2)). Removing a
+	// needle and asserting the opposite is the honest form: the gate says
+	// "route verification landed, crypto negotiation did not", which is the
+	// true state of the tree and still fails if anyone arms P31-06 early.
 	//
 	// The census looks for FLAG REGISTRATION (`flag.String("agent-sec"`,
 	// `flag.Bool("route-verify"`), not for the bare strings: this file names
@@ -721,7 +731,7 @@ func TestP3105_GATE_NotYetArmed(t *testing.T) {
 			if rerr != nil {
 				return nil
 			}
-			for _, needle := range []string{"agent-sec", "uplink-sec", "route-verify"} {
+			for _, needle := range []string{"agent-sec", "uplink-sec"} {
 				for _, reg := range []string{`flag.String("` + needle, `flag.Bool("` + needle,
 					`flag.Int("` + needle, `flag.Duration("` + needle} {
 					if strings.Contains(string(b), reg) {
@@ -734,8 +744,30 @@ func TestP3105_GATE_NotYetArmed(t *testing.T) {
 		})
 	}
 	if len(flagged) > 0 {
-		t.Fatalf("a sec-negotiation flag is already present: %v — P31-05's table claims these "+
-			"are armed by later units; either the arming unit shipped or the table is stale", flagged)
+		t.Fatalf("a sec-negotiation flag is already present: %v — P31-05's table claims these are armed by later units; either the arming unit shipped or the table is stale", flagged)
+	}
+
+	// (a2) P31-23's flag IS present, and it is a POSTURE string — a bool could
+	// not express off|warn|enforce. This is the positive half of the narrowed
+	// census: the gate now pins WHERE route verification lives.
+	routeVerifyFound := false
+	for _, rel := range []string{
+		filepath.Join("cmd", "probe-server", "main.go"),
+		filepath.Join("internal", "server", "route_verify.go"),
+	} {
+		b, rerr := os.ReadFile(filepath.Join(root, rel))
+		if rerr != nil {
+			continue
+		}
+		if strings.Contains(string(b), `flag.String("route-verify"`) {
+			routeVerifyFound = true
+		}
+		if strings.Contains(string(b), `flag.Bool("route-verify"`) {
+			t.Fatalf("%s registers --route-verify as a bool — it cannot express off|warn|enforce", rel)
+		}
+	}
+	if !routeVerifyFound {
+		t.Fatalf("--route-verify (P31-23) is not registered in cmd/probe-server — the arming unit has moved or been removed; update this gate with its owner")
 	}
 
 	// (b) The server package does not import crypto/hkdf: no X25519/HKDF code

@@ -44,6 +44,11 @@ type ServerOptions struct {
 	VTAPIKey        string
 	Version         string
 	E2EEnabled      bool // Step 13: end-to-end encryption
+	// RouteVerify is P31-23's posture (off|warn|enforce). Empty keeps the
+	// server default — off — so a config written before this key existed is
+	// byte-identical in behaviour, which is the same zero-value rule the E2E
+	// key follows (inverted: here empty is the OFF default).
+	RouteVerify string
 }
 
 // NewServerMode creates a new server mode with the given options.
@@ -79,6 +84,11 @@ func (s *ServerMode) Start() error {
 
 	s.srv.SetTokenTTL(s.opts.TokenTTL)
 	s.srv.SetVersion(s.opts.Version)
+	// P31-23: a bad posture in a supervisor config must fail this mode, not
+	// start a server that silently runs the wrong posture.
+	if err := s.srv.SetRouteVerify(s.opts.RouteVerify); err != nil {
+		return err
+	}
 
 	// Step 13 / P19-01 §11.4: E2E defaults ON — ServerOptions.E2EEnabled is
 	// set by every production entrypoint; a zero-value literal (tests) keeps

@@ -53,6 +53,11 @@ func main() {
 	relayAllowlist := flag.String("relay-allowlist", "", "comma-separated relay identities admitted to forward downstream clients: id, id:token_fp8, or *:token_fp8. Omitted = allow all; given empty = deny all.")
 	forwardAll := flag.Bool("forward-all", false, "server-wide relay_all default: every untagged client of this server is forwarded upstream (explicit per-agent 'local' rows always win). Default: untagged clients stay local.")
 	relayIdentityPath := flag.String("relay-identity-db", "", "relay identity records file (fingerprints only; default: PROBE_RELAY_IDENTITY_DB env or /tmp/probe-relay-identities.json)")
+	// P31-23: the design's own flag name and vocabulary (P31-03 §10, P31-07
+	// row: --route-verify=off|enforce), with `warn` added as the dual rung.
+	// Default is off and MUST stay off in the release that introduces the
+	// mechanism: enforcement flips a release later (§10 R3).
+	routeVerify := flag.String("route-verify", "", "relay route-claim verification posture: off (default) | warn | enforce. off = record the claim, compare nothing; warn = compare, record the named code, still admit; enforce = refuse a mismatching channel with AGENT_ROUTE_ID_MISMATCH (default: PROBE_ROUTE_VERIFY env, else off)")
 	vtAPIKey := flag.String("vt-api-key", "", "VirusTotal API key for auto-scan after build and manual scan API (default: PROBE_VT_API_KEY env)")
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
@@ -139,6 +144,9 @@ func main() {
 	if *relayStatus == "" {
 		*relayStatus = os.Getenv("PROBE_RELAY_STATUS")
 	}
+	if *routeVerify == "" {
+		*routeVerify = os.Getenv("PROBE_ROUTE_VERIFY")
+	}
 	if *advertisedAddr == "" {
 		*advertisedAddr = os.Getenv("PROBE_ADVERTISED_ADDR")
 	}
@@ -197,6 +205,13 @@ func main() {
 	// the server, so /api/v1/health served "server_version":"" on this
 	// binary while `probe serve` reported correctly. One line, same source.
 	srv.SetVersion(appVersion)
+	// P31-23: validated in internal/server so both entrypoints share one rule;
+	// an unknown posture is a boot error, never a silent fallback to off.
+	if err := srv.SetRouteVerify(*routeVerify); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n\n", err)
+		flag.Usage()
+		os.Exit(1)
+	}
 	srv.SetUplinkRelayStatus(*relayStatus)
 	srv.SetAdvertisedAddr(*advertisedAddr)
 	// P22-02 §7.2: one naming rule. The bind address is never a name.

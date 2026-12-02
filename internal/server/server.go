@@ -140,6 +140,12 @@ type Server struct {
 	// arrival, so neither layer can boot over an incomplete identity map.
 	identitiesLoadErr error
 
+	// P31-23: the route-verification posture (off|warn|enforce). Atomic
+	// because an operator-visible switch must not race the relay read loop
+	// that reads it at admission. Zero value is off — a Server built without
+	// SetRouteVerify behaves exactly as it did before this unit.
+	routeVerify atomic.Int32
+
 	// Agent builder: cross-compiles agent binaries with embedded config.
 	builder *BuilderManager
 

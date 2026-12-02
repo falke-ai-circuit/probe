@@ -143,6 +143,15 @@ type TopologyNode struct {
 	ClaimedMinterID string `json:"claimed_minter_id,omitempty"`
 	ClaimedRouteV   int    `json:"claimed_route_v,omitempty"`
 
+	// P31-23: what the configured posture made of that claim. Emitted ONLY
+	// when a posture other than `off` actually compared it, so the default
+	// deployment's node is byte-identical to P31-22's. A verified node with no
+	// mismatch key is a claim that agreed; `claimed_route_mismatch` carries the
+	// named code (AGENT_ROUTE_ID_MISMATCH) when it did not — and under `warn`
+	// the node is still a child, which is the whole point of the posture.
+	ClaimedRouteVerified bool   `json:"claimed_route_verified,omitempty"`
+	ClaimedRouteMismatch string `json:"claimed_route_mismatch,omitempty"`
+
 	// ListenAddr is the listener this relay's own registration declared,
 	// carried on the node so the identity decision can be made
 	// behaviourally for a node built in an earlier pass of the same
@@ -686,6 +695,15 @@ func (s *Server) relayNodeFor(rs *relaySession, existing []TopologyNode) (Topolo
 			agentNode.ClaimedAgentID = claim.AgentID
 			agentNode.ClaimedMinterID = claim.MinterID
 			agentNode.ClaimedRouteV = claim.V
+			// P31-23: publish the comparison only when one ran. Reading these
+			// fields decides nothing (they are written by applyRouteVerify,
+			// before admission, from values this server built) — they exist so
+			// an operator can see, under `warn`, which children a later
+			// `enforce` release would refuse.
+			if claim.Verified {
+				agentNode.ClaimedRouteVerified = true
+				agentNode.ClaimedRouteMismatch = claim.Mismatch
+			}
 		}
 		if agentRecord, err := s.registry.GetHealth(vc.agentID); err == nil {
 			agentNode.Version = agentRecord.Version

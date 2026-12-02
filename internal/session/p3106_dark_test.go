@@ -90,10 +90,20 @@ func TestP3106NoNegotiationFlagRegistered(t *testing.T) {
 		if err != nil {
 			continue // entrypoint absent is not this test's business
 		}
+		// P31-06's guard: the CRYPTO NEGOTIATION flags (--agent-sec,
+		// --uplink-sec) are P31-06/P31-09's arming and must stay unregistered
+		// while this library is dark. Unchanged.
+		//
+		// P31-23 narrowed the list by ONE entry. --route-verify was listed here
+		// because P31-07 had not shipped; P31-23 IS P31-07's enforcement half
+		// and the design assigns it that flag by name (P31-03 §10, P31-07 row).
+		// Removing the needle is not the proof — the second loop asserts the
+		// flag exists and is the route posture, so the guard now says "route
+		// verification landed HERE" instead of "nowhere yet". The crypto family
+		// above stays forbidden, which is what P31-06's darkness depends on.
 		for _, needle := range []string{
 			`flag.String("agent-sec"`, `flag.Bool("agent-sec"`,
 			`flag.String("uplink-sec"`, `flag.Bool("uplink-sec"`,
-			`flag.String("route-verify"`, `flag.Bool("route-verify"`,
 		} {
 			if strings.Contains(string(body), needle) {
 				hits = append(hits, rel+": "+needle)
@@ -101,6 +111,20 @@ func TestP3106NoNegotiationFlagRegistered(t *testing.T) {
 		}
 	}
 	if len(hits) > 0 {
-		t.Fatalf("a sec-negotiation flag was registered in this unit: %v — that is P31-07/P31-09's arming, not P31-06's", hits)
+		t.Fatalf("a sec-negotiation flag was registered in this unit: %v — that is P31-06/P31-09's arming", hits)
+	}
+
+	// The narrowed needle is replaced by a positive assertion: P31-23 owns
+	// --route-verify, and it must be a POSTURE string (off|warn|enforce), never
+	// a bare bool that cannot express `warn`.
+	serverMain, err := os.ReadFile(filepath.Join(root, "cmd", "probe-server", "main.go"))
+	if err != nil {
+		t.Fatalf("read cmd/probe-server/main.go: %v", err)
+	}
+	if !strings.Contains(string(serverMain), `flag.String("route-verify"`) {
+		t.Fatalf("--route-verify (P31-23) is not registered — this guard now expects it here; if the flag moved, update this cell with the owning unit")
+	}
+	if strings.Contains(string(serverMain), `flag.Bool("route-verify"`) {
+		t.Fatalf("--route-verify is a bool: it cannot express off|warn|enforce")
 	}
 }

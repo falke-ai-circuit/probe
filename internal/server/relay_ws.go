@@ -581,6 +581,21 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					}
 					// Prefix with relay path for topology visibility
 					agentID = fmt.Sprintf("relay/%s/%s", session.relayID, agentID)
+					// P31-23: the claim P31-22 recorded is COMPARED here against
+					// the id this server just built, under the operator's
+					// posture (route_verify.go). Placed after the deny question
+					// — a revoked client is still refused by its own name under
+					// every posture — and BEFORE admitInbound, so a refused
+					// channel costs no admission slot, mints no identity, writes
+					// no route and installs no conn: it is answered by name and
+					// never becomes live. Under the shipped default (off) this
+					// returns without reading the claim at all.
+					if ferr := s.applyRouteVerify(session, chanID, vc, agentID); ferr != nil {
+						s.refuseRelayChannel(session, chanID, ferr)
+						log.Printf("[server] relayed agent %s REFUSED: %s (route verify=%s, link %s channel %d)",
+							agentID, RefusalAgentRouteIDMismatch, s.RouteVerifyPosture(), session.relayID, chanID)
+						continue
+					}
 					// P31-F3 + P31-32: the deny list is an identity check and
 					// identity does not depend on the transport. It holds BARE
 					// names while this id is `relay/<link>/<name>`, so the

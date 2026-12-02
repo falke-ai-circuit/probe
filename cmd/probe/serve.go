@@ -45,6 +45,9 @@ func runServe(args []string) {
 	adminPassword := fs.String("admin-password", "", "password for the default admin operator created on startup if no operators exist")
 	operatorPath := fs.String("operator-db", "", "operator database file path (default: PROBE_OPERATOR_DB env or /tmp/probe-operators.json)")
 	relayStatus := fs.String("relay-status", "", "loopback address (host:port) of the relay serving this server's uplink; enables the uplink edge in /api/v1/topology (default: PROBE_RELAY_STATUS env). Empty = no uplink configured.")
+	// P31-23: same flag, same vocabulary, same default (off) as probe-server.
+	// Two entrypoints, one rule (the validation lives in internal/server).
+	routeVerify := fs.String("route-verify", "", "relay route-claim verification posture: off (default) | warn | enforce. off = record the claim, compare nothing; warn = compare, record the named code, still admit; enforce = refuse a mismatching channel with AGENT_ROUTE_ID_MISMATCH (default: PROBE_ROUTE_VERIFY env, else off)")
 	advertisedAddr := fs.String("advertised-addr", "", "address peers should dial for this server, pushed in peer_hello (default: PROBE_ADVERTISED_ADDR env, else host name + listen port)")
 	// P21-07: the installed relay allowlist. Omitted = allow all; given but
 	// empty = deny all; given with entries = admit exactly those ids/fps.
@@ -125,6 +128,9 @@ func runServe(args []string) {
 	if *relayStatus == "" {
 		*relayStatus = os.Getenv("PROBE_RELAY_STATUS")
 	}
+	if *routeVerify == "" {
+		*routeVerify = os.Getenv("PROBE_ROUTE_VERIFY")
+	}
 	if *advertisedAddr == "" {
 		*advertisedAddr = os.Getenv("PROBE_ADVERTISED_ADDR")
 	}
@@ -187,6 +193,11 @@ func runServe(args []string) {
 		log.Fatalf("e2e enabled but key construction failed: %v (set a token or pass --e2e=false)", err)
 	}
 	srv.SetVersion(appVersion)
+	// P31-23: validated in internal/server; an unknown posture is a boot error.
+	if err := srv.SetRouteVerify(*routeVerify); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
 	srv.SetUplinkRelayStatus(*relayStatus)
 	srv.SetAdvertisedAddr(*advertisedAddr)
 	// P31-07 (F6): this entrypoint served "server-<hostname>" as its peer id

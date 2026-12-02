@@ -16,12 +16,20 @@ package server
 //	logs      one line at admission naming both the claim and the admitted id
 //	and then  CONSENTS TO NOTHING
 //
-// Every identity decision on the relay path still runs on values the server
-// built or checked itself: agentID/agent_name_shape (P31-32),
-// agentDenyForChannel → denyDecision (P31-09/P31-F3), admitInbound,
-// forwardPolicyFor, the mint registry, registry.Register. None of them reads a
-// field this file writes. TestP3122_HostileClaimChangesNoOutcome is the cell
-// that fails the moment one of them does.
+// P31-23 changed the last line of that list. The claim is now COMPARED against
+// the id the server built, but only under a posture the operator sets:
+//
+//	--route-verify=off      (DEFAULT, this file's behaviour as written above)
+//	--route-verify=warn     comparison runs, the named code is recorded and
+//	                        logged, the channel is still admitted
+//	--route-verify=enforce  a mismatch REFUSES the channel with
+//	                        AGENT_ROUTE_ID_MISMATCH
+//
+// See route_verify.go. Nothing here reads the verdict: applyRouteVerify runs
+// BEFORE admission and can only refuse — it cannot admit, name, route or mint.
+// Under the shipped default the comparison does not run at all, so every
+// statement above about the claim being an input to nothing still holds, and
+// TestP3122_HostileClaimChangesNoOutcome is the cell that keeps it true.
 //
 // Ordering (accepted risk, stated rather than discovered): channel_open is read
 // on the session's main read loop (relay_ws.go:426), which is only reachable
@@ -57,6 +65,14 @@ type recordedRouteClaim struct {
 	AgentID  string
 	MinterID string
 	V        int
+
+	// P31-23: the comparison's outcome, written only when a posture other than
+	// `off` actually ran it. Verified=false with a non-nil claim is the honest
+	// "recorded, not compared" — the state every default deployment is in.
+	Verified       bool
+	Posture        string // off|warn|enforce, the posture that produced this
+	Mismatch       string // "" when verified and matched; else AGENT_ROUTE_ID_MISMATCH
+	MismatchReason string // the named disagreement, in words, for the operator
 }
 
 // recordRouteClaim stores a claim on the channel it opened. A nil claim (the
