@@ -150,6 +150,46 @@ func p3113AgentDual(t *testing.T, ts *httptest.Server, stateDir, name, serverPin
 	})
 }
 
+// p3113Quiesce stops the agent and WAITS for the server to see it go before the
+// test tears down the store directory.
+//
+// Why this exists, measured: with a bare t.Cleanup(a.Stop) the defer order put
+// the httptest server's Close and the registry Stop AHEAD of the agent's Stop, so
+// the arrival goroutine was still unregistering (and persisting registry.json)
+// while t.TempDir() was removing the directory — "unlinkat …: directory not
+// empty", an intermittently red cell whose product behaviour was correct. A
+// flake in the teardown is indistinguishable from a flake in the pin gate to
+// everyone who reads the suite later, so it is fixed at the source.
+func p3113Quiesce(t *testing.T, srv *Server, a *agent.Agent) {
+	t.Helper()
+	a.Stop()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.RLock()
+		live := len(srv.conns)
+		srv.mu.RUnlock()
+		if live == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// One settle pass: the unregister path persists the registry just after it
+	// drops the connection, and that write must land before the directory goes.
+	time.Sleep(30 * time.Millisecond)
+}
+
+// p3113ServerDual is p3113Server with the sealing posture armed, which is the
+// prerequisite of every cell that dials a real agent.
+func p3113ServerDual(t *testing.T, dir string) (*Server, *httptest.Server, func()) {
+	t.Helper()
+	srv, ts, cleanup := p3113Server(t, dir)
+	if err := srv.SetAgentSec(AgentSecDual); err != nil {
+		cleanup()
+		t.Fatalf("SetAgentSec(dual): %v", err)
+	}
+	return srv, ts, cleanup
+}
+
 // p3113ServerK1 is the K1 the server will sign sec_sealed with, read from the
 // same call the handshake makes.
 func p3113ServerK1(t *testing.T, srv *Server) session.Identity {
@@ -213,8 +253,23 @@ func TestP3113_EnrolledK2IsPinnedBeforeFirstDial(t *testing.T) {
 
 	// FIRST SEALED DIAL. No SetAgentSecPin anywhere in this test.
 	go func() { _ = a.Run() }()
-	t.Cleanup(a.Stop)
+	t.Cleanup(func() { p3113Quiesce(t, srv, a) })
 	p2104Wait(t, "the sealed registration", func() bool { return p2104RegistryHas(srv, name) })
+
+	// Wait for the state the cell asserts, not merely for the registry row.
+	//
+	// MEASURED RACE (not a product defect): server_ws.go registers the agent id
+	// (:489) BEFORE it publishes the transport (:492/:524), and AgentSecState
+	// answers "sealed" only when BOTH the negotiated record and a live conn
+	// exist — by design, so a record whose socket died can never promote a row.
+	// Reading the label the instant the registry row appears therefore samples
+	// the window between those two writes and reports plaintext for a session
+	// that WAS sealed (the log for the failing run shows "sealed session
+	// negotiated" and "agent connected"). The honest cell waits for the terminal
+	// state with a bound, then asserts it.
+	p2104Wait(t, "the server to record sec_state=sealed", func() bool {
+		return srv.AgentSecState(name) == AgentSecStateSealed
+	})
 
 	if got := srv.AgentSecState(name); got != AgentSecStateSealed {
 		t.Fatalf("server sec_state = %q after enrolling and dialling, want %q — the enrolled K2 was not adopted as the pin, so the first dial was refused", got, AgentSecStateSealed)
@@ -383,7 +438,7 @@ func TestP3113_LegacyAgentStillEnrolls(t *testing.T) {
 		BackoffMax: 60 * time.Millisecond,
 	})
 	go func() { _ = legacy.Run() }()
-	t.Cleanup(legacy.Stop)
+	t.Cleanup(func() { p3113Quiesce(t, srv, legacy) })
 	p2104Wait(t, "the legacy registration", func() bool { return p2104RegistryHas(srv, name) })
 	if got := srv.AgentSecState(name); got != AgentSecStatePlaintext {
 		t.Fatalf("legacy agent sec_state = %q, want %q", got, AgentSecStatePlaintext)
@@ -548,7 +603,7 @@ func TestP3113_NoEnrollmentRecordStillRefusesNoPin(t *testing.T) {
 	}
 	// No EnrollK2, no SetAgentSecPin.
 	go func() { _ = a.Run() }()
-	t.Cleanup(a.Stop)
+	t.Cleanup(func() { p3113Quiesce(t, srv, a) })
 	p2104Wait(t, "the plaintext fallback registration", func() bool { return p2104RegistryHas(srv, name) })
 
 	if got := srv.AgentSecState(name); got != AgentSecStatePlaintext {
