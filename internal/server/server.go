@@ -759,6 +759,16 @@ func (s *Server) Start() error {
 		// serve a deny list with a hole in the union.
 		return fmt.Errorf("mint registry load failed, refusing to serve: %w", err)
 	}
+	if err := s.k2LoadErr; err != nil {
+		// P31-38: and the fourth loader, which P31-13 shipped without a
+		// listener check. A compromised binding document no longer feeds the
+		// pin table (loadFrom is all-or-nothing), but serving over it would
+		// still mean the enrolment RECORD is unreadable: every arriving agent
+		// would look like a fresh one, and every enrolment would answer
+		// ENROLL_K2_NOT_PERSISTED against a document the operator cannot see.
+		// Refusing to listen makes the two surfaces agree.
+		return fmt.Errorf("k2 binding load failed, refusing to serve: %w", err)
+	}
 	s.mux = http.NewServeMux()
 	s.registerRoutes()
 
@@ -830,6 +840,12 @@ func (s *Server) StartTLS(certFile, keyFile string) error {
 		// P31-09: no listener and no TLS handshake over an unreadable mint
 		// registry, for the same reason Start refuses.
 		return fmt.Errorf("mint registry load failed, refusing to serve: %w", err)
+	}
+	if err := s.k2LoadErr; err != nil {
+		// P31-38: no listener and no TLS handshake over an unreadable K2
+		// binding document, for the same reason Start refuses — the two
+		// listeners must agree on what makes a server unfit to serve.
+		return fmt.Errorf("k2 binding load failed, refusing to serve: %w", err)
 	}
 	if certFile != "" {
 		s.certFile = certFile

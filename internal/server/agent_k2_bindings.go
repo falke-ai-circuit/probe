@@ -162,6 +162,17 @@ func (s *Server) loadAgentK2Bindings() error {
 
 // loadFrom adopts path, then reads it. Caller is NewServer via
 // loadAgentK2Bindings; exported to no one.
+//
+// ALL-OR-NOTHING (P31-38): the document is decoded into a LOCAL map and adopted
+// only once every entry has validated. The earlier shape inserted each entry into
+// kb.byName as the validation loop visited it, so a document whose Nth entry held
+// an undecodable pub_b64 left entries 1..N-1 loaded AND set loadErr. Whether a
+// prefix survived then depended on Go's map iteration order, which is not a
+// security posture: the pin-adoption path reads the TABLE, not loadErr, so a
+// partially-readable store could still pin an agent while Record was refusing to
+// write to it. Fixing this at the call site (a loadErr check in Lookup) was
+// rejected for the same reason the bug existed — a caller that forgets the check
+// reintroduces it. A failed load now leaves ZERO entries.
 func (kb *AgentK2Bindings) loadFrom(path string) error {
 	kb.mu.Lock()
 	defer kb.mu.Unlock()
@@ -190,6 +201,7 @@ func (kb *AgentK2Bindings) loadFrom(path string) error {
 		return kb.compromiseLocked(fmt.Errorf("agent k2 bindings %s: document version %d, this build reads %d",
 			path, doc.Version, agentK2BindingsDocVersion))
 	}
+	loaded := make(map[string]agentK2Binding, len(doc.Bindings))
 	for name, b := range doc.Bindings {
 		name = strings.TrimSpace(name)
 		if name == "" {
@@ -202,14 +214,23 @@ func (kb *AgentK2Bindings) loadFrom(path string) error {
 			// some operator may already have published.
 			return kb.compromiseLocked(fmt.Errorf("agent k2 bindings %s: agent %q holds an unusable pub_b64: %v", path, name, derr))
 		}
-		kb.byName[name] = b
+		loaded[name] = b
 	}
+	// Only now, with every entry validated, does the store adopt anything.
+	kb.byName = loaded
 	log.Printf("[k2-enroll] loaded %d enrolled K2 binding(s) from %s", len(kb.byName), path)
 	return nil
 }
 
-// compromiseLocked records a load failure and returns it.
+// compromiseLocked records a load failure, drops whatever the table held, and
+// returns the error.
+//
+// Clearing is part of the refusal, not tidiness: the reporting surface
+// (Compromised/loadErr) and the lookup surface (Lookup/FingerprintOf/Len) must
+// agree, or a caller that reads the table instead of the error pins from a
+// document this process has already declared unusable.
 func (kb *AgentK2Bindings) compromiseLocked(err error) error {
+	kb.byName = make(map[string]agentK2Binding)
 	kb.loadErr = err
 	log.Printf("[k2-enroll] REFUSING TO RECORD: %v (K2 binding document unreadable; refusing to serve an incomplete binding table)", err)
 	return err
