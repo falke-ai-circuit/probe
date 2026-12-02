@@ -70,6 +70,33 @@ const (
 	defaultServersWriteFloor = time.Second
 )
 
+// Closed vocabulary for a peer's ADMISSION state (P31-03 §8.2). P31-08 writes
+// these values; nothing in the admission path reads them. Enforcement is OFF:
+// the field is a record of a decision this build still takes by the old rule
+// (the registration passed the allowlist and the credential gate), not an
+// input to a new one.
+const (
+	// peerAdmissionPending is a record nothing has decided about: a peer that
+	// has never completed a registration on this server.
+	peerAdmissionPending = "pending"
+	// peerAdmissionAdmitted is a peer this server has admitted. With
+	// enforcement off every registered peer is admitted — the registration
+	// reached peerRegistered only after relayAllowed and bindRelayIdentity.
+	peerAdmissionAdmitted = "admitted"
+	// peerAdmissionRevoked is reserved for P31-04's revocation half. Nothing
+	// writes it today; the constant exists so the vocabulary is closed and a
+	// reader does not invent a fourth spelling.
+	peerAdmissionRevoked = "revoked"
+
+	// peerDirectionInbound: this server admitted the peer. Every record this
+	// build creates is inbound — the outbound axis lives in default_peers.
+	peerDirectionInbound = "inbound"
+
+	// peerSecStatePlaintext: the link carried no sealed handshake. Honest
+	// today (P31-09 owns the sealed state), never a prediction.
+	peerSecStatePlaintext = "plaintext"
+)
+
 // serverTransport is one observed link for a server: where it accepts agents
 // (kind "listen") or how it reached us (kind "uplink"). The two are never
 // merged — merging them is how a 443 relay gets labelled 7701.
@@ -130,6 +157,17 @@ type serverEntry struct {
 	PeerMeta  *peerMetaRow `json:"peer_meta"`
 	LinkState *string      `json:"link_state"`
 	ConfigRef *configRef   `json:"config_ref"`
+
+	// ---- P31-08 admission state model, OBSERVABLE ONLY ----
+	// These four are PEER fields and are omitted on the local row (which is not
+	// a peer and has no admission decision). Reading them changes nothing: no
+	// handler, no registration path, no middleware consults them. They exist so
+	// P31-04's enforcement has a surface to flip and an operator can see what
+	// the server currently believes before it is allowed to act on it.
+	PeerID    string `json:"peer_id,omitempty"`
+	LinkID    string `json:"link_id,omitempty"`
+	Admission string `json:"admission,omitempty"` // pending | admitted | revoked
+	SecState  string `json:"sec_state,omitempty"` // plaintext (sealed is P31-09)
 }
 
 // peerMetaRow is one peer's relay_register metadata as the row carries it.
@@ -199,6 +237,25 @@ type preAuthIdentity struct {
 
 // peerRecord is the persisted record of one peer. It survives the session:
 // that is the difference between "down" and "never existed".
+//
+// P31-08 (F6 clause 3) — THE RECORD IS KEYED ON THE ADMITTED from_id, NOT ON
+// THE LINK. Before this unit the map key was session.relayID, which is the
+// link a registration arrived on (a client-supplied value, and on this tree
+// usually the peer's own id only because internal/relay happens to send the
+// same string in both fields). Those are two different things:
+//
+//	PeerID   the id the peer declared as ITSELF (the wire's from_id, carried
+//	         in relay metadata ServerID since P30-01). This is the identity a
+//	         pin is stored against, the identity default_peers is keyed on,
+//	         and the identity that survives a new link.
+//	LinkID   the relay link the last registration arrived on. Kept because an
+//	         operator debugging a link reads it, and because the proxy refuses
+//	         and teardowns are all link-scoped. It is NOT the record key.
+//
+// The consequences are the two cells this unit adds: a peer that reconnects on
+// a NEW link keeps ONE record (TestP3108_ReconnectOnNewLinkKeepsOneRecord),
+// and two different declared peers that reuse one link id keep their own
+// records instead of overwriting each other (TestP3108_TwoPeersOnOneLinkBothSurvive).
 type peerRecord struct {
 	ID             string            `json:"id"`
 	Name           string            `json:"name"`
@@ -212,6 +269,27 @@ type peerRecord struct {
 	LastTransports []serverTransport `json:"last_transports"`
 	TokenFP        *string           `json:"token_fp"`
 	TokenFPScope   string            `json:"token_fp_scope"`
+
+	// ---- P31-08 identity split (F6 clause 3) ----
+	// PeerID repeats the map key. It is not redundant: it makes "the peer that
+	// was admitted" a NAMED field on the record, so nothing downstream has to
+	// infer identity from the map key again (which is exactly how the link id
+	// became the de-facto identity).
+	PeerID string `json:"peer_id,omitempty"`
+	// LinkID is the relay link the most recent registration arrived on.
+	LinkID string `json:"link_id,omitempty"`
+
+	// ---- P31-08 admission state model (P31-03 §8.2), ENFORCEMENT OFF ----
+	// Admission is a RECORD of the decision this build still takes by the pre-
+	// P31-04 rule, never an input to one. Nothing in the registration path
+	// reads it; TestP3108_AdmissionFieldIsNotAnInput proves that by revoking a
+	// record on disk and watching the same peer register normally.
+	Admission  string `json:"admission,omitempty"`  // pending | admitted | revoked
+	Direction  string `json:"direction,omitempty"`  // inbound | outbound | both
+	AdmittedAt string `json:"admitted_at,omitempty"`
+	// SecState names what the link actually carried, never what it is expected
+	// to carry: "plaintext" until P31-09's sealed handshake exists.
+	SecState string `json:"sec_state,omitempty"`
 }
 
 // serversDoc is the on-disk document (§6.4). No secrets: fingerprints only.
@@ -364,6 +442,22 @@ func (s *Server) LocalServerID() string {
 // serversPath resolves the document beside the registry actually in use, so
 // "beside registry.json" is true in production and in t.TempDir() tests
 // without a second path knob.
+//
+// P31-08 (F6 clause 4) — THE STORE DIRECTORY IS THE IDENTITY DOMAIN. That is a
+// RULE, not an accident of this function: servers.json holds Local.ID, so two
+// listeners resolving the same file are, by construction, one server with one
+// id. The alternative — minting a second id into the same document — would
+// mean the two processes overwrite each other's Local.ID on every boot, and
+// peers would pin whichever id won the race. Refusing a second listener here is
+// not available: the second listener is a different PROCESS, and no in-process
+// lock can see it; a cross-process refusal would need a lock file this unit is
+// not chartered to add (P31-04's store work owns it).
+//
+// So the rule is stated where a reader meets it and pinned by a cell
+// (TestP3108_TwoListenersOneStoreShareOneIdentity): two listeners that share a
+// store directory ARE one identity. Operators separate them with
+// PROBE_SERVERS_DB (or separate registry directories), which is also what
+// makes two servers on one host distinct — TestP3107_TwoServersOneHostDiffer.
 func (s *Server) serversPath() string {
 	if p := strings.TrimSpace(os.Getenv("PROBE_SERVERS_DB")); p != "" {
 		return p
@@ -673,23 +767,63 @@ func randomHex(n int) string {
 // Peer records
 // ---------------------------------------------------------------------------
 
+// peerIdentityOf resolves the identity a session is a RECORD for.
+//
+// P31-08 (F6 clause 3): the peer record is keyed on the id the peer declared as
+// ITSELF, never on the link the registration arrived on. The declaration is
+// relay metadata ServerID (the wire's from_id, P30-01); a relay too old to send
+// one is known only by its link id, and that fallback is honest rather than a
+// guess — it is exactly the identity this server has always used for such a
+// peer, and it is the only value that exists.
+//
+// Caller contract: session.metadata is written once, before the read loop
+// starts, so this is safe from any goroutine that holds the session.
+func peerIdentityOf(session *relaySession) string {
+	if session == nil {
+		return ""
+	}
+	if session.metadata != nil {
+		if id := strings.TrimSpace(session.metadata.ServerID); id != "" {
+			return id
+		}
+	}
+	return session.relayID
+}
+
 // peerRegistered records a peer as up, immediately and durably. Called after
 // the session is in s.relays. A displaced session (same relay id, new socket)
 // leaves the reason duplicate_id_replaced on the record it replaced.
+//
+// P31-08: the key is peerIdentityOf(session) — the admitted from_id — and the
+// link it arrived on is carried as LinkID. A peer that reconnects on a new
+// link therefore lands on its existing record (FirstSeen is inherited, the
+// record count does not grow), and two different peers reusing one link id no
+// longer overwrite each other.
 func (s *Server) peerRegistered(session *relaySession) {
 	st := s.inventory()
 	st.load()
 
+	pid := peerIdentityOf(session)
 	now := time.Now().UTC().Format(time.RFC3339)
 	rec := &peerRecord{
-		ID:             session.relayID,
-		Name:           session.relayID, // peer_hello.peer.name is P2; until then the id is the honest label
+		ID:             pid,
+		PeerID:         pid,
+		LinkID:         session.relayID,
+		Name:           pid, // peer_hello.peer.name is P2; until then the id is the honest label
 		ListenAddrRaw:  "",
 		StateReason:    stateReasonSocketOpen,
 		LastSeen:       now,
 		TokenFPScope:   "shared", // the shared token identifies no peer (D2)
 		FirstSeen:      now,
 		LastTransports: peerTransports(session, wsStateOpen),
+		// P31-08 state model. Every value below is a DESCRIPTION of what the
+		// pre-P31-04 path just did, not a gate: this function is only reached
+		// after relayAllowed and bindRelayIdentity have already admitted the
+		// registration under today's rule.
+		Admission:  peerAdmissionAdmitted,
+		Direction:  peerDirectionInbound,
+		AdmittedAt: now,
+		SecState:   peerSecStatePlaintext,
 	}
 	if session.metadata != nil {
 		rec.ListenAddrRaw = session.metadata.ListenAddr
@@ -705,19 +839,34 @@ func (s *Server) peerRegistered(session *relaySession) {
 
 	st.mu.Lock()
 	st.loadLocked()
-	if prev, ok := st.doc.Peers[session.relayID]; ok {
+	if prev, ok := st.doc.Peers[pid]; ok {
 		rec.FirstSeen = prev.FirstSeen
 		if rec.TokenFP == nil {
 			rec.TokenFP = prev.TokenFP
 		}
 	}
-	st.doc.Peers[session.relayID] = rec
+	// Upgrade path: a document written before P31-08 keys this peer's record by
+	// its LINK. Adopt that record's history and drop the link-keyed row, so a
+	// peer does not appear twice (once by id, once by link) after an upgrade.
+	// Only a record the old build wrote is eligible: PeerID == "" is what that
+	// build could not set, so a record that HAS a PeerID is not a duplicate of
+	// this one and is left alone.
+	if legacy, ok := st.doc.Peers[session.relayID]; ok && session.relayID != pid && legacy.PeerID == "" {
+		if rec.FirstSeen == now && legacy.FirstSeen != "" {
+			rec.FirstSeen = legacy.FirstSeen
+		}
+		if rec.TokenFP == nil {
+			rec.TokenFP = legacy.TokenFP
+		}
+		delete(st.doc.Peers, session.relayID)
+	}
+	st.doc.Peers[pid] = rec
 	st.evictLocked()
 	st.dirty = true
 	st.writeLocked(true) // a state transition is flushed at once
 	st.mu.Unlock()
 
-	log.Printf("[servers] peer up id=%s listen=%s", session.relayID, rec.ListenAddrRaw)
+	log.Printf("[servers] peer up id=%s link=%s listen=%s", pid, session.relayID, rec.ListenAddrRaw)
 }
 
 // peerLost marks a peer down BEFORE its session is deleted. The record is the
@@ -782,24 +931,68 @@ func (s *Server) peerLost(session *relaySession, reason string) {
 	// The ownership re-check the map delete got, taken where the write is:
 	// holding st.mu means a registration that has already put its session in
 	// s.relays cannot slip between this test and the mutation below.
+	//
+	// P31-08 (F6 clause 3) adds the second question the re-key forces. The
+	// record is now keyed on the admitted peer id, not on the link, so
+	// "I no longer hold this link" is NOT the same as "this peer is gone":
+	//
+	//	link owned by me          -> this is the peer's current link; write.
+	//	link taken over, and the
+	//	same peer id is live on
+	//	another session           -> a newer link carries this peer; leave the
+	//	                             record up (P30-15's protection, preserved
+	//	                             for the same-id redial it was written for).
+	//	link taken over by a
+	//	DIFFERENT peer id         -> this peer is gone and no one else owns its
+	//	                             record; write the down transition on its own
+	//	                             record. Before this branch existed the
+	//	                             record of a displaced peer stayed "up"
+	//	                             forever, because the only test was
+	//	                             link-scoped.
+	//
+	// Every branch runs under st.mu with relayMu taken and released inside it,
+	// the order peerRegistered already uses; nothing takes st.mu while holding
+	// relayMu, so the nesting cannot close a cycle (P15-12).
+	pid := peerIdentityOf(session)
 	s.relayMu.RLock()
 	owned := s.relays[session.relayID] == session
+	sameIdentityLive := false
+	for _, other := range s.relays {
+		if other != session && peerIdentityOf(other) == pid {
+			sameIdentityLive = true
+			break
+		}
+	}
 	s.relayMu.RUnlock()
-	if !owned {
+	if sameIdentityLive {
 		st.mu.Unlock()
-		log.Printf("[servers] peer down id=%s: displaced session's teardown left the live record untouched", session.relayID)
+		log.Printf("[servers] peer down id=%s link=%s: this peer id is live on another session — record left untouched", pid, session.relayID)
 		return
 	}
-	rec := st.doc.Peers[session.relayID]
+	if !owned {
+		log.Printf("[servers] peer down id=%s link=%s: displaced session, peer id not live elsewhere — writing its own down record", pid, session.relayID)
+	}
+
+	rec := st.doc.Peers[pid]
 	if rec == nil {
 		rec = &peerRecord{
-			ID:           session.relayID,
-			Name:         session.relayID,
+			ID:           pid,
+			PeerID:       pid,
+			LinkID:       session.relayID,
+			Name:         pid,
 			FirstSeen:    lastSeen.UTC().Format(time.RFC3339),
 			TokenFPScope: "shared",
+			// A record created by a teardown only (registration wrote none —
+			// a test-built session) still states the admission this server
+			// observed: the session existed, so it was admitted at some point.
+			Admission:  peerAdmissionAdmitted,
+			Direction:  peerDirectionInbound,
+			AdmittedAt: lastSeen.UTC().Format(time.RFC3339),
+			SecState:   peerSecStatePlaintext,
 		}
-		st.doc.Peers[session.relayID] = rec
+		st.doc.Peers[pid] = rec
 	}
+	rec.LinkID = session.relayID
 	rec.StateReason = reason
 	rec.LastSeen = lastSeen.UTC().Format(time.RFC3339)
 	if rec.DownSince == nil {
@@ -812,7 +1005,7 @@ func (s *Server) peerLost(session *relaySession, reason string) {
 	st.writeLocked(true)
 	st.mu.Unlock()
 
-	log.Printf("[servers] peer down id=%s reason=%s last_seen=%s", session.relayID, reason, rec.LastSeen)
+	log.Printf("[servers] peer down id=%s link=%s reason=%s last_seen=%s", pid, session.relayID, reason, rec.LastSeen)
 }
 
 // peerTransports renders a peer's two distinguishable links. The uplink is
@@ -945,14 +1138,32 @@ func (s *Server) handleV1Servers(w http.ResponseWriter, r *http.Request) {
 }
 
 // peerEntries merges the live relay map (up) with persisted down records.
+//
+// P31-08: the merge key on BOTH sides is the admitted peer identity, not the
+// relay link. The live map is still keyed by link (that is what s.relays is),
+// so the sessions are re-keyed here through peerIdentityOf — otherwise a peer
+// that reconnected on a NEW link would render as a live row under its new link
+// AND a down row under its id, which is the same peer shown twice.
+//
+// Two live sessions can now carry one peer id (the old link is displaced but
+// not yet torn down). The newest session wins the row: it is the one the peer
+// is actually reachable on. The choice is deterministic — startedAt is stamped
+// at registration — so two polls inside that window cannot disagree.
 func (s *Server) peerEntries(now time.Time) []serverEntry {
 	st := s.inventory()
 	st.load()
 
 	live := map[string]*relaySession{}
 	s.relayMu.RLock()
-	for id, sess := range s.relays {
-		live[id] = sess
+	for _, sess := range s.relays {
+		pid := peerIdentityOf(sess)
+		if pid == "" {
+			continue
+		}
+		if prev, ok := live[pid]; ok && prev.startedAt > sess.startedAt {
+			continue
+		}
+		live[pid] = sess
 	}
 	s.relayMu.RUnlock()
 
@@ -1084,6 +1295,14 @@ func (s *Server) livePeerEntry(st *serversStore, id string, sess *relaySession, 
 		TokenFPVerified:  false, // the shared token cannot identify a peer (D2)
 		TokenFPScope:     "shared",
 		PeerMeta:         peerMetaFromSession(sess.metadata),
+
+		// P31-08: the row states the identity split and the admission record.
+		// The id is the admitted peer; the link the socket arrived on is named
+		// separately, because on this row they are no longer the same field.
+		PeerID:    id,
+		LinkID:    sess.relayID,
+		Admission: peerAdmissionAdmitted,
+		SecState:  peerSecStatePlaintext,
 	}
 	// §3: an inbound relay that WE did not configure carries no config_ref
 	// (a config_ref here would be a forgery of operator intent); its

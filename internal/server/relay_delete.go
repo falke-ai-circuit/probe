@@ -94,15 +94,30 @@ func (s *Server) deleteRelayRows(relayID string) (policiesRemoved int, found boo
 	// not a poll, and the coalescing floor must not defer the evidence. The
 	// write happens only when the map actually changed — a 404 path must not
 	// rewrite the document.
+	//
+	// P31-08: the map is keyed on the admitted peer id, so the record for a
+	// LINK is found two ways — the id itself (the pre-P31-08 shape, and the
+	// shape of a peer that declares no ServerID and falls back to its link id)
+	// and any record whose LinkID is this link. The second is the ordinary case
+	// now: an operator deletes a relay row by the link they see, and the record
+	// that link produced is keyed by the peer id.
 	st := s.inventory()
 	st.load()
 	st.mu.Lock()
-	_, peerRow := st.doc.Peers[relayID]
-	if peerRow {
-		found = true
-		delete(st.doc.Peers, relayID)
+	doomed := make([]string, 0, 2)
+	if _, ok := st.doc.Peers[relayID]; ok {
+		doomed = append(doomed, relayID)
 	}
-	if peerRow {
+	for id, rec := range st.doc.Peers {
+		if rec != nil && rec.LinkID == relayID && id != relayID {
+			doomed = append(doomed, id)
+		}
+	}
+	if len(doomed) > 0 {
+		found = true
+		for _, id := range doomed {
+			delete(st.doc.Peers, id)
+		}
 		st.dirty = true
 		st.writeLocked(true)
 	}

@@ -965,6 +965,20 @@ func (s *Server) cleanupRelaySession(session *relaySession) {
 		s.relayMu.Unlock()
 	} else {
 		// A newer socket took this id; its record is the truth now.
+		//
+		// P31-08 (F6 clause 3): "a newer socket took this LINK" is only the same
+		// peer when the identities match. With the record keyed on the admitted
+		// id, a link taken over by a DIFFERENT peer would otherwise leave this
+		// session's record saying "up" forever with no socket behind it — the
+		// one regression the re-key can introduce, and this is the line that
+		// closes it. peerLost is still the only writer of a down transition; it
+		// writes here because its ownership test is now identity-scoped.
+		s.relayMu.RLock()
+		cur := s.relays[session.relayID]
+		s.relayMu.RUnlock()
+		if cur == nil || peerIdentityOf(cur) != peerIdentityOf(session) {
+			s.peerLost(session, session.reasonForDown())
+		}
 		log.Printf("[server] relay %s: displaced session closed, inventory record untouched", session.relayID)
 	}
 	session.stop()
