@@ -22,6 +22,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -214,6 +215,21 @@ func TestP3114A_NoSecretInSecBlock(t *testing.T) {
 
 	if leaves != secBlockKeyCount {
 		t.Fatalf("sec block has %d leaves, want exactly %d — the block is CONSTANT SIZE by design (P31-14A §5.2); a per-entity field here is an out-of-spec cardinality increase", leaves, secBlockKeyCount)
+	}
+
+	// §6.2-3, the arm the served-leaf walk CANNOT cover: secCounters is the
+	// writer struct, not a wire type, so a string field added to it would never
+	// appear in the response. The guarantee is structural, so it is checked
+	// structurally — every field is an atomic.Int64 and nothing else. This is
+	// what makes "the counters cannot carry text" a red cell rather than a
+	// convention nobody re-reads.
+	writer := reflect.TypeOf(secCounters{})
+	for i := 0; i < writer.NumField(); i++ {
+		f := writer.Field(i)
+		if f.Type.String() != "atomic.Int64" {
+			t.Fatalf("secCounters.%s has type %s — only atomic.Int64 counters are permitted (§6.2-3); a string field here gives a fingerprint or a refusal reason a place to hide",
+				f.Name, f.Type)
+		}
 	}
 
 	// The three postures are the only free-text strings allowed, and they must
