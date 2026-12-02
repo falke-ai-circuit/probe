@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/url"
 	"strings"
 	"sync"
@@ -105,6 +106,13 @@ type UplinkForwarder struct {
 	links     map[uint32]*uplinkChannel // upstream channel -> local deliver + refusal hook
 	closed    bool
 	onLoss    func() // mirror liveness callback
+	// P31-11: control-frame callback + the deny-list snapshot this link pushes
+	// at registration. onControl is a plain function so the forwarder keeps no
+	// *Server; nil means the caller does not want peer control frames (a
+	// forwarder built in a test literal). denyList is read under mu at
+	// registration, never consulted on the data path.
+	onControl func(payload []byte)
+	denyList  func() ([]string, bool)
 	// P30-20: what this link knows about its own upstream, for the server's
 	// network view. connectedAt and peer are stamped once at registration and
 	// RETAINED when the socket dies — they are the last known facts, which is
@@ -222,6 +230,97 @@ func (f *UplinkForwarder) Close() {
 // server can mark mirrored records stale.
 func (f *UplinkForwarder) SetLossCallback(fn func()) { f.onLoss = fn }
 
+// SetPeerControlHandler registers the callback for control frames arriving on
+// this uplink's channel 0, and the deny-list snapshot this link pushes at
+// registration (P31-11). Both are optional: nil keeps the pre-P31-11 behaviour
+// of ignoring control frames it does not know.
+//
+// The snapshot is a function rather than a slice so the caller's set stays the
+// only copy — a cached list here would be a second deny list, and a second deny
+// list is a second opinion.
+func (f *UplinkForwarder) SetPeerControlHandler(onControl func(payload []byte), denyList func() ([]string, bool)) {
+	f.mu.Lock()
+	f.onControl = onControl
+	f.denyList = denyList
+	f.mu.Unlock()
+}
+
+// denyListSnapshot calls the registered snapshot function, if any. ok=false
+// means this link must NOT sync (no handler, or a local deny list that cannot
+// be read — an unreadable document has no honest snapshot to send).
+func (f *UplinkForwarder) denyListSnapshot() ([]string, bool) {
+	f.mu.Lock()
+	fn := f.denyList
+	f.mu.Unlock()
+	if fn == nil {
+		return nil, false
+	}
+	return fn()
+}
+
+// sendDenyListUpstream pushes the whole deny list on this link, chunked. The
+// downstream path's twin is (*Server).sendDenyListSync; the batching rule and
+// the frame shape are the same, so a receiver needs one reader for both.
+func (f *UplinkForwarder) sendDenyListUpstream(ids []string) {
+	batches := (len(ids) + revocationSyncBatch - 1) / revocationSyncBatch
+	for b := 0; b < batches; b++ {
+		lo := b * revocationSyncBatch
+		hi := lo + revocationSyncBatch
+		if hi > len(ids) {
+			hi = len(ids)
+		}
+		payload, err := json.Marshal(revocationSyncFrame{
+			Type:     frameRevocationSync,
+			V:        revocationFrameVersion,
+			AgentIDs: ids[lo:hi],
+			Batch:    b,
+			Batches:  batches,
+			At:       time.Now().UTC().Format(time.RFC3339),
+		})
+		if err != nil {
+			log.Printf("[revoke] deny-list sync upstream %s: marshal batch %d: %v", f.linkID, b, err)
+			return
+		}
+		if err := f.sendControlRaw(payload); err != nil {
+			log.Printf("[revoke] deny-list sync upstream %s: batch %d/%d not sent: %v", f.linkID, b+1, batches, err)
+			return
+		}
+	}
+	log.Printf("[revoke] deny-list synced upstream %s: %d entr(y/ies) in %d batch(es)", f.linkID, len(ids), batches)
+}
+
+// SendControl writes one control frame to the upstream on channel 0.
+//
+// onControl, when non-nil, is registered first so the peer's answer or its own
+// frames are handled by the caller that asked to send. The write path is the
+// same one channel_open uses (writeMu, makeRelayFrame on channel 0), so this
+// cannot interleave with a data frame.
+func (f *UplinkForwarder) SendControl(payload []byte, onControl func(payload []byte)) error {
+	if onControl != nil {
+		f.mu.Lock()
+		f.onControl = onControl
+		f.mu.Unlock()
+	}
+	return f.sendControlRaw(payload)
+}
+
+// sendControlRaw is the write half; callers hold no lock.
+func (f *UplinkForwarder) sendControlRaw(payload []byte) error {
+	f.mu.Lock()
+	c := f.conn
+	closed := f.closed
+	f.mu.Unlock()
+	if c == nil {
+		if closed {
+			return fmt.Errorf("link %s is closed: no live upstream carries control frames", f.linkID)
+		}
+		return fmt.Errorf("link %s has no live upstream", f.linkID)
+	}
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	return c.WriteMessage(websocket.BinaryMessage, makeRelayFrame(f.magic, 0, payload))
+}
+
 // normalizeUpstreamURL turns a configured address into a dialable ws URL.
 func normalizeUpstreamURL(raw string) string {
 	v := strings.TrimSpace(raw)
@@ -332,8 +431,19 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 	f.upstreamErr = ""
 	f.upstreamConnectedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	f.upstreamPeer = hello
+	onCtrl := f.onControl
 	f.mu.Unlock()
 	go f.dispatch()
+	// P31-11: this link is up, so the deny list converges now — the same
+	// full-state sync the downstream path sends at registration. Dials AFTER
+	// dispatch is started so the peer's answer cannot block the sync write,
+	// and before connect() returns so a caller that revokes immediately
+	// afterwards finds a link whose sync already carried the older entries.
+	if onCtrl != nil {
+		if ids, ok := f.denyListSnapshot(); ok && len(ids) > 0 {
+			f.sendDenyListUpstream(ids)
+		}
+	}
 	return nil
 }
 
@@ -394,6 +504,17 @@ func (f *UplinkForwarder) dispatch() {
 					})
 					ch.deliver(out)
 				}
+				continue
+			}
+			// P31-11: any OTHER channel-0 frame is handed to the registered
+			// control handler — the peer's revocation and deny-list sync
+			// arrive here. Unknown types are still ignored, so a newer peer's
+			// frame cannot wedge this link.
+			f.mu.Lock()
+			onCtrl := f.onControl
+			f.mu.Unlock()
+			if onCtrl != nil {
+				onCtrl(payload)
 			}
 			continue
 		}

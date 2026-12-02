@@ -759,6 +759,13 @@ func (s *Server) handleV1RevokeAgent(w http.ResponseWriter, r *http.Request) {
 	if dropped := s.closeSessionsFor(agentID); dropped > 0 {
 		log.Printf("[server] agent %s revoked: %d live session(s) terminated", agentID, dropped)
 	}
+	// P31-11: the durable+live halves above are LOCAL. A peer that admits
+	// this agent through a relay it carries still answers to its own deny
+	// list, so the revocation has to cross the link that joins us. Sent after
+	// the local write succeeded — a peer is never told about a revocation this
+	// server did not keep — and a send failure is repaired by the full
+	// deny-list sync on the next link establishment.
+	s.propagateRevoke(agentID)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"revoked": agentID})
 }
 

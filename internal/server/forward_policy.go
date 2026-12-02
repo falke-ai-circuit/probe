@@ -568,6 +568,12 @@ func (s *Server) uplinkForward() *UplinkForwarder {
 		// record the upstream has yet to list) it does not need a guard.
 		nf.SetOwnerListen(s.ownListenAddr())
 		nf.SetLossCallback(func() { s.setMirrorUpstreamLive(nf.LinkID(), false) })
+		// P31-11: this link carries peer control frames in BOTH directions.
+		// Inbound: a revocation or deny-list sync the peer pushes. Outbound:
+		// the deny-list snapshot this server pushes at registration, so a peer
+		// that was disconnected when a revocation was written converges without
+		// an outbox.
+		nf.SetPeerControlHandler(s.handlePeerControl, s.revocationsSnapshot)
 		s.forwarder = nf
 	}
 	return s.forwarder

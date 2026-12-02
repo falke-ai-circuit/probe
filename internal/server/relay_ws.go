@@ -417,6 +417,14 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 		return
 	}
 
+	// P31-11: the link is up, so the deny list converges NOW. This is the half
+	// that closes the disconnected-peer gap: a revocation written while this
+	// peer was away is in the local set and travels in this sync, with no
+	// outbox to keep in step with it. Written before the read loop starts, on
+	// the same socket and the same write mutex peer_hello used, so no data
+	// frame can be interleaved into the sequence.
+	s.sendDenyListSync(session)
+
 	// Main loop: read framed messages from relay and dispatch
 	session.conn.SetPongHandler(func(string) error {
 		// P23-04R2: a WebSocket-level Pong never reaches ReadMessage (the
@@ -876,6 +884,15 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 
 	case "heartbeat":
 		// Relay keepalive — nothing to do
+
+	// P31-11: a peer pushed a revocation down this link. Both frames land in
+	// the same apply function, so there is exactly one entry point a
+	// peer-supplied id can take into the deny set. The application goes
+	// through s.revokedAgents — the set denyDecision consults — and through
+	// s.closeSessionsFor, the same two calls handleV1RevokeAgent makes for a
+	// local revocation.
+	case frameRevocation, frameRevocationSync:
+		s.handleRevocationFrame(payload)
 	}
 }
 

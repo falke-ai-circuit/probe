@@ -222,6 +222,11 @@ type Server struct {
 	relayMu sync.RWMutex
 	relays  map[string]*relaySession // relayID → session
 
+	// P31-11: revocation propagation counters (sent/received/applied/refused).
+	// Read by the acceptance run and an operator surface; nothing branches on
+	// it, and the deny path never consults it.
+	revocationProp revocationPropagation
+
 	// P21-08: per-link counters, keyed by relay id, deliberately outside
 	// relaySession so a reconnect does not reset them. The zero value works.
 	linkStats linkStatStore
