@@ -156,6 +156,13 @@ type Server struct {
 	secOnce  sync.Once
 	sec      *secLedger
 
+	// P31-12 — the L1 (server↔server) sealing posture (--uplink-sec). Atomic
+	// for the same reason the two above are: an operator-visible switch must
+	// not race the arrival goroutine that reads it. Zero value is
+	// allow-plaintext, so a Server built without SetUplinkSec behaves exactly
+	// as it did before this unit — byte-identically, including the wire.
+	uplinkSec atomic.Int32
+
 	// Agent builder: cross-compiles agent binaries with embedded config.
 	builder *BuilderManager
 

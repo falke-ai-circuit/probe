@@ -89,9 +89,28 @@ func TestP3106SessionLibraryHasNoProductionCaller(t *testing.T) {
 	// P31-10's arming allowlist: the two files that DO import the package, and
 	// no others. Both are the direct-arrival path (agent_sec.go is the driver,
 	// server_ws.go the call site); neither is relay_ws.go, for §10.1's reason.
+	//
+	// P31-12 ADDED THREE, and the additions are the record of what L1 sealing
+	// needed. l1.go is the shared key schedule/transcript for the server↔server
+	// handshake (one builder for both ends — two transcript builders is a drift
+	// bug waiting for a field to be added on one side). l1_sec.go and
+	// l1_pin.go are the listener half: the negotiation driver and the pin store.
+	// relay_ws.go is STILL absent, and that absence is the §10.1 rule surviving
+	// an L1 unit — the L1 handshake runs on the relay's UPLINK socket, not on
+	// the per-agent relayed path, so the blind-relay hazard is untouched.
+	// internal/relay/l1.go (the dialing half) is a different package and the
+	// walk below covers the whole module, so it appears here too.
 	want := map[string]bool{
-		filepath.Join("internal", "server", "agent_sec.go"):  false,
+		filepath.Join("internal", "server", "agent_sec.go"): false,
 		filepath.Join("internal", "server", "server_ws.go"): false,
+		filepath.Join("internal", "server", "l1_sec.go"):    false,
+		filepath.Join("internal", "server", "l1_config.go"): false,
+		filepath.Join("internal", "relay", "l1.go"):         false,
+		// relay.go carries the Config field types the dialing half is handed
+		// (L1Identity *session.Identity and the L1SealedFunc callback). It is
+		// the same package and the same job — the uplink socket, not the
+		// per-agent relayed path — so §10.1's hazard still does not apply.
+		filepath.Join("internal", "relay", "relay.go"): false,
 	}
 	var unexpected []string
 	for _, off := range offenders {
@@ -159,16 +178,39 @@ func TestP3106NoNegotiationFlagRegistered(t *testing.T) {
 		// positive assertion below requires the flag to exist as a POSTURE
 		// string, so the guard now says "the sealed handshake landed HERE"
 		// instead of "nowhere yet". --uplink-sec is P31-09's and stays forbidden.
-		for _, needle := range []string{
-			`flag.String("uplink-sec"`, `flag.Bool("uplink-sec"`,
-		} {
-			if strings.Contains(string(body), needle) {
-				hits = append(hits, rel+": "+needle)
-			}
-		}
+		//
+		// P31-12 REMOVED THE LAST NEEDLE, for the same reason P31-23 and P31-10
+		// removed theirs: --uplink-sec is P31-12's own arming (§10's P31-09 row
+		// names the flag; P31-12 is the unit that builds the handshake it
+		// switches), so forbidding it here would mean the arming unit could not
+		// ship without deleting its own guard. The positive assertion below
+		// replaces it — the flag must EXIST as a posture string defaulting to
+		// allow-plaintext, which is a stronger statement than "absent".
+		_ = body
+		_ = rel
 	}
 	if len(hits) > 0 {
-		t.Fatalf("a sec-negotiation flag was registered in this unit: %v — --uplink-sec is P31-09's arming, not this unit's", hits)
+		t.Fatalf("a sec-negotiation flag was registered in this unit: %v", hits)
+	}
+
+	// (P31-12 positive half.) --uplink-sec IS present, in BOTH server
+	// entrypoints, as a POSTURE string whose default is "" — which resolves to
+	// allow-plaintext. A bool could not express allow-plaintext|require, and a
+	// non-empty default would arm sealing in the release that introduces it.
+	for _, rel := range []string{
+		filepath.Join("cmd", "probe-server", "main.go"),
+		filepath.Join("cmd", "probe", "serve.go"),
+	} {
+		body, rerr := os.ReadFile(filepath.Join(root, rel))
+		if rerr != nil {
+			t.Fatalf("read %s: %v", rel, rerr)
+		}
+		if strings.Contains(string(body), `flag.Bool("uplink-sec"`) || strings.Contains(string(body), `fs.Bool("uplink-sec"`) {
+			t.Fatalf("--uplink-sec (P31-12) is registered as a bool in %s — it cannot express allow-plaintext|require", rel)
+		}
+		if !strings.Contains(string(body), `"uplink-sec", ""`) {
+			t.Fatalf("--uplink-sec (P31-12) is not registered in %s with an EMPTY default — P31-12 ships allow-plaintext, and the flip is a separate act", rel)
+		}
 	}
 
 	// The narrowed needle is replaced by a positive assertion: P31-23 owns

@@ -432,6 +432,11 @@ func (pm *peerManager) buildRelay(id string) (*relay.Relay, error) {
 	if err != nil {
 		return nil, err
 	}
+	// P31-12 (P31-03 §5.1): the L1 material is resolved HERE, once per dial,
+	// and only when the posture demands a handshake. Under the shipped
+	// allow-plaintext default every field below stays empty and no key file is
+	// opened — the same laziness rule P31-10 applied to secLedgerOf.
+	l1 := pm.l1ConfigFor(rec)
 	return relay.New(relay.Config{
 		UpstreamURL: rec.Upstream,
 		RelayID:     rec.ID,
@@ -443,6 +448,14 @@ func (pm *peerManager) buildRelay(id string) (*relay.Relay, error) {
 		// per-peer downstream tokens for nested relays — is flagged for
 		// P19-02, which owns the protocol work this unit defers.
 		AllowAnyDownstream: true,
+
+		// P31-12: empty under allow-plaintext (the default) — see l1ConfigFor.
+		UplinkSec:    l1.UplinkSec,
+		L1Identity:   l1.Identity,
+		L1FromID:     l1.FromID,
+		L1ToID:       l1.ToID,
+		L1ToPin:      l1.ToPin,
+		L1SealedFunc: l1.OnSealed,
 	}), nil
 }
 
@@ -862,6 +875,7 @@ func (pm *peerManager) snapshot() []peerConfigView {
 			UpdatedAt:    rt.cfg.UpdatedAt,
 			LinkState:    rt.state,
 			StateDetail:  rt.detail,
+			IdentityFP:   rt.cfg.IdentityFP,
 		})
 	}
 	return out
@@ -898,6 +912,10 @@ type peerConfigView struct {
 	UpdatedAt    string          `json:"updated_at"`
 	LinkState    string          `json:"link_state"`
 	StateDetail  linkStateDetail `json:"state_detail"`
+	// P31-12: the pin in force for this peer (§5.3 D14). Emitted because every
+	// config key this build stores is emitted (R3 discipline) and because an
+	// operator re-pinning needs to read what is there now. Empty = no pin yet.
+	IdentityFP string `json:"identity_fp,omitempty"`
 }
 
 // getenvDefault is the local env fallback (no global import churn in tests).

@@ -41,6 +41,11 @@ type peerBody struct {
 	Uplink    *bool  `json:"uplink"`
 	Listen    string `json:"listen"`
 	MaxAgents int    `json:"max_agents"`
+	// P31-12 (§5.3 D14): the peer's expected K1 fingerprint — the pin an
+	// operator pastes from the peer's own /api/v1/servers local row. A
+	// fingerprint is a public value (sha256 of a public key), so it is neither
+	// a secret nor write-only, unlike Token.
+	IdentityFP string `json:"identity_fp"`
 }
 
 // loadDocForPeers loads (under the store lock) and returns with lock still
@@ -141,6 +146,10 @@ func (s *Server) handleV1CreatePeer(w http.ResponseWriter, r *http.Request) {
 		MaxAgents:   body.MaxAgents,
 		CreatedAt:   now,
 		UpdatedAt:   now,
+		// P31-12: the pin travels WITH the record it belongs to, so an operator
+		// creating a peer in one request states who they expect to reach. Empty
+		// is honest ("no pin yet"), and the L1 handshake pins at first contact.
+		IdentityFP: strings.TrimSpace(body.IdentityFP),
 	}
 
 	st := s.loadDocForPeers()
@@ -227,6 +236,14 @@ func (s *Server) handleV1PutPeer(w http.ResponseWriter, r *http.Request) {
 	existing.Listen = strings.TrimSpace(body.Listen)
 	existing.MaxAgents = body.MaxAgents
 	existing.TokenFP = fp
+	// P31-12: an explicit fingerprint REPLACES the pin — this is §5.3's
+	// operator re-pin, and it is the only path that does so. An omitted field
+	// keeps the existing pin, exactly as an omitted token keeps the secret, so
+	// a routine PUT (rename, listen change) cannot silently un-pin a peer.
+	if strings.TrimSpace(body.IdentityFP) != "" && strings.TrimSpace(body.IdentityFP) != existing.IdentityFP {
+		existing.IdentityFP = strings.TrimSpace(body.IdentityFP)
+		s.clearPeerSecRefusal(existing.ID)
+	}
 	existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 
 	st.doc.DefaultPeers[id] = existing

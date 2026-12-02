@@ -121,6 +121,14 @@ type uplinkState struct {
 	// Retained until a successful registration clears it, so an operator
 	// reading this relay's status sees the same code the peer sent.
 	refusal *ForwardRefusal
+	// P31-12: what this link's L1 admission produced. secState is "" or
+	// "plaintext" unless §5.1's negotiation completed, in which case it is
+	// "sealed" — the same vocabulary the peer surface reports, from one value.
+	// secPeerFP is the peer's K1 fingerprint (a public value) and secTranscript
+	// is T₁ (a digest); neither is key material.
+	secState      string
+	secPeerFP     string
+	secTranscript string
 }
 
 func (r *Relay) recordPeerHello(peer *PeerHello) {

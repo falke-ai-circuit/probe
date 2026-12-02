@@ -62,6 +62,10 @@ func main() {
 	// row: --route-verify=off|enforce), with `warn` added as the dual rung.
 	// Default is off and MUST stay off in the release that introduces the
 	// mechanism: enforcement flips a release later (§10 R3).
+	// P31-12: the L1 sealing posture. Like --agent-sec and --route-verify, the
+	// default is the weaker rung and the parse refuses an unknown value rather
+	// than falling back to it.
+	uplinkSec := flag.String("uplink-sec", "", "L1 (server-to-server) sealing posture: allow-plaintext (default) | require. allow-plaintext = dial exactly as v1.20.5 (no X-PROBE-Sec marker, no handshake frame) and still ANSWER a peer that offers sec-2; require = advertise sec-2 and fail closed when the peer does not answer, refusing PEER_SEC_REQUIRED rather than proceeding plaintext. The default is allow-plaintext in this release: the unit that introduces the mechanism does not turn it on (default: PROBE_UPLINK_SEC env, else allow-plaintext)")
 	routeVerify := flag.String("route-verify", "", "relay route-claim verification posture: off (default) | warn | enforce. off = record the claim, compare nothing; warn = compare, record the named code, still admit; enforce = refuse a mismatching channel with AGENT_ROUTE_ID_MISMATCH (default: PROBE_ROUTE_VERIFY env, else off)")
 	vtAPIKey := flag.String("vt-api-key", "", "VirusTotal API key for auto-scan after build and manual scan API (default: PROBE_VT_API_KEY env)")
 	showVersion := flag.Bool("version", false, "Print version and exit")
@@ -152,6 +156,9 @@ func main() {
 	if *routeVerify == "" {
 		*routeVerify = os.Getenv("PROBE_ROUTE_VERIFY")
 	}
+	if *uplinkSec == "" {
+		*uplinkSec = os.Getenv("PROBE_UPLINK_SEC")
+	}
 	if *agentSec == "" {
 		*agentSec = os.Getenv("PROBE_AGENT_SEC")
 	}
@@ -216,6 +223,13 @@ func main() {
 	// P31-23: validated in internal/server so both entrypoints share one rule;
 	// an unknown posture is a boot error, never a silent fallback to off.
 	if err := srv.SetRouteVerify(*routeVerify); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n\n", err)
+		flag.Usage()
+		os.Exit(1)
+	}
+	// P31-12: one validation rule for both entrypoints; an unknown posture is a
+	// boot error, never a silent fallback to plaintext.
+	if err := srv.SetUplinkSec(*uplinkSec); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n\n", err)
 		flag.Usage()
 		os.Exit(1)

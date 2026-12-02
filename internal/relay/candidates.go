@@ -83,6 +83,14 @@ func (r *Relay) dialTimeout() time.Duration {
 func (r *Relay) dial(c candidate) (*websocket.Conn, error) {
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+r.Token())
+	// P31-12 (P31-03 §5.1 step 0): the version marker. Under the shipped
+	// allow-plaintext default l1DialHeaders() is EMPTY, so this loop adds
+	// nothing to the upgrade and the wire is byte-identical to v1.20.5.
+	for k, vs := range r.l1DialHeaders() {
+		for _, v := range vs {
+			headers.Set(k, v)
+		}
+	}
 
 	d := *websocket.DefaultDialer
 	d.HandshakeTimeout = r.dialTimeout()
@@ -100,7 +108,7 @@ func (r *Relay) dial(c candidate) (*websocket.Conn, error) {
 		}
 		d.TLSClientConfig = tlsCfg
 	}
-	conn, _, err := d.Dial(c.url, headers)
+	conn, _, err := d.Dial(r.l1MarkURL(c.url), headers)
 	return conn, err
 }
 

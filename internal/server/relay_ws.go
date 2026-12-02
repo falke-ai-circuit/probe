@@ -101,6 +101,18 @@ type relaySession struct {
 	// inherits the counts of the session it replaced.
 	link *linkStat
 
+	// P31-12 — what this link's L1 admission actually produced. secState is the
+	// ONLY source for the peer surface's SecState field (writers below read it
+	// rather than re-deriving from the posture): "plaintext" when no §5.1
+	// exchange ran, "sealed" when it completed. secPeerID names the id the
+	// handshake authenticated — compared against the registration's declared id
+	// so a link cannot negotiate as one peer and register as another.
+	// secTranscript is T₁, kept for the audit row only; it is a digest, not key
+	// material. Written once before the read loop starts, read-only thereafter.
+	secState   string
+	secPeerID  string
+	secTranscr string
+
 	// P22-02: the last positive evidence that this peer is alive — session
 	// creation, any inbound frame, or a pong. Never stamped by a read from
 	// disk or by generating a response (§8.2). downReason is set only when
@@ -242,6 +254,24 @@ func (vc *virtualConn) Close() error {
 // same socket, and a receiver that still sourced identity from the body would
 // keep the removed field load-bearing.
 func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, presented string) {
+	// P31-12 — the L1 sealed handshake is CONSUMED here, before anything else
+	// reads the socket, and it is the first thing to happen because §5.1 says
+	// so: the exchange runs before relay_register and relay_register then
+	// travels on the link the exchange established.
+	//
+	// What this does NOT change: under the shipped default
+	// (--uplink-sec=allow-plaintext) a v1.20.5 peer sends no offer, so
+	// l1AdmitListener returns the SAME bytes untouched, no key is derived, no
+	// file is read, and the registration below proceeds byte-identically. That
+	// equality is a cell (TestP3112_AllowPlaintextIsByteIdentical), not a
+	// promise in this comment.
+	l1, l1ok := s.l1AdmitListener(conn, firstData, presented)
+	if !l1ok {
+		return // refused and closed with a named code
+	}
+	firstData = l1.firstData
+	l1Sealed, l1PeerID, l1Transcript := l1.sealed, l1.peerID, l1.transcript
+
 	// Parse the first frame (relay registration)
 	magic, chanID, payload, err := parseRelayFrame(firstData)
 	if err != nil {
@@ -357,17 +387,31 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 		return
 	}
 
+	// P31-12: what the link CARRIED, decided by the admission above and
+	// recorded on the session so every surface that reports a peer answers from
+	// one value. A link the handshake did not run on is plaintext — including a
+	// link where this server offered nothing because its posture is
+	// allow-plaintext. Never inferred from the posture: a `require` server
+	// talking to a peer that failed would never reach here at all.
+	secState := peerSecStatePlaintext
+	if l1Sealed {
+		secState = peerSecStateSealed
+	}
+
 	session := &relaySession{
-		relayID:   relayID,
-		magic:     magic,
-		conn:      conn,
-		channels:  make(map[uint32]*virtualConn),
-		metadata:  meta,
-		chain:     chain,
-		tokenFP:   ident.TokenFP,
-		startedAt: time.Now().UTC().Format(time.RFC3339),
-		link:      s.linkStats.forRelay(relayID),
-		done:      make(chan struct{}),
+		relayID:    relayID,
+		magic:      magic,
+		conn:       conn,
+		channels:   make(map[uint32]*virtualConn),
+		metadata:   meta,
+		chain:      chain,
+		tokenFP:    ident.TokenFP,
+		startedAt:  time.Now().UTC().Format(time.RFC3339),
+		link:       s.linkStats.forRelay(relayID),
+		done:       make(chan struct{}),
+		secState:   secState,
+		secPeerID:  l1PeerID,
+		secTranscr: l1Transcript,
 	}
 	if meta != nil {
 		// P21-08: the link is up and this is where the chain read finds it.

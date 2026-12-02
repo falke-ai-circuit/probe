@@ -17,6 +17,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/falke-ai-circuit/probe/internal/protocol"
+	"github.com/falke-ai-circuit/probe/internal/session"
 	"github.com/falke-ai-circuit/probe/internal/version"
 )
 
@@ -127,6 +128,34 @@ type Config struct {
 	UpstreamCAFile      string
 	UpstreamClientCert  string
 	UpstreamClientKey   string
+
+	// ---- P31-12 L1 sealing (P31-03 §5.1), dialing side ----
+	// UplinkSec is the posture: "" / "allow-plaintext" (default) dials exactly
+	// as v1.20.5 — no header, no query marker, no hello frame; "require"
+	// advertises sec-2 and fails closed against a peer that does not answer.
+	// Nothing here turns sealing on: this unit ships the mechanism, P31-12A
+	// flips the default.
+	UplinkSec string
+	// L1Identity is this server's K1 (Ed25519) — the key A signs T₁ with and
+	// publishes in the hello. Nil under allow-plaintext: nothing is loaded and
+	// no key file is read unless the handshake is going to run.
+	L1Identity *session.Identity
+	// L1FromID is this server's own id (servers.json local.id) — the from_id
+	// on the wire and the id the listener pins us under.
+	L1FromID string
+	// L1ToID is the id of the peer being dialed. The listener refuses the
+	// handshake when to_id is not its own: that is the check that catches a
+	// redirect.
+	L1ToID string
+	// L1ToPin is the peer's expected K1 fingerprint (servers.json →
+	// default_peers[...].identity_fp). Empty = no pin yet, which is recorded
+	// on first sealed contact rather than trusted blindly.
+	L1ToPin string
+	// L1SealedFunc is called once on a completed negotiation with the peer's
+	// fingerprint and T₁, so the caller owning the peer record can write the
+	// pin and state on the surfaces an operator reads. Optional: a bare relay
+	// (a CLI dialer with no store) passes nil and sealing still works.
+	L1SealedFunc func(peerFP, transcript string)
 }
 
 // Validate returns the first refusing condition in the config, or nil. P19-01:
@@ -380,6 +409,21 @@ func (r *Relay) adoptUpstream(idx int, conn *websocket.Conn) error {
 		rand.Read(idBytes[:])
 		relayID = fmt.Sprintf("relay-%x", idBytes[:4])
 		r.cfg.RelayID = relayID
+	}
+
+	// P31-12 (P31-03 §5.1): the L1 handshake runs BEFORE registration, and
+	// registration then travels on the link it authenticated. Under
+	// allow-plaintext UplinkSecRequires() is false and this call is skipped
+	// entirely — not entered-and-declined, SKIPPED — so the default path sends
+	// exactly the frame v1.20.5 sends and reads nothing before it.
+	//
+	// A refusal here is terminal: connectUpstream's caller treats *L1Refusal
+	// the way it treats a policy refusal (no retry), because a peer that
+	// cannot answer the handshake will not answer it on the next dial either.
+	if r.UplinkSecRequires() {
+		if err := r.runL1DialerHandshake(conn); err != nil {
+			return err
+		}
 	}
 
 	// Send relay registration as first message (binary, channelID=0)

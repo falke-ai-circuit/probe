@@ -47,6 +47,9 @@ func runServe(args []string) {
 	relayStatus := fs.String("relay-status", "", "loopback address (host:port) of the relay serving this server's uplink; enables the uplink edge in /api/v1/topology (default: PROBE_RELAY_STATUS env). Empty = no uplink configured.")
 	// P31-23: same flag, same vocabulary, same default (off) as probe-server.
 	// Two entrypoints, one rule (the validation lives in internal/server).
+	// P31-12: the L1 sealing posture (server-to-server uplinks). Default is the
+	// weaker rung; an unknown value is a boot error, never a fallback.
+	uplinkSec := fs.String("uplink-sec", "", "L1 (server-to-server) sealing posture: allow-plaintext (default) | require. allow-plaintext = dial exactly as v1.20.5 (no X-PROBE-Sec marker, no handshake frame) and still ANSWER a peer that offers sec-2; require = advertise sec-2 and fail closed when the peer does not answer, refusing PEER_SEC_REQUIRED rather than proceeding plaintext (default: PROBE_UPLINK_SEC env, else allow-plaintext)")
 	routeVerify := fs.String("route-verify", "", "relay route-claim verification posture: off (default) | warn | enforce. off = record the claim, compare nothing; warn = compare, record the named code, still admit; enforce = refuse a mismatching channel with AGENT_ROUTE_ID_MISMATCH (default: PROBE_ROUTE_VERIFY env, else off)")
 	advertisedAddr := fs.String("advertised-addr", "", "address peers should dial for this server, pushed in peer_hello (default: PROBE_ADVERTISED_ADDR env, else host name + listen port)")
 	// P21-07: the installed relay allowlist. Omitted = allow all; given but
@@ -131,6 +134,9 @@ func runServe(args []string) {
 	if *routeVerify == "" {
 		*routeVerify = os.Getenv("PROBE_ROUTE_VERIFY")
 	}
+	if *uplinkSec == "" {
+		*uplinkSec = os.Getenv("PROBE_UPLINK_SEC")
+	}
 	if *advertisedAddr == "" {
 		*advertisedAddr = os.Getenv("PROBE_ADVERTISED_ADDR")
 	}
@@ -195,6 +201,12 @@ func runServe(args []string) {
 	srv.SetVersion(appVersion)
 	// P31-23: validated in internal/server; an unknown posture is a boot error.
 	if err := srv.SetRouteVerify(*routeVerify); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	// P31-12: validated in internal/server so both entrypoints share one rule;
+	// an unknown posture is a boot error, not a silent fallback to plaintext.
+	if err := srv.SetUplinkSec(*uplinkSec); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}

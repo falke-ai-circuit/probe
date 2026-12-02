@@ -738,11 +738,22 @@ func TestP3105_GATE_NotYetArmed(t *testing.T) {
 		// deleting its own guard. The needle is REMOVED and replaced by the
 		// positive assertion in (a3) below, so this gate now pins WHERE the
 		// sealed handshake lives rather than claiming it exists nowhere.
-		// --uplink-sec is P31-09's and stays forbidden.
-		for _, needle := range []string{"uplink-sec"} {
-				for _, reg := range []string{`flag.String("` + needle, `flag.Bool("` + needle,
+		// P31-12 REMOVED THE LAST NEEDLE, exactly as P31-23 removed
+		// --route-verify's and P31-10 removed --agent-sec's. --uplink-sec is
+		// P31-12's own arming: §10's P31-09 row names the flag, but the unit that
+		// BUILDS the handshake it switches is this one, and a census that still
+		// forbade it would have to be deleted to ship. The removal is paired with
+		// a positive assertion below (a4), so the gate now says "L1 sealing is
+		// armed HERE, at allow-plaintext" rather than "crypto negotiation exists
+		// nowhere" — which is the true state of the tree.
+		//
+		// What this census still guarantees: no OTHER sec-negotiation flag
+		// appears. If a later unit arms a different switch it must come here and
+		// name itself, the same rule the last two narrowing passes followed.
+		for _, needle := range []string{} {
+			for _, reg := range []string{`flag.String("` + needle, `flag.Bool("` + needle,
 					`flag.Int("` + needle, `flag.Duration("` + needle} {
-					if strings.Contains(string(b), reg) {
+					if needle != "" && strings.Contains(string(b), reg) {
 						rel, _ := filepath.Rel(root, p)
 						flagged = append(flagged, rel+":"+needle)
 					}
@@ -773,6 +784,34 @@ func TestP3105_GATE_NotYetArmed(t *testing.T) {
 	}
 	if !agentSecFound {
 		t.Fatalf("--agent-sec (P31-10) is not registered in cmd/probe-server — the arming unit moved or was removed; update this gate with its owner")
+	}
+
+	// (a4) P31-12's flag IS present, in BOTH server entrypoints, as a POSTURE
+	// string defaulting to "". The empty default is the point: it resolves to
+	// allow-plaintext, so the release that introduces L1 sealing does not turn
+	// it on. A non-empty default here would be the flip, which is a separate
+	// act (§10 R6) and must not ride in on the mechanism's own unit.
+	uplinkSecSeen := 0
+	for _, rel := range []string{
+		filepath.Join("cmd", "probe-server", "main.go"),
+		filepath.Join("cmd", "probe", "serve.go"),
+	} {
+		b, rerr := os.ReadFile(filepath.Join(root, rel))
+		if rerr != nil {
+			t.Fatalf("read %s: %v", rel, rerr)
+		}
+		body := string(b)
+		if strings.Contains(body, `"uplink-sec", true`) || strings.Contains(body, `flag.Bool("uplink-sec"`) ||
+			strings.Contains(body, `fs.Bool("uplink-sec"`) {
+			t.Fatalf("--uplink-sec (P31-12) is a bool in %s — it cannot express allow-plaintext|require", rel)
+		}
+		if !strings.Contains(body, `"uplink-sec", ""`) {
+			t.Fatalf("--uplink-sec (P31-12) is not registered in %s with an EMPTY default — allowing plaintext IS the shipped posture", rel)
+		}
+		uplinkSecSeen++
+	}
+	if uplinkSecSeen != 2 {
+		t.Fatalf("--uplink-sec (P31-12) reached %d of 2 entrypoints; both binaries must offer the posture or one of them silently cannot seal", uplinkSecSeen)
 	}
 
 	// (a2) P31-23's flag IS present, and it is a POSTURE string — a bool could

@@ -92,10 +92,26 @@ const (
 	// build creates is inbound — the outbound axis lives in default_peers.
 	peerDirectionInbound = "inbound"
 
-	// peerSecStatePlaintext: the link carried no sealed handshake. Honest
-	// today (P31-09 owns the sealed state), never a prediction.
+	// peerSecStatePlaintext: the link carried no sealed handshake. P31-12 made
+	// the other value reachable; before it, this was the only value any code
+	// path could produce (the three assignment sites were hard-coded and no
+	// handshake existed to change them).
 	peerSecStatePlaintext = "plaintext"
 )
+
+// secStateOf reports what a live link carried, from the session's own
+// admission result. It is the single reader every peer surface uses, so a row
+// cannot state a posture the link did not negotiate.
+//
+// An EMPTY value is reported as plaintext, deliberately: a session built by a
+// path that never ran an admission (a test harness, a pre-P31-12 fixture) has
+// negotiated nothing, and "nothing" is plaintext — never sealed-by-default.
+func secStateOf(session *relaySession) string {
+	if session == nil || session.secState == "" {
+		return peerSecStatePlaintext
+	}
+	return session.secState
+}
 
 // serverTransport is one observed link for a server: where it accepts agents
 // (kind "listen") or how it reached us (kind "uplink"). The two are never
@@ -167,7 +183,11 @@ type serverEntry struct {
 	PeerID    string `json:"peer_id,omitempty"`
 	LinkID    string `json:"link_id,omitempty"`
 	Admission string `json:"admission,omitempty"` // pending | admitted | revoked
-	SecState  string `json:"sec_state,omitempty"` // plaintext (sealed is P31-09)
+	// SecState is what the link CARRIED: "plaintext" (no L1 handshake — every
+	// v1.20.5 link, and every link under --uplink-sec=allow-plaintext) or
+	// "sealed" (P31-12's §5.1 exchange completed on this live socket). It is
+	// never a posture and never a prediction.
+	SecState string `json:"sec_state,omitempty"`
 }
 
 // peerMetaRow is one peer's relay_register metadata as the row carries it.
@@ -288,8 +308,24 @@ type peerRecord struct {
 	Direction  string `json:"direction,omitempty"`  // inbound | outbound | both
 	AdmittedAt string `json:"admitted_at,omitempty"`
 	// SecState names what the link actually carried, never what it is expected
-	// to carry: "plaintext" until P31-09's sealed handshake exists.
+	// to carry: "plaintext" for a link that negotiated no L1 handshake (which
+	// is every v1.20.5 link and every link under --uplink-sec=allow-plaintext),
+	// "sealed" only after §5.1's exchange completed on the live socket
+	// (P31-12). The stale claim this comment used to make — "plaintext until
+	// P31-09's sealed handshake exists" — was false when written: P31-09 shipped
+	// the mint registry, not this handshake.
 	SecState string `json:"sec_state,omitempty"`
+	// ---- P31-12 L1 sealing: the pin and its refusal fact ----
+	// IdentityFP is the K1 fingerprint this peer actually presented, pinned at
+	// first sealed contact (§5.3 D14). IdentityFPPrevious is §8.2's rotation
+	// field: set only when a CHANGED key was refused. SecRefusal carries the
+	// LOCAL name (PEER_KEY_CHANGED) because the wire deliberately does not —
+	// a changed pin is operator-actionable, and telling the prober which half
+	// it got wrong is the oracle §8.3 exists to close.
+	IdentityFP         string `json:"identity_fp,omitempty"`
+	IdentityFPPrevious string `json:"identity_fp_previous,omitempty"`
+	PinnedAt           string `json:"pinned_at,omitempty"`
+	SecRefusal         string `json:"sec_refusal,omitempty"`
 }
 
 // serversDoc is the on-disk document (§6.4). No secrets: fingerprints only.
@@ -326,6 +362,12 @@ type defaultPeerRecord struct {
 	MaxAgents   int    `json:"max_agents"`
 	CreatedAt   string `json:"created_at"`
 	UpdatedAt   string `json:"updated_at"`
+	// P31-12 (§5.3 D14): the pin this operator recorded for the peer's K1 —
+	// pasted from the peer's own /api/v1/servers local row, no secret. Additive
+	// and omitempty: a record that never pinned anything writes nothing, and an
+	// older binary reads the document unchanged. Empty means "no pin yet", which
+	// the L1 handshake treats as pin-at-first-contact, not as trust.
+	IdentityFP string `json:"identity_fp,omitempty"`
 }
 
 type serversLocalRecord struct {
@@ -823,7 +865,10 @@ func (s *Server) peerRegistered(session *relaySession) {
 		Admission:  peerAdmissionAdmitted,
 		Direction:  peerDirectionInbound,
 		AdmittedAt: now,
-		SecState:   peerSecStatePlaintext,
+		// P31-12: what the L1 admission actually negotiated on THIS socket —
+		// "sealed" only if §5.1 completed, "plaintext" for every v1.20.5 peer
+		// and every link under the shipped allow-plaintext default.
+		SecState: secStateOf(session),
 	}
 	if session.metadata != nil {
 		rec.ListenAddrRaw = session.metadata.ListenAddr
@@ -843,6 +888,25 @@ func (s *Server) peerRegistered(session *relaySession) {
 		rec.FirstSeen = prev.FirstSeen
 		if rec.TokenFP == nil {
 			rec.TokenFP = prev.TokenFP
+		}
+		// P31-12: the pin is a FACT ABOUT THE PEER, not about this socket, so a
+		// reconnect inherits it. Without this copy a peer that reconnects would
+		// appear un-pinned on every registration — and the pin would be
+		// re-adopted from whatever the new socket presented, which is exactly
+		// the auto-accept §5.3 forbids. The refusal fact is carried for the
+		// same reason: a changed key is not cleared by reconnecting, only by an
+		// operator re-pin.
+		if rec.IdentityFP == "" {
+			rec.IdentityFP = prev.IdentityFP
+		}
+		if rec.PinnedAt == "" {
+			rec.PinnedAt = prev.PinnedAt
+		}
+		if rec.IdentityFPPrevious == "" {
+			rec.IdentityFPPrevious = prev.IdentityFPPrevious
+		}
+		if rec.SecRefusal == "" {
+			rec.SecRefusal = prev.SecRefusal
 		}
 	}
 	// Upgrade path: a document written before P31-08 keys this peer's record by
@@ -988,7 +1052,7 @@ func (s *Server) peerLost(session *relaySession, reason string) {
 			Admission:  peerAdmissionAdmitted,
 			Direction:  peerDirectionInbound,
 			AdmittedAt: lastSeen.UTC().Format(time.RFC3339),
-			SecState:   peerSecStatePlaintext,
+			SecState:   secStateOf(session),
 		}
 		st.doc.Peers[pid] = rec
 	}
@@ -1302,7 +1366,7 @@ func (s *Server) livePeerEntry(st *serversStore, id string, sess *relaySession, 
 		PeerID:    id,
 		LinkID:    sess.relayID,
 		Admission: peerAdmissionAdmitted,
-		SecState:  peerSecStatePlaintext,
+		SecState:  secStateOf(sess),
 	}
 	// §3: an inbound relay that WE did not configure carries no config_ref
 	// (a config_ref here would be a forgery of operator intent); its
