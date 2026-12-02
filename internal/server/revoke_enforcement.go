@@ -129,8 +129,99 @@ func (s *Server) denyDecision(composed, bare string) bool {
 	if composed != "" && composed != bare && s.IsAgentRevoked(composed) {
 		return true
 	}
+	if composed == "" && s.revokedComposedFor(bare) {
+		// P31-09A: the deny list's OWN STRUCTURE, not the mint registry. The
+		// registry-sourced union below answers only for a pairing this server
+		// has ADMITTED; a revocation recorded before first admission left it
+		// with nothing to test and the bare arrival was admitted. A composed
+		// entry `relay/<link>/<name>` names its bare principal, so a deny set
+		// entry that the registry cannot explain can still be read.
+		//
+		// DIRECT ARRIVALS ONLY. A relayed arrival carries a composed id of its
+		// own, and consulting another link's composed entry there would cross
+		// relay links — the instance scope agent_identities.go:29-39 states and
+		// TestP3132_ComposedIdIsServerBuilt (b) pins. The direct transport has
+		// no link, and the design already lets a composed-id revocation follow
+		// the agent to that transport (P31-09 acceptance 2); this branch is that
+		// same rule for a pairing nobody observed.
+		return true
+	}
 	for _, id := range s.identitySpellings(composed, bare) {
 		if id != bare && id != composed && s.IsAgentRevoked(id) {
+			return true
+		}
+	}
+	return false
+}
+
+// revokedComposedFor reports whether the deny list holds a COMPOSED id whose
+// bare principal is `bare`.
+//
+// Why this exists — P31-09A. P31-09's union (identitySpellings) answers from
+// the mint registry, which is populated at ADMISSION. A revocation recorded
+// before the agent was ever admitted therefore has no counterpart in the
+// registry, the union returns nil, and the bare arrival is admitted even though
+// the deny list holds a composed id naming exactly that principal. Measured at
+// 226eb46, empty registry, deny list holding relay/x/offender:
+//
+//	denyDecision("relay/x/offender", "offender") -> true   (the composed literal)
+//	denyDecision("", "offender")                 -> false  (ADMITTED — the hole)
+//
+// The deny list entry's OWN STRUCTURE carries the answer: a composed id is
+// written by this server, one hop, as relay/<relayID>/<name>, so the segment
+// after the prefix IS the bare principal (canonicalAgentID's argument, applied
+// to a stored entry rather than to a live arrival).
+//
+// SCOPE — why this is the DIRECT call only, and why it does not loosen the shape
+// rule. The caller passes composed == "" only. A relayed arrival's id belongs to
+// the link it came in on, and matching another link's composed entry there is
+// exactly the cross-link widening agent_identities.go:29-39 forbids and
+// TestP3132_ComposedIdIsServerBuilt (b) pins. A direct arrival has no link, so
+// there is nothing to cross: the design already says a composed-id revocation
+// follows the agent to the bare transport (P31-09 acceptance 2), and this is the
+// same rule for a pairing nobody observed.
+//
+// The shape rule itself is untouched: relayShapeRefusal still forbids a
+// client-supplied '/' or "relay/", so a client cannot spell its way into or out
+// of this lookup — the only composed ids it sees are ones the server built.
+//
+// Fail-closed behaviour is inherited, not reimplemented: an unreadable deny
+// document makes IsAgentRevoked answer true for EVERY id (revoke_persist.go:406),
+// so this loop's first test denies regardless of what it parses.
+//
+// Cost: one pass over the deny list per direct arrival, and only after the three
+// literal lookups above have already missed. The list is an operator-written
+// document, not a client-controlled set.
+func (s *Server) revokedComposedFor(bare string) bool {
+	if s.revokedAgents == nil || bare == "" {
+		return false
+	}
+	for _, id := range s.revokedAgents.List() {
+		if !strings.HasPrefix(id, relayIDPrefix) {
+			// A bare entry is a literal hit; the caller already asked.
+			continue
+		}
+		// relay/<relayID>/<name>: the NAME is the segment after the last '/'.
+		// Last, not first, because a relayID may itself contain slashes — a
+		// nested relay registers as "<outer>/relay/<inner>" (relay.go:875) — and
+		// the name can never contain one (relayShapeRefusal refuses '/' in an
+		// advertised name). Splitting at the last separator is therefore the
+		// same one hop canonicalAgentID strips, without needing this call site
+		// to know the link.
+		//
+		// The rest must still hold a separator: "relay/<relayID>" names a LINK,
+		// not a principal, and reading its tail as a bare name would deny an
+		// agent whose name happens to equal the link id.
+		rest := strings.TrimPrefix(id, relayIDPrefix)
+		if !strings.Contains(rest, "/") {
+			continue
+		}
+		i := strings.LastIndex(id, "/")
+		if i < 0 || i == len(id)-1 {
+			// No name after the prefix: nothing to match a principal against.
+			continue
+		}
+		if id[i+1:] == bare {
 			return true
 		}
 	}
