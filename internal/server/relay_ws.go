@@ -493,6 +493,21 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 					}
 					// Prefix with relay path for topology visibility
 					agentID = fmt.Sprintf("relay/%s/%s", session.relayID, agentID)
+					// P31-F3 (ported): the deny list is an identity check and
+					// identity does not depend on the transport. It holds BARE
+					// names while this id is `relay/<link>/<name>`, so the
+					// question is asked through the canonicaliser — a raw
+					// IsAgentRevoked on the composed id answers false forever
+					// and the hole stays open. Asked BEFORE admitInbound and
+					// before the channel becomes live, so a revoked agent
+					// cannot hold a session for even one frame. An id the
+					// canonicaliser cannot name is refused, not admitted.
+					if bare, revoked := s.relayedAgentDenied(agentID, session.relayID); revoked {
+						s.refuseRelayChannel(session, chanID, revokeRefusal(agentID, bare))
+						log.Printf("[server] relayed agent %s REFUSED: revoked (link %s channel %d, matched bare name %q)",
+							agentID, session.relayID, chanID, bare)
+						continue
+					}
 					// P21-04: a relayed client is subject to the same
 					// admission as a direct one. Asserted here, at the point
 					// the client would become live, not assumed from the
@@ -585,7 +600,7 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte) {
 			continue
 		}
 
-		s.processAgentMessage(vc.agentID, env)
+		s.processAgentMessage(session, chanID, vc.agentID, env)
 	}
 }
 
@@ -883,15 +898,50 @@ func parseRelayFrame(data []byte) (byte, uint32, []byte, error) {
 
 // processAgentMessage handles a protocol.Envelope from a relayed agent.
 // This is the same logic as handleMessages but works for relayed agents.
-func (s *Server) processAgentMessage(agentID string, env protocol.Envelope) {
+//
+// P31-F3 (ported): the session and channel are threaded in because this is the
+// SECOND place a relayed agent can register — a channel that has a live
+// vc.agentID and then sends agent_info again lands here — and an admission
+// point with no deny check is a hole no matter which transport reached it. The
+// refusal is answered on the channel it arrived on and the channel is closed,
+// so a revoked peer does not keep a live virtual connection by re-registering.
+func (s *Server) processAgentMessage(session *relaySession, chanID uint32, agentID string, env protocol.Envelope) {
 	// If this is the first message from a relayed agent (AgentInfo),
 	// register it like a direct connection.
 	if env.Type == "agent_info" || (env.Result != nil && agentID == "") {
 		var info protocol.AgentInfo
 		if err := json.Unmarshal(env.Result, &info); err == nil {
+			// P31-F3 (ported): keep the id this frame arrived under before it
+			// is replaced. At this site the id about to be REGISTERED is the
+			// bare published name (unlike site 1, which composes
+			// relay/<link>/<name>), so the bare name here IS already the
+			// canonical form the deny list holds — asking the canonicaliser
+			// would strip a prefix that was never added and refuse every
+			// legitimate re-registration. The arrival id is asked as well, so
+			// an operator who revoked the composed instance is honoured.
+			arrivalID := agentID
 			agentID = info.Name
 			if agentID == "" {
 				agentID = fmt.Sprintf("relay-agent-%d", time.Now().UnixMilli())
+			}
+			relayedID := arrivalID
+			if relayedID == "" || !strings.HasPrefix(relayedID, "relay/") {
+				relayedID = fmt.Sprintf("relay/%s/%s", session.relayID, agentID)
+			}
+			// Checked BEFORE registry.Register — the registration IS the
+			// admission — and the channel is torn down, so a revoked peer does
+			// not keep a live virtual connection by re-registering on it.
+			if s.IsAgentRevoked(agentID) || (arrivalID != "" && s.IsAgentRevoked(arrivalID)) {
+				s.refuseRelayChannel(session, chanID, revokeRefusal(relayedID, agentID))
+				log.Printf("[server] relayed agent %s REFUSED at registration: revoked (link %s channel %d, matched bare name %q)",
+					relayedID, session.relayID, chanID, agentID)
+				session.channelsMu.Lock()
+				if vc, ok := session.channels[chanID]; ok {
+					delete(session.channels, chanID)
+					vc.agentID = ""
+				}
+				session.channelsMu.Unlock()
+				return
 			}
 			s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities)
 			s.sessions.CreateSession(agentID)
