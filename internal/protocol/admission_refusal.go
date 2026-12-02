@@ -38,6 +38,25 @@ const CodeAgentRouteIDMismatch = "AGENT_ROUTE_ID_MISMATCH"
 // both causes, because telling a peer which half it got wrong is an oracle.
 const CodePeerAdmittedDenied = "PEER_ADMITTED_DENIED"
 
+// CodePeerSecRequired is the posture statement P31-12 speaks on L1 and P31-10A
+// speaks on the AGENT half of the sealed L2 handshake: "this peer demands a
+// sealed session and the other side cannot give it". Defined here beside the
+// other wire codes because the server that refuses and the agent that
+// classifies must agree on ONE string — server.RefusalPeerSecRequired is an
+// alias of this constant, never a second literal.
+//
+// It is a POSTURE code, not an identity one: the peer is not wrong, it is too
+// old (or unconfigured) for what the posture demands. Redialing cannot change
+// the answer, which is why IsTerminalRefusalCode names the family.
+const CodePeerSecRequired = "PEER_SEC_REQUIRED"
+
+// CodeAgentSecKeyUnavailable is P31-10A's own fail-closed code: a client holding
+// an `off`-excluded duty to offer a sealed session could not read or persist its
+// K2, so it refuses to register rather than present an identity that will not
+// survive a restart. One code, distinct from PEER_SEC_REQUIRED, because the fix
+// is different: this one is "this host's state directory is unwritable", the
+// other is "the peer does not speak sealing".
+const CodeAgentSecKeyUnavailable = "AGENT_SEC_KEY_UNAVAILABLE"
 
 // AdmissionRefusal builds the typed refusal frame: the stable code, the human
 // reason (which quotes the limit and the link), and limit/current as structured

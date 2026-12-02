@@ -16,8 +16,8 @@ import (
 
 	"github.com/falke-ai-circuit/probe/internal/agent"
 	"github.com/falke-ai-circuit/probe/internal/platform"
-	"github.com/falke-ai-circuit/probe/internal/version"
 	_ "github.com/falke-ai-circuit/probe/internal/server"
+	"github.com/falke-ai-circuit/probe/internal/version"
 )
 
 // configB64 is injected at build time via -ldflags "-X main.configB64=...".
@@ -47,7 +47,13 @@ type ConfigFile struct {
 	Capabilities []string `json:"capabilities"`
 	// P19-01: pointer so an explicit "e2e_enabled": false is honoured while
 	// an absent field resolves to default-on via resolveE2EEnabled.
-	E2EEnabled   *bool    `json:"e2e_enabled,omitempty"`
+	E2EEnabled *bool `json:"e2e_enabled,omitempty"`
+	// P31-10A: the sealed-session posture and its material, read by this
+	// entrypoint too so `probe connect` and probe-client are one contract.
+	// Absent/"" = off, i.e. today's behaviour.
+	AgentSec          string `json:"agent_sec"`
+	AgentSecServerPin string `json:"agent_sec_server_pin"`
+	AgentSecMinter    string `json:"agent_sec_minter"`
 }
 
 // runConnect starts the PROBE client/agent (leaf node).
@@ -182,7 +188,7 @@ func runConnect(args []string) {
 
 	cfg := agent.Config{
 		Mode:           "outbound",
-		Version:         version.Display(),
+		Version:        version.Display(),
 		URL:            fcfg.Server,
 		Addr:           fcfg.Listen,
 		Token:          tokenVal,
@@ -203,15 +209,26 @@ func runConnect(args []string) {
 		// e2e_enabled overrides explicitly (pointer, absent = default on).
 		// P23-14 (a): --e2e, when passed, overrides the config value; absent
 		// both, the default is on.
-		E2EEnabled:      connectE2EPosture(*e2eFlag, e2eExplicit, fcfg.E2EEnabled),
+		E2EEnabled:     connectE2EPosture(*e2eFlag, e2eExplicit, fcfg.E2EEnabled),
 		ConfigPath:     *configPath,
 		EmbeddedConfig: configB64 != "",
 		CanaryMode:     *canaryMode,
 		CanaryOldPID:   *canaryOldPID,
 		StatusPath:     *statusFile,
+		// P31-10A: the same operator contract probe-client reads. Validated
+		// before the agent is built so a typo exits here with the value named
+		// rather than becoming a silently-off dial loop.
+		AgentSec:          strings.TrimSpace(fcfg.AgentSec),
+		AgentSecServerPin: strings.TrimSpace(fcfg.AgentSecServerPin),
+		AgentSecMinter:    strings.TrimSpace(fcfg.AgentSecMinter),
 	}
 
-
+	// P31-10A: refuse an unusable posture at startup, by name. New() would log
+	// and fall back to off; an entrypoint can do better than a log line.
+	if _, perr := agent.ParseAgentSecPosture(cfg.AgentSec); perr != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", perr)
+		os.Exit(1)
+	}
 
 	// Ensure the WebSocket URL includes the /ws path the server expects
 	if cfg.URL != "" && !strings.Contains(cfg.URL, "/ws") {
@@ -346,6 +363,7 @@ func runInteractive(ag *agent.Agent) {
 		log.Printf("stdin error: %v", err)
 	}
 }
+
 // connectE2EPosture resolves the agent's E2E posture for runConnect (P23-14 a).
 // Precedence: an explicit --e2e flag wins over the config file's e2e_enabled;
 // with the flag absent the config pointer decides (absent = default true per

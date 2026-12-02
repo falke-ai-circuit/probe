@@ -64,6 +64,11 @@ type clientFlags struct {
 	// with the flag absent the config pointer decides (absent = default on).
 	e2eFlag     bool
 	e2eExplicit bool
+	// P31-10A: the sealed-session posture. Empty (the default) preserves
+	// today's behaviour exactly — the flag's mere existence must not change a
+	// single dial, which is why its default is "" and not "dual".
+	agentSec     string
+	agentSecSeen bool
 }
 
 // parseClientArgs parses the argv of the probe-client entrypoint. It is the
@@ -90,6 +95,9 @@ func parseClientArgs(argv []string) (clientFlags, error) {
 		if f.Name == "e2e" {
 			out.e2eExplicit = true
 		}
+		if f.Name == "agent-sec" {
+			out.agentSecSeen = true
+		}
 	})
 	if fs.NArg() > 0 {
 		return out, fmt.Errorf("unexpected arguments: %v", fs.Args())
@@ -107,6 +115,14 @@ func newClientFlagSet(out *clientFlags) *flag.FlagSet {
 	fs.BoolVar(&out.e2eFlag, "e2e", false, "Force E2E payload encryption on (overrides the config file's e2e_enabled)")
 	fs.BoolVar(&out.canary, "canary", false, "Canary mode: connect, prove healthy, then swap into canonical path and stop the old process")
 	fs.IntVar(&out.canaryOldPID, "canary-old-pid", 0, "PID of the old process to stop after a successful swap")
+	// P31-10A: the sealed L2 handshake posture for this CLIENT.
+	//
+	// Default "" — resolves to off, which is today's behaviour: no hello frame,
+	// no key read, byte-identical registration. The flag exists in this release
+	// so an operator can opt a host into `dual` or `require`; the release that
+	// introduces the mechanism does not turn it on (the same rule P31-10 states
+	// for --agent-sec on the server).
+	fs.StringVar(&out.agentSec, "agent-sec", "", "Sealed L2 handshake posture for this agent: off (default) | dual | require. off = dial exactly as before (no sec_hello, no K2 read); dual = offer the sealed handshake and fall back to plaintext when the server does not answer it (the session is then labelled plaintext); require = refuse to register plaintext, failing closed with PEER_SEC_REQUIRED. Offering also needs agent_sec_server_pin (the server's pinned K1) and agent_sec_minter in the config")
 	return fs
 }
 
@@ -140,6 +156,27 @@ type ConfigFile struct {
 	// verbatim; absent resolves to default-on (P19-01 §11.4 posture) via
 	// connectE2EPosture.
 	E2EEnabled *bool `json:"e2e_enabled"`
+	// P31-10A: the sealed-session posture and its two pieces of material.
+	// Present in BOTH client config schemas (this one and cmd/probe/connect.go)
+	// because they are one operator contract: the same agent binary reads them
+	// whether it was started as probe-client or `probe connect`.
+	//
+	// AgentSec absent/"" is off — an existing config file that names none keeps
+	// dialling exactly as it did.
+	AgentSec          string `json:"agent_sec"`
+	AgentSecServerPin string `json:"agent_sec_server_pin"`
+	AgentSecMinter    string `json:"agent_sec_minter"`
+}
+
+// agentSecFromFlagOrConfig is the P31-10A precedence rule, mirroring
+// connectE2EPosture: an explicitly passed --agent-sec wins, otherwise the
+// config file decides, otherwise "" (which resolves to off). No default is
+// invented here — the shipped posture is the absence of a decision.
+func agentSecFromFlagOrConfig(flagVal string, flagSeen bool, cfgVal string) string {
+	if flagSeen {
+		return strings.TrimSpace(flagVal)
+	}
+	return strings.TrimSpace(cfgVal)
 }
 
 // resolveE2EEnabled is the P19-01 default-on resolver (single precedence
@@ -401,6 +438,11 @@ func runClient() {
 		E2EEnabled:   connectE2EPosture(opts.e2eFlag, opts.e2eExplicit, fcfg.E2EEnabled),
 		CanaryMode:   opts.canary,
 		CanaryOldPID: opts.canaryOldPID,
+		// P31-10A: the flag, when passed, overrides the config file's
+		// agent_sec; with the flag absent the file decides (absent = off).
+		AgentSec:          agentSecFromFlagOrConfig(opts.agentSec, opts.agentSecSeen, fcfg.AgentSec),
+		AgentSecServerPin: strings.TrimSpace(fcfg.AgentSecServerPin),
+		AgentSecMinter:    strings.TrimSpace(fcfg.AgentSecMinter),
 	}
 
 	// Ensure the WebSocket URL includes the /ws path the server expects

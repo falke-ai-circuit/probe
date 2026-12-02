@@ -26,6 +26,7 @@ package session
 //     logged; the mode is re-asserted after every write.
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
@@ -69,8 +70,21 @@ var (
 // complete key. Whichever rename lands last wins and the loser's next read
 // returns the winner's key — the same outcome as a serialised first boot.
 func LoadOrCreateIdentity(storeDir, id string) (Identity, error) {
+	return loadOrCreateIdentityIn(storeDir, ServerIdentityFileName, id)
+}
+
+// loadOrCreateIdentityIn is the machinery both principals share (P31-10A split
+// it out so K1 and K2 cannot drift). fileName is the only difference: a server
+// keeps server_identity.key beside servers.json, an agent keeps
+// agent_identity.key in its state directory. Everything that makes the file
+// trustworthy — 0700/0600, atomic publish, read-back verification, refusal
+// rather than repair — is here, once, for both.
+func loadOrCreateIdentityIn(storeDir, fileName, id string) (Identity, error) {
 	if storeDir == "" {
 		return Identity{}, fmt.Errorf("%w: empty store dir", ErrIdentityStore)
+	}
+	if fileName == "" {
+		return Identity{}, fmt.Errorf("%w: empty key file name", ErrIdentityStore)
 	}
 	dir := filepath.Clean(storeDir)
 	if err := os.MkdirAll(dir, serverIdentityDirMode); err != nil {
@@ -89,13 +103,13 @@ func LoadOrCreateIdentity(storeDir, id string) (Identity, error) {
 		}
 	}
 
-	path := filepath.Join(dir, ServerIdentityFileName)
+	path := filepath.Join(dir, fileName)
 	seed, err := readSeed(path)
 	switch {
 	case err == nil:
 		return NewIdentity(id, seed)
 	case errors.Is(err, os.ErrNotExist):
-		return mintIdentity(path, id)
+		return mintIdentity(path, fileName, id)
 	default:
 		return Identity{}, err
 	}
@@ -130,7 +144,15 @@ func readSeed(path string) ([]byte, error) {
 // mintIdentity generates a seed, persists it, and returns the identity that
 // seed denotes. The persisted bytes are the seed and only the seed: the public
 // key is derived on every load, so a file cannot disagree with itself.
-func mintIdentity(path, id string) (Identity, error) {
+//
+// P31-10A added the READ-BACK. Until this unit "persisted" meant "writeSeedAtomic
+// returned nil", which is a statement about the syscall and not about the file: a
+// full filesystem that accepts the write and loses it, a sync that lies, or a
+// directory the process cannot re-read all produce a nil error and a key that
+// does not exist on the next start. The caller is about to publish this key as
+// its identity, so the property that must hold is "the seed I am using is on
+// disk", and the only way to know that is to read it back and compare bytes.
+func mintIdentity(path, fileName, id string) (Identity, error) {
 	seed := make([]byte, ed25519.SeedSize)
 	if _, err := io.ReadFull(rand.Reader, seed); err != nil {
 		return Identity{}, fmt.Errorf("%w: entropy for seed: %v", ErrIdentityStore, err)
@@ -142,8 +164,26 @@ func mintIdentity(path, id string) (Identity, error) {
 	if err := writeSeedAtomic(path, seed); err != nil {
 		return Identity{}, err
 	}
-	log.Printf("[session] minted server identity %s fp=%s at %s", ident.ID, ident.Fingerprint()[:16], path)
+	// FAIL CLOSED ON A WRITE THAT DID NOT LAND. A key that is not on disk must
+	// never be used: the next start would mint a different one and every pin
+	// would mismatch.
+	back, err := readSeed(path)
+	if err != nil {
+		return Identity{}, fmt.Errorf("%w: %s did not read back after mint: %v", ErrIdentityStore, path, err)
+	}
+	if !bytes.Equal(back, seed) {
+		return Identity{}, fmt.Errorf("%w: %s holds different bytes than were minted (write did not land)", ErrIdentityStore, path)
+	}
+	log.Printf("[session] minted %s %s fp=%s at %s", keyKind(fileName), ident.ID, ident.Fingerprint()[:16], path)
 	return ident, nil
+}
+
+// keyKind names which principal a key file belongs to, for the log line only.
+func keyKind(fileName string) string {
+	if fileName == AgentIdentityFileName {
+		return "agent identity (K2)"
+	}
+	return "server identity (K1)"
 }
 
 // writeSeedAtomic publishes the seed with tmp+fsync+rename so a reader never

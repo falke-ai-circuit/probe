@@ -111,6 +111,18 @@ func TestP3106SessionLibraryHasNoProductionCaller(t *testing.T) {
 		// the same package and the same job — the uplink socket, not the
 		// per-agent relayed path — so §10.1's hazard still does not apply.
 		filepath.Join("internal", "relay", "relay.go"): false,
+		// P31-10A ADDED ONE, and it is the unit's whole point: the AGENT half of
+		// the sealed L2 handshake is a client, and a client that offers a session
+		// must hold K2, build the same transcript and derive the same keys. That
+		// makes internal/agent a production importer for the first time.
+		//
+		// §10.1's hazard is UNTOUCHED by this addition, and the distinction is
+		// the reason it is safe: agent_sec.go runs on the AGENT's own outbound
+		// socket, which is the direct-arrival path — the agent is one of the two
+		// parties to the handshake, so it must be able to do the arithmetic.
+		// relay_ws.go is still absent, still for the original reason: the
+		// blind-relay path must not try to decrypt a per-agent key it never held.
+		filepath.Join("internal", "agent", "agent_sec.go"): false,
 	}
 	var unexpected []string
 	for _, off := range offenders {

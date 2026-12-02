@@ -1,0 +1,604 @@
+package agent
+
+// P31-10A — the AGENT half of the sealed §4.1 handshake: K2, the offer, the
+// posture, and the verification of the server's answer.
+//
+// P31-10 armed the SERVER side behind --agent-sec and said in place
+// (internal/server/agent_sec.go:43-49) that the agent half did not exist: no K2
+// material in the tree, no client that offers. This file is that half. It is a
+// CLIENT, so every decision here is about what this process will and will not
+// accept from a peer it does not control.
+//
+// POSTURE (the server's vocabulary, extended by the one word a client needs):
+//
+//	off     (DEFAULT) today's behaviour. No hello frame, no key is read, no file
+//	        is touched. Byte-identical registration — an agent under `off` dials
+//	        a v1.20.5 server exactly as it always did.
+//	dual    offer the sealed handshake, and if the offer is not answered, fall
+//	        back to plaintext on a FRESH socket after closing the offered one.
+//	        This is the rollout posture: a fleet where only some servers speak
+//	        sealing must still connect, and the session that results is labelled
+//	        plaintext, never "sealed".
+//	require the offer must complete. A refusal, no answer, or a missing pin is a
+//	        fail-closed stop with ONE named code — PEER_SEC_REQUIRED, the same
+//	        string the server's L1 layer speaks for "this peer is too old for
+//	        what the posture demands". Nothing is registered.
+//
+// WHY `require` IS A CLIENT WORD AND NOT `enforce`. The server refuses
+// `enforce` by name (parseAgentSecPosture) because turning enforcement on for a
+// whole fleet is a separate act. A CLIENT requiring a sealed session only
+// constrains itself: it refuses to speak plaintext to anybody, which is safe to
+// offer as a posture because the failure mode is "this agent does not connect",
+// not "this server admitted the wrong peer".
+//
+// THE OLD-SERVER HAZARD, NAMED BECAUSE IT IS THE WHOLE COMPATIBILITY PROBLEM.
+// A v1.20.5 server reads the first frame as agent_info. Our offer IS a first
+// frame, so that server parses a hello as an empty AgentInfo and registers the
+// minted fallback id a0-<hostname>. There is no way to make an old server
+// *understand* the offer — the frame is whatever it is. What this file does
+// instead: (a) the shipped default never sends it at all, so no existing
+// deployment changes behaviour; (b) under `dual` an unanswered offer closes that
+// socket — the old server's phantom row is dropped by its own teardown — and the
+// agent reconnects without offering, so the real registration happens on a clean
+// socket and the fleet keeps working; (c) the "no answer" result is REMEMBERED
+// for the life of the process, so the wasted dial happens once and not on every
+// reconnect. TestP3110A_OldServerStillWorks pins (b) and (c) against a server
+// that ignores the hello.
+//
+// WHAT THIS FILE DOES NOT CLAIM. A completed handshake yields keys; sealing the
+// traffic with them is a later unit (the same limit P31-12 states for L1). No
+// field here says a session's payload is encrypted, and SecState reports the
+// negotiation label only.
+
+import (
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/falke-ai-circuit/probe/internal/protocol"
+	"github.com/falke-ai-circuit/probe/internal/session"
+	"github.com/gorilla/websocket"
+)
+
+// The posture vocabulary. off and dual are the SERVER's exact strings (the
+// operator types one vocabulary, not two); require is the client-side strictness
+// described above.
+const (
+	AgentSecOff     = "off"
+	AgentSecDual    = "dual"
+	AgentSecRequire = "require"
+
+	// DefaultAgentSec is what a Config that names no posture gets. Named, not
+	// inlined, so a cell asserts it.
+	DefaultAgentSec = AgentSecOff
+)
+
+// Wire frames, spelled exactly as internal/server/agent_sec.go parses them. A
+// second spelling of "sec_hello" would be a second protocol.
+const (
+	secFrameHello     = "sec_hello"
+	secFrameChallenge = "sec_challenge"
+	secFrameSealed    = "sec_sealed"
+	secFrameFinish    = "sec_finish"
+)
+
+// secOfferWait bounds the wait for the server's first handshake answer. Short on
+// purpose: it is the whole cost a `dual` agent pays when it dials a server that
+// ignores the offer, and it happens at most once per process.
+var secOfferWait = 3 * time.Second
+
+// ParseAgentSecPosture validates a posture string from a flag or config file.
+// An unknown value is an ERROR, never a silent fallback: an operator who typed
+// `enforce` (or a typo) must not be given `off` with no complaint.
+func ParseAgentSecPosture(v string) (string, error) {
+	switch lower := strings.ToLower(strings.TrimSpace(v)); lower {
+	case "", AgentSecOff:
+		return AgentSecOff, nil
+	case AgentSecDual:
+		return AgentSecDual, nil
+	case AgentSecRequire:
+		return AgentSecRequire, nil
+	case "enforce":
+		return "", fmt.Errorf("agent-sec: %q is the SERVER's word; a client requiring a sealed session says %q (its failure mode is this agent not connecting, not a peer being admitted)", v, AgentSecRequire)
+	}
+	return "", fmt.Errorf("agent-sec: %q is not a posture (want %s, %s or %s)", v, AgentSecOff, AgentSecDual, AgentSecRequire)
+}
+
+// resolveAgentSecPosture is the CONSTRUCTOR-side resolver. It cannot return an
+// error (New returns an *Agent), so an unknown value is reported loudly and
+// treated as off — the safe posture — rather than silently accepted as sealing.
+// The entrypoints validate through ParseAgentSecPosture first and exit(1), so
+// this branch is only reachable from a caller that built a Config by hand.
+func resolveAgentSecPosture(v string) string {
+	p, err := ParseAgentSecPosture(v)
+	if err != nil {
+		log.Printf("[agent-sec] IGNORING unusable posture %q (%v); this agent will dial as %s", v, err, AgentSecOff)
+		return AgentSecOff
+	}
+	return p
+}
+
+// SealedRefusal is the client's typed fail-closed answer: the server named a
+// code, or (no answer / missing configuration) this client applied its own. It
+// carries the code so the operator reads one string, and the reason so the log
+// says what to change.
+type SealedRefusal struct {
+	Code   string
+	Reason string
+}
+
+func (e *SealedRefusal) Error() string {
+	return fmt.Sprintf("agent-sec: %s: %s", e.Code, e.Reason)
+}
+
+// IsSealedRefusal reports whether err is this package's typed fail-closed
+// refusal, and returns its code. One type, so a caller cannot mistake a dial
+// fault for a posture statement.
+func IsSealedRefusal(err error) (string, bool) {
+	var r *SealedRefusal
+	if errors.As(err, &r) {
+		return r.Code, true
+	}
+	return "", false
+}
+
+// sealedClientSession is one negotiated session as the CLIENT holds it. It
+// records what happened; it does not claim the payload is sealed.
+type sealedClientSession struct {
+	serverID   string
+	transcript string
+	kdfName    string
+	at         time.Time
+	keys       *session.Keys
+}
+
+// secClientState is the per-process handshake state: the K2 identity (minted
+// once, reloaded thereafter), the negotiated session for the live connection,
+// and the learned fact that a peer does not answer offers.
+type secClientState struct {
+	mu sync.Mutex
+	// identity is the K2 for this agent. Loaded on first offer and kept: the
+	// FILE is the source of truth (LoadOrCreateAgentIdentity re-reads it), so
+	// keeping the value only avoids a syscall per reconnect.
+	identity *session.Identity
+	// innErr is the identity load failure, kept so a retry does not re-log the
+	// same read-only-directory error on every dial.
+	innErr error
+	// live is the session negotiated on the CURRENT socket, nil when this
+	// connection is plaintext.
+	live *sealedClientSession
+	// unsupported is set once a peer has failed to answer an offer. It stops
+	// this process offering again: the answer cannot change for a peer that
+	// speaks no sealing, and re-offering would cost a phantom registration on
+	// every reconnect.
+	unsupported bool
+	// refusals is how many offers this process has had refused, for the log.
+	refusals int
+}
+
+// SecState reports the label of the CURRENT session, in the server's closed
+// vocabulary: "sealed" only after a verified sec_sealed on the live socket,
+// "plaintext" otherwise. Never a posture, never a prediction.
+func (a *Agent) SecState() string {
+	a.secMu.Lock()
+	defer a.secMu.Unlock()
+	if a.sec == nil || a.sec.live == nil {
+		return agentSecStatePlaintext
+	}
+	return agentSecStateSealed
+}
+
+const (
+	agentSecStatePlaintext = "plaintext"
+	agentSecStateSealed    = "sealed"
+)
+
+// agentSec is the lazy state accessor.
+func (a *Agent) agentSec() *secClientState {
+	a.secMu.Lock()
+	defer a.secMu.Unlock()
+	if a.sec == nil {
+		a.sec = &secClientState{}
+	}
+	return a.sec
+}
+
+// K2Identity returns this agent's K2, minting it once into the agent's durable
+// state directory and reloading the same key on every later start. It is
+// exported so a test (and, later, the enrollment/builder path) can read the
+// public key that will be presented.
+func (a *Agent) K2Identity() (session.Identity, error) {
+	st := a.agentSec()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.identity != nil {
+		return *st.identity, nil
+	}
+	if st.innErr != nil {
+		return session.Identity{}, st.innErr
+	}
+	// The store is the directory the agent ALREADY keeps durable state in
+	// (P8-04's spool dir): Config.StateDir, else PROBE_STATE_DIR, else
+	// <config dir>/state. Not a second location, and not the working directory,
+	// which changes between a service start and a console start.
+	dir := a.stateDir()
+	ident, err := session.LoadOrCreateAgentIdentity(dir, a.cfg.Name)
+	if err != nil {
+		st.innErr = err
+		return session.Identity{}, err
+	}
+	st.identity = &ident
+	return ident, nil
+}
+
+// serverPin decodes the pinned K1 for the server this agent talks to.
+//
+// A pin is REQUIRED to offer. P31-06 refuses trust-on-first-use for the server's
+// pin table and the client half must hold the same line: a signature verified
+// against the key the peer just handed us proves nothing except that the peer
+// can sign.
+func (a *Agent) serverPin() (ed25519.PublicKey, error) {
+	raw := strings.TrimSpace(a.cfg.AgentSecServerPin)
+	if raw == "" {
+		return nil, fmt.Errorf("no server K1 pin configured (agent_sec_server_pin): a sealed session is verified against the PINNED key, never against the key the peer presents")
+	}
+	// Hex is what an operator copies out of a key file or a config dump; base64
+	// is what a JSON body carries. BOTH are the 32-byte PUBLIC KEY. They are not
+	// Identity.Fingerprint(), which is SHA-256 OVER the key: a fingerprint is for
+	// a human to compare, a pin is for the verifier to check a signature with,
+	// and confusing the two would produce a pin that can never verify.
+	if b, err := hex.DecodeString(raw); err == nil && len(b) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(b), nil
+	}
+	if b, err := base64.StdEncoding.DecodeString(raw); err == nil && len(b) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(b), nil
+	}
+	return nil, fmt.Errorf("server K1 pin %q is not a %d-byte key in hex or base64", raw, ed25519.PublicKeySize)
+}
+
+// offerSealedHandshake runs §4.1 steps 1-4 as the CLIENT. It writes the hello,
+// reads the challenge, signs T with K2, writes the finish, reads sec_sealed and
+// verifies the server's signature against the PINNED K1.
+//
+// Every returned error is either *SealedRefusal (a posture answer) or a transport
+// fault; the caller treats the first as a decision and the second as a retry.
+func (a *Agent) offerSealedHandshake(conn *websocket.Conn) (*sealedClientSession, error) {
+	ident, err := a.K2Identity()
+	if err != nil {
+		return nil, &SealedRefusal{Code: protocol.CodeAgentSecKeyUnavailable,
+			Reason: fmt.Sprintf("K2 key material is unusable, refusing to offer a session this agent cannot prove: %v", err)}
+	}
+	pin, err := a.serverPin()
+	if err != nil {
+		return nil, &SealedRefusal{Code: protocol.CodePeerSecRequired, Reason: err.Error()}
+	}
+	minter := strings.TrimSpace(a.cfg.AgentSecMinter)
+	agentID := strings.TrimSpace(a.cfg.Name)
+	if minter == "" || agentID == "" {
+		// The transcript's ids are not optional: T is built from them, and the
+		// server refuses a hello that names no minter. Nothing in this tree mints
+		// agent ids yet (P31-13), so this is configuration, not a default.
+		return nil, &SealedRefusal{Code: protocol.CodePeerSecRequired,
+			Reason: "cannot offer a sealed session: agent_sec_minter and the agent name are both required (the transcript's minter_id and agent_id); nothing in this build mints them yet"}
+	}
+
+	curve := ecdh.X25519()
+	ephKey, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("agent ephemeral: %w", err)
+	}
+	cnonce := make([]byte, 32)
+	if _, err := rand.Read(cnonce); err != nil {
+		return nil, fmt.Errorf("agent nonce: %w", err)
+	}
+	ephA := ephKey.PublicKey().Bytes()
+
+	offer, _ := json.Marshal(protocol.Envelope{
+		Type: secFrameHello,
+		Result: json.RawMessage(mustMarshal(map[string]interface{}{
+			"type":      secFrameHello,
+			"v":         1,
+			"minter_id": minter,
+			"agent_id":  agentID,
+			"eph_a":     base64.StdEncoding.EncodeToString(ephA),
+			"cnonce":    base64.StdEncoding.EncodeToString(cnonce),
+			"agent_pub": base64.StdEncoding.EncodeToString(ident.Pub),
+			"ts":        time.Now().Unix(),
+		})),
+	})
+	// The hello goes through writeMessage so the E2E posture is respected: an
+	// E2E-active server decrypts its first frame before parsing it. Every frame
+	// AFTER this one is written raw, because that is exactly what the server half
+	// reads (conn.ReadMessage + json.Unmarshal in negotiateSealedHandshake).
+	if err := a.writeMessage(conn, rawEnvelope(offer)); err != nil {
+		return nil, fmt.Errorf("write %s: %w", secFrameHello, err)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(secOfferWait))
+	_, data, err := conn.ReadMessage()
+	_ = conn.SetReadDeadline(time.Time{})
+	if err != nil {
+		return nil, errSealedNoAnswer
+	}
+	var frame protocol.Envelope
+	if uerr := json.Unmarshal(data, &frame); uerr != nil {
+		return nil, errSealedNoAnswer
+	}
+	// A refusal arrives in the protocol's own error envelope. Under `require` it
+	// is the answer; under `dual` the caller falls back to a fresh plaintext
+	// socket, loudly.
+	if frame.Type == "error" && frame.Error != nil {
+		return nil, &SealedRefusal{Code: frame.Error.Code, Reason: frame.Error.Message}
+	}
+	if frame.Type != secFrameChallenge || frame.Result == nil {
+		return nil, errSealedNoAnswer
+	}
+	var ch struct {
+		ServerID string `json:"server_id"`
+		EphS     string `json:"eph_s"`
+		SNonce   string `json:"snonce"`
+	}
+	if uerr := json.Unmarshal(frame.Result, &ch); uerr != nil {
+		return nil, fmt.Errorf("%w: sec_challenge is not decodable", session.ErrTranscriptField)
+	}
+	ephS, derr := base64.StdEncoding.DecodeString(ch.EphS)
+	if derr != nil || len(ephS) != 32 {
+		return nil, fmt.Errorf("%w: eph_s is not a 32-byte key", session.ErrTranscriptField)
+	}
+	snonce, derr := base64.StdEncoding.DecodeString(ch.SNonce)
+	if derr != nil || len(snonce) != 32 {
+		return nil, fmt.Errorf("%w: snonce is not a 32-byte nonce", session.ErrTranscriptField)
+	}
+
+	t, err := session.BuildTranscript(session.TranscriptInput{
+		MinterID: minter,
+		AgentID:  agentID,
+		ServerID: ch.ServerID,
+		EphA:     ephA,
+		EphS:     ephS,
+		CNonce:   cnonce,
+		SNonce:   snonce,
+	})
+	if err != nil {
+		return nil, err
+	}
+	sig, err := ident.Sign(t)
+	if err != nil {
+		return nil, fmt.Errorf("sign transcript: %w", err)
+	}
+	finish, _ := json.Marshal(protocol.Envelope{
+		Type: secFrameFinish,
+		Result: json.RawMessage(mustMarshal(map[string]interface{}{
+			"type":  secFrameFinish,
+			"sig_a": base64.StdEncoding.EncodeToString(sig),
+		})),
+	})
+	if err := conn.WriteMessage(websocket.TextMessage, finish); err != nil {
+		return nil, fmt.Errorf("write %s: %w", secFrameFinish, err)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(secOfferWait))
+	_, data, err = conn.ReadMessage()
+	_ = conn.SetReadDeadline(time.Time{})
+	if err != nil {
+		return nil, errSealedNoAnswer
+	}
+	var ack protocol.Envelope
+	if uerr := json.Unmarshal(data, &ack); uerr != nil {
+		return nil, fmt.Errorf("%w: sec_sealed is not decodable", session.ErrTranscriptField)
+	}
+	if ack.Type == "error" && ack.Error != nil {
+		return nil, &SealedRefusal{Code: ack.Error.Code, Reason: ack.Error.Message}
+	}
+	if ack.Type != secFrameSealed || ack.Result == nil {
+		return nil, fmt.Errorf("expected one %s frame, got %q", secFrameSealed, ack.Type)
+	}
+	var sealed struct {
+		ServerID   string `json:"server_id"`
+		ServerPub  string `json:"server_pub"`
+		SigS       string `json:"sig_s"`
+		Transcript string `json:"transcript"`
+		KDF        string `json:"kdf"`
+		SecState   string `json:"sec_state"`
+	}
+	if uerr := json.Unmarshal(ack.Result, &sealed); uerr != nil {
+		return nil, fmt.Errorf("%w: sec_sealed is not decodable", session.ErrTranscriptField)
+	}
+	// The server must have signed the transcript THIS client built. A server that
+	// answers with a different T is answering a different handshake.
+	if sealed.Transcript != "" && !strings.EqualFold(sealed.Transcript, t.Hex()) {
+		return nil, &SealedRefusal{Code: protocol.CodePeerSecRequired,
+			Reason: fmt.Sprintf("server signed transcript %s but this client built %s", sealed.Transcript, t.Hex())}
+	}
+	if sealed.SecState != "" && sealed.SecState != agentSecStateSealed {
+		return nil, &SealedRefusal{Code: protocol.CodePeerSecRequired,
+			Reason: fmt.Sprintf("server answered a sealed handshake but reported sec_state %q", sealed.SecState)}
+	}
+	sigS, derr := base64.StdEncoding.DecodeString(sealed.SigS)
+	if derr != nil || len(sigS) != ed25519.SignatureSize {
+		return nil, &SealedRefusal{Code: protocol.CodePeerSecRequired,
+			Reason: "sec_sealed carries no 64-byte server signature"}
+	}
+	// THE PIN, NOT THE PRESENTED KEY. Verify against the configured K1, and only
+	// then compare the presented key to it — the order matters for the message,
+	// not for the security: both halves are the pin.
+	if err := session.Verify(pin, t, sigS); err != nil {
+		return nil, &SealedRefusal{Code: protocol.CodePeerSecRequired,
+			Reason: fmt.Sprintf("server signature does not verify against the pinned K1: %v (server presented fp %s)", err, fpOfB64(sealed.ServerPub))}
+	}
+	if sealed.ServerPub != "" && !strings.EqualFold(sealed.ServerPub, base64.StdEncoding.EncodeToString(pin)) {
+		return nil, &SealedRefusal{Code: protocol.CodePeerSecRequired,
+			Reason: fmt.Sprintf("server presented fp %s, pinned fp %s", fpOfB64(sealed.ServerPub), session.Identity{Pub: pin}.Fingerprint())}
+	}
+
+	// Keys: X25519 over the two ephemerals, salted with both nonces, separated by
+	// T — the same schedule the server derived. Held for the later payload-sealing
+	// unit; nothing in this file encrypts with them.
+	serverPub, kerr := curve.NewPublicKey(ephS)
+	if kerr != nil {
+		return nil, fmt.Errorf("%w: eph_s is not an X25519 key", session.ErrTranscriptField)
+	}
+	shared, kerr := ephKey.ECDH(serverPub)
+	if kerr != nil {
+		return nil, fmt.Errorf("ecdh: %w", kerr)
+	}
+	salt := append(append([]byte{}, cnonce...), snonce...)
+	keys, kerr := session.DeriveKeys(session.DefaultKDF(), shared, salt, t)
+	if kerr != nil {
+		return nil, kerr
+	}
+
+	log.Printf("[agent-sec] sealed session negotiated with server %s (kdf=%s, T=%s)", ch.ServerID, keys.KDFName(), t.Hex()[:16])
+	return &sealedClientSession{
+		serverID:   ch.ServerID,
+		transcript: t.Hex(),
+		kdfName:    keys.KDFName(),
+		at:         time.Now().UTC(),
+		keys:       keys,
+	}, nil
+}
+
+// fpOfB64 renders a presented base64 key as a fingerprint for the log, or "?".
+func fpOfB64(b64 string) string {
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		return "?"
+	}
+	return session.Identity{Pub: ed25519.PublicKey(raw)}.Fingerprint()
+}
+
+// errSealedNoAnswer means the peer said nothing usable to the offer. It is the
+// old-server case: no challenge, no refusal, no frame within secOfferWait.
+var errSealedNoAnswer = errors.New("agent-sec: the peer did not answer the sealed offer")
+
+// openSealed runs the offer for one dial and applies the posture to the result.
+//
+// It returns (session, nil) when a sealed session is live, (nil, nil) when the
+// caller must proceed PLAINTEXT on this socket (dual, offer not attempted — the
+// only case, because an attempted-and-unanswered offer closes its socket), and
+// an error when the posture says stop.
+func (a *Agent) openSealed(conn *websocket.Conn) (*sealedClientSession, error) {
+	posture := a.cfg.AgentSec
+	if posture != AgentSecDual && posture != AgentSecRequire {
+		return nil, nil // off: no offer, no key read, no frame
+	}
+	st := a.agentSec()
+	st.mu.Lock()
+	skip := st.unsupported
+	st.mu.Unlock()
+	if skip {
+		if posture == AgentSecRequire {
+			// `require` against a peer already measured as unable to seal is the
+			// same posture statement as a refusal: there is nothing left to try.
+			return nil, &SealedRefusal{Code: protocol.CodePeerSecRequired,
+				Reason: "this process already measured the endpoint as not answering a sealed offer, and the posture is require"}
+		}
+		return nil, nil
+	}
+
+	rec, err := a.offerSealedHandshake(conn)
+	if err == nil {
+		st.mu.Lock()
+		st.live = rec
+		st.mu.Unlock()
+		return rec, nil
+	}
+	var refusal *SealedRefusal
+	if !errors.As(err, &refusal) {
+		// No answer: the peer ignores the offer (a v1.20.5 server). Close THIS
+		// socket — the old server registered a phantom fallback row from our hello
+		// and its own teardown drops it — and remember the fact.
+		st.mu.Lock()
+		st.unsupported = true
+		st.mu.Unlock()
+		_ = conn.Close()
+		if posture == AgentSecRequire {
+			return nil, &SealedRefusal{Code: protocol.CodePeerSecRequired,
+				Reason: fmt.Sprintf("the endpoint did not answer a sealed offer (a v1.20.5 server ignores %s); the posture is require, so this agent refuses to register plaintext", secFrameHello)}
+		}
+		log.Printf("[agent-sec] endpoint did not answer the sealed offer — reconnect will dial plaintext (posture=%s)", posture)
+		return nil, errFallbackPlaintext
+	}
+	// A named refusal.
+	st.mu.Lock()
+	st.refusals++
+	st.mu.Unlock()
+	_ = conn.Close()
+	if posture == AgentSecRequire {
+		return nil, refusal
+	}
+	st.mu.Lock()
+	st.unsupported = true
+	st.mu.Unlock()
+	log.Printf("[agent-sec] server REFUSED the sealed handshake: %s — %s; posture=%s, so this agent will reconnect plaintext (the session is NOT sealed and says so)", refusal.Code, refusal.Reason, posture)
+	return nil, errFallbackPlaintext
+}
+
+// errFallbackPlaintext tells runOutbound to reconnect without offering. Not an
+// error the operator must act on: it is `dual` doing exactly what dual means.
+var errFallbackPlaintext = errors.New("agent-sec: falling back to a plaintext dial")
+
+// agentInfoEnvelope builds the registration frame. Split out so the sealed path
+// can write the SAME bytes raw.
+func (a *Agent) agentInfoEnvelope() protocol.Envelope {
+	info := protocol.AgentInfo{
+		Name:            a.cfg.Name,
+		Version:         VersionForInfo(a.cfg),
+		OS:              getOS(),
+		Arch:            getArch(),
+		Mode:            a.cfg.Mode,
+		ProtocolVersion: "2",
+		Capabilities:    a.advertisedCapabilities(),
+	}
+	return protocol.Envelope{ID: "agent-info", Type: "agent_info", Result: mustMarshal(info)}
+}
+
+// writeRegistration writes agent_info. On a sealed connection it goes out RAW
+// because the server's sealed branch reads it with conn.ReadMessage +
+// json.Unmarshal (server_ws.go, after negotiateSealedHandshake) — a sealed
+// agent_info there would be read as ciphertext and fail to parse. On every other
+// path it goes through writeMessage, so the E2E posture is unchanged.
+func (a *Agent) writeRegistration(conn *websocket.Conn) error {
+	env := a.agentInfoEnvelope()
+	a.secMu.Lock()
+	sealed := a.sec != nil && a.sec.live != nil
+	a.secMu.Unlock()
+	if sealed {
+		data, err := json.Marshal(env)
+		if err != nil {
+			return err
+		}
+		return conn.WriteMessage(websocket.TextMessage, data)
+	}
+	return a.writeMessage(conn, env)
+}
+
+// clearSealedSession drops the live label at teardown: a session whose transport
+// is gone is not sealed, and a stale record must never promote the next row's
+// label (the same rule the server's AgentSecState applies).
+func (a *Agent) clearSealedSession() {
+	a.secMu.Lock()
+	defer a.secMu.Unlock()
+	if a.sec != nil {
+		a.sec.live = nil
+	}
+}
+
+// rawEnvelope re-decodes bytes into an Envelope so writeMessage can take one.
+// The hello is built as bytes because its Result is a hand-built JSON object.
+func rawEnvelope(b []byte) protocol.Envelope {
+	var env protocol.Envelope
+	if err := json.Unmarshal(b, &env); err != nil {
+		return protocol.Envelope{Type: secFrameHello}
+	}
+	return env
+}

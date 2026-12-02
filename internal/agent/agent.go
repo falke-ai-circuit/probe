@@ -232,6 +232,26 @@ type Config struct {
 	// cmd/probe/config.go is outside this unit's scope — so it is the seam a
 	// config mapper (or a caller that knows the seat) sets at construction.
 	DoubleClickMS int
+
+	// P31-10A — the AGENT half of the sealed L2 handshake.
+	//
+	// AgentSec is the client posture: "" or "off" (DEFAULT) dials exactly as
+	// before and touches no key; "dual" offers the sealed handshake and falls
+	// back to plaintext on a fresh socket when the peer does not answer it;
+	// "require" refuses to register plaintext, failing closed with
+	// PEER_SEC_REQUIRED. Validated by ParseAgentSecPosture; resolveAgentSecPosture
+	// treats an unusable value as off and says so.
+	AgentSec string
+	// AgentSecServerPin is the K1 public key this agent verifies the server's
+	// sec_sealed signature against — hex (Identity.Fingerprint) or base64.
+	// Required to offer: a signature checked against the key the peer just
+	// presented proves only that the peer can sign.
+	AgentSecServerPin string
+	// AgentSecMinter is the minter id that goes into the transcript's minter_id
+	// field. Required to offer; nothing in this build mints agent ids yet
+	// (P31-13 is the enrollment/mint unit), so a Config that omits it offers
+	// nothing and says why rather than inventing a namespace.
+	AgentSecMinter string
 }
 
 // Version is the wire form of the version this build reports when Config.Version
@@ -332,6 +352,14 @@ type Agent struct {
 	// reverted by the next tick. Guarded by mu for the pointer, by its own
 	// mutex for the record contents.
 	statusPub *statusPublisher
+
+	// P31-10A: the sealed-session client state (K2 identity, the live session's
+	// label, and the learned fact that this endpoint does not answer offers).
+	// Lazy on purpose — a Config with the default posture must not read a key or
+	// allocate anything. secMu guards the POINTER and the live label; the state's
+	// own mutex guards its contents.
+	secMu sync.Mutex
+	sec   *secClientState
 }
 
 // writeMessage sends a WebSocket message with write mutex protection.
@@ -382,16 +410,22 @@ func New(cfg Config) *Agent {
 			cfg.SandboxDir = cwd
 		}
 	}
+	// P31-10A: the posture is resolved ONCE, here, so every method reads one
+	// validated value and an unusable string cannot reach the dial loop as
+	// "some unknown posture". The default ("") resolves to off, which is what
+	// keeps this release byte-identical for every existing agent.
+	cfgFinal := cfg
+	cfgFinal.AgentSec = resolveAgentSecPosture(cfg.AgentSec)
 	return &Agent{
-		cfg:          cfg,
+		cfg:          cfgFinal,
 		stopped:      make(chan struct{}),
-		plat:         platform.New(cfg.Name),
-		clickWindow:  clickWindowFor(cfg.DoubleClickMS),
+		plat:         platform.New(cfgFinal.Name),
+		clickWindow:  clickWindowFor(cfgFinal.DoubleClickMS),
 		tunnelMgr:    newTunnelManager(),
 		mitmMgr:      newMitmManager(),
 		debugMgr:     newDebugManager(),
 		spawnedPIDs:  make(map[int]bool),
-		e2eMgr:       cryptomanager.NewManager(cfg.Token, cfg.E2EEnabled),
+		e2eMgr:       cryptomanager.NewManager(cfgFinal.Token, cfgFinal.E2EEnabled),
 	}
 }
 
@@ -471,6 +505,43 @@ func (a *Agent) runOutbound() error {
 			continue
 		}
 		log.Printf("Connected.")
+		// P31-10A: the sealed offer, if this agent's posture makes one. The
+		// posture is applied HERE, before registration, because the handshake
+		// must complete on the socket the registration will ride: a session
+		// proven after registration would be a label on a link that was already
+		// trusted in the clear.
+		//
+		// Three outcomes, and each is a decision:
+		//   sealed session  -> register on this socket (raw agent_info)
+		//   fallback        -> close and reconnect without offering (dual)
+		//   refusal         -> fail closed with ONE named code (require)
+		if _, serr := a.openSealed(conn); serr != nil {
+			conn.Close()
+			if errors.Is(serr, errFallbackPlaintext) {
+				// dual measured a peer that does not answer. The next dial is a
+				// clean plaintext registration; short delay so a server that is
+				// still starting does not absorb a tight loop.
+				a.backoffAttempt++
+				backoff := a.computeBackoff()
+				log.Printf("[agent-sec] reconnecting plaintext in %v (posture=%s; this session will be labelled %s)",
+					backoff, a.cfg.AgentSec, agentSecStatePlaintext)
+				select {
+				case <-a.stopped:
+					return nil
+				case <-time.After(backoff):
+				}
+				continue
+			}
+			// FAIL CLOSED: the posture demands a sealed session and it was not
+			// obtained. Return, do not loop — redialing cannot change a posture
+			// answer, and a loop would bury the one line that says why.
+			code, _ := IsSealedRefusal(serr)
+			if code == "" {
+				code = protocol.CodePeerSecRequired
+			}
+			log.Printf("[agent-sec] FAIL CLOSED (%s): %v", code, serr)
+			return serr
+		}
 		a.mu.Lock()
 		a.conn = conn
 		a.connectedAt = time.Now()
@@ -582,27 +653,23 @@ func (a *Agent) runInbound() error {
 func (a *Agent) handleConnection(conn *websocket.Conn) {
 	defer func() {
 		conn.Close()
+		// P31-10A: a session whose transport is gone is not sealed. Drop the
+		// label at teardown so the next connection cannot inherit it — the same
+		// rule the server's AgentSecState applies (a stale record must never
+		// promote a plaintext row).
+		a.clearSealedSession()
 		a.closeAllTunnels()
 		a.closeAllMitm()
 		a.closeAllDebug()
 		a.closeAllStreams()
 	}()
 
-	// Send agent info
-	info := protocol.AgentInfo{
-		Name:            a.cfg.Name,
-		Version:         VersionForInfo(a.cfg),
-		OS:              getOS(),
-		Arch:            getArch(),
-		Mode:            a.cfg.Mode,
-		ProtocolVersion: "2",
-		Capabilities:    a.advertisedCapabilities(),
-	}
-	if err := a.writeMessage(conn, protocol.Envelope{
-		ID:     "agent-info",
-		Type:   "agent_info",
-		Result: mustMarshal(info),
-	}); err != nil {
+	// Send agent info. P31-10A: on a sealed session this goes out RAW, because
+	// the server's sealed branch reads it with conn.ReadMessage + json.Unmarshal
+	// after the handshake — a sealed (E2E binary) agent_info there would be read
+	// as ciphertext and fail to parse. On every other path writeRegistration
+	// routes through writeMessage, so the E2E posture is unchanged.
+	if err := a.writeRegistration(conn); err != nil {
 		log.Printf("failed to send agent info: %v", err)
 		return
 	}
