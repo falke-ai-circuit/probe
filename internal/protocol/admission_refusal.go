@@ -58,6 +58,15 @@ const CodePeerSecRequired = "PEER_SEC_REQUIRED"
 // other is "the peer does not speak sealing".
 const CodeAgentSecKeyUnavailable = "AGENT_SEC_KEY_UNAVAILABLE"
 
+// CodeEnrollK2Mismatch is P31-13's enrolment refusal: the agent presented a K2
+// public key different from the one this name already enrolled with. It is a
+// REFUSAL, never a rotation — the recorded binding is untouched, and the answer
+// names both fingerprints so the operator can see which key is which. Distinct
+// from AGENT_SEC_KEY_UNAVAILABLE because the fix is different: that one is "this
+// host cannot persist its key", this one is "this is not the key this agent
+// enrolled with".
+const CodeEnrollK2Mismatch = "ENROLL_K2_MISMATCH"
+
 // AdmissionRefusal builds the typed refusal frame: the stable code, the human
 // reason (which quotes the limit and the link), and limit/current as structured
 // detail so a reader does not have to parse prose.

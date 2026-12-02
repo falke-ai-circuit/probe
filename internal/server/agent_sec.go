@@ -405,7 +405,34 @@ func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFr
 	// presented key against the pin byte for byte and verifies with the PINNED
 	// key. A peer that presents a fresh key fails at ErrPinnedKeyMismatch and
 	// never reaches a verify with its own material.
+	//
+	// P31-13 makes that gate reachable on FIRST CONTACT without an operator act.
+	// Until this unit the pin table had exactly one production writer
+	// (SetAgentSecPin, the D14 operator act), so an agent that enrolled
+	// yesterday and dialled today was still refused with ErrNoPin unless someone
+	// had typed its fingerprint into the pin table — which is trust-on-first-use
+	// wearing a different hat: the first entity to reach the table wins.
+	//
+	// The enrolment record supplies the missing half. When the agent has NO
+	// operator pin, the K2 it presented AT ENROLMENT is adopted as the pin, and
+	// only that: a name with no enrollment record still fails ErrNoPin (unchanged
+	// — this is not a TOFU fallback), and an operator pin always wins over the
+	// record (an operator disagreeing with the registry is a decision, and this
+	// call site is not the place to overrule it). The binding was written before
+	// this agent's first sealed dial by a different surface (POST /api/v1/enroll),
+	// so the key adopted here is not the key this handshake handed us.
 	led := s.secLedgerOf()
+	if _, lookupErr := led.pins.Lookup(hello.AgentID); lookupErr != nil && s.k2bindings != nil {
+		if enrolled, ok := s.k2bindings.Lookup(hello.AgentID); ok {
+			if perr := led.pins.Pin(hello.AgentID, enrolled); perr != nil {
+				return nil, fmt.Errorf("adopt enrolled K2 for %s: %w", hello.AgentID, perr)
+			}
+			if fp, fok := s.k2bindings.FingerprintOf(hello.AgentID); fok {
+				log.Printf("[k2-enroll] adopted ENROLLED K2 as the pin for %s (fp=%s): the binding was recorded at enrollment, before this dial",
+					hello.AgentID, fp[:16])
+			}
+		}
+	}
 	if err := led.pins.VerifyPerPeer(hello.AgentID, presented, t, sigA); err != nil {
 		return nil, err
 	}

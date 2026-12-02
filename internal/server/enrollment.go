@@ -8,12 +8,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -616,20 +618,60 @@ func generateUUID() string {
 type EnrollRequest struct {
 	Token       string   `json:"token"`
 	Capabilities []string `json:"capabilities,omitempty"`
+	// AgentK2Pub is P31-13's additive half: the agent's K2 PUBLIC key, base64
+	// (or hex), presented for the server to RECORD at enrolment. Optional in
+	// both directions — a v1.20.5 agent omits it and enrols exactly as before,
+	// and the server treats its absence as "this agent does not participate",
+	// recording nothing and allocating nothing.
+	//
+	// Only the PUBLIC half crosses the wire. The private seed is minted and
+	// kept on the agent (LoadOrCreateAgentIdentity); see agent_k2_bindings.go
+	// for why a server-minted private key was rejected.
+	AgentK2Pub string `json:"agent_k2_pub,omitempty"`
 }
 
 // EnrollResponse is the response body for POST /api/v1/enroll.
+//
+// The certificate/private_key/server_ca/capabilities fields are UNCHANGED —
+// P31-13's K2 half is additive, so a v1.20.5 client decoding this body sees
+// exactly the shape it always saw.
 type EnrollResponse struct {
 	AgentID     string   `json:"agent_id"`
 	Certificate string   `json:"certificate"`
 	PrivateKey  string   `json:"private_key"`
 	ServerCA    string   `json:"server_ca"`
 	Capabilities []string `json:"capabilities,omitempty"`
+	// AgentK2Registered states that this enrolment left a K2 binding on the
+	// server, and AgentK2FP is which key it holds. Omitted when the request
+	// carried no K2 (an old agent), so the field's ABSENCE is the statement
+	// "nothing was recorded" rather than a false.
+	AgentK2Registered bool   `json:"agent_k2_registered,omitempty"`
+	AgentK2FP         string `json:"agent_k2_fp,omitempty"`
 }
 
 // handleV1Enroll handles POST /api/v1/enroll — validates an enrollment
 // token, generates a unique agent ID, creates a per-agent certificate
 // signed by the server CA, and returns the cert/key/CA for mTLS.
+//
+// P31-13 adds ONE step, and its POSITION is the unit: when the request carries
+// an agent K2 public key it is RECORDED BEFORE the token is burned and before
+// any certificate is handed out. Three consequences, each deliberate:
+//
+//   - the server holds the binding before the agent's first sealed dial, so the
+//     pin gate can fire on first contact instead of trusting the first key it
+//     is shown. That is the gap P31-10A's artefact names;
+//   - a REFUSED enrolment costs the operator nothing. A K2 mismatch answers 409
+//     with ENROLL_K2_MISMATCH and leaves the token unused, because burning the
+//     token first would leave the operator holding a key they cannot re-present
+//     and no way to retry — the refusal would be indistinguishable from an
+//     outage;
+//   - a K2 that cannot be PERSISTED is a refusal (500, named), never an
+//     in-memory-only identity. Acceptance 4 in the brief, and the same read-back
+//     rule P31-10A applies on the agent's own key (agent_k2_bindings.go:Record).
+//
+// The certificate/private_key/server_ca half is untouched, and the K2 field is
+// optional in both directions: a v1.20.5 agent sends none, this handler records
+// nothing, skips no step and answers the shape it always answered.
 func (s *Server) handleV1Enroll(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "use POST")
@@ -653,6 +695,49 @@ func (s *Server) handleV1Enroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// P31-13: record the K2 half FIRST — before the certificate is minted and
+	// before the token is consumed — so every refusal below is retryable.
+	var k2FP string
+	k2Presented := strings.TrimSpace(req.AgentK2Pub) != ""
+	if k2Presented {
+		name := strings.TrimSpace(et.AgentName)
+		if name == "" || name == "unspecified" {
+			// The binding is keyed by the name the agent will DECLARE in its
+			// sec_hello. A token that names nobody cannot produce a pin any
+			// handshake would ever look up, so recording it would be a record
+			// with no reader. Refuse by name rather than invent a namespace.
+			writeError(w, http.StatusBadRequest, "ENROLL_K2_NAME_REQUIRED",
+				"a K2 public key was presented for an enrollment token that names no agent; the binding is keyed by the agent name the sealed handshake will declare, so the token must name the agent")
+			return
+		}
+		pub, derr := decodeK2Pub(req.AgentK2Pub)
+		if derr != nil {
+			writeError(w, http.StatusBadRequest, "ENROLL_K2_INVALID",
+				"agent_k2_pub is not a usable Ed25519 public key: "+derr.Error())
+			return
+		}
+		if s.k2bindings == nil {
+			// A Server built without a store dir. Fail closed: an in-memory
+			// binding would vanish at the next restart and the agent's next
+			// enrolment would re-record over a pin an operator had published.
+			writeError(w, http.StatusInternalServerError, "ENROLL_K2_NOT_PERSISTED",
+				"server has no store directory configured for K2 enrollment records; refusing to hold a K2 binding that would not survive a restart")
+			return
+		}
+		if _, rerr := s.k2bindings.Record(name, pub, ""); rerr != nil {
+			if errors.Is(rerr, ErrAgentK2Mismatch) {
+				// NOT a rotation, and NOT a burned token: the recorded key is
+				// still in force and the operator can re-enrol with the right
+				// one using the same token.
+				writeError(w, http.StatusConflict, protocol.CodeEnrollK2Mismatch, rerr.Error())
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "ENROLL_K2_NOT_PERSISTED", rerr.Error())
+			return
+		}
+		k2FP = k2Fingerprint(pub)
+	}
+
 	// Generate unique agent ID (UUID).
 	agentID := generateUUID()
 
@@ -663,7 +748,8 @@ func (s *Server) handleV1Enroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Mark token as used (one-time use).
+	// Mark token as used (one-time use). LAST: every refusal above happens
+	// before this line, so a rejected enrolment leaves the token spendable.
 	s.enrollment.MarkUsed(req.Token)
 
 	log.Printf("[enrollment] agent %s enrolled (name=%q, token=%s)", agentID, et.AgentName, req.Token[:12]+"...")
@@ -674,6 +760,11 @@ func (s *Server) handleV1Enroll(w http.ResponseWriter, r *http.Request) {
 		PrivateKey:   string(keyPEM),
 		ServerCA:     string(caPEM),
 		Capabilities: req.Capabilities,
+	}
+	if k2Presented {
+		resp.AgentK2Registered = true
+		resp.AgentK2FP = k2FP
+		log.Printf("[k2-enroll] agent %q enrolled with K2 fp=%s recorded server-side (pin binding exists before first sealed dial)", et.AgentName, k2FP[:16])
 	}
 	writeJSON(w, http.StatusCreated, resp)
 }

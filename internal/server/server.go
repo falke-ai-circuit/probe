@@ -140,6 +140,22 @@ type Server struct {
 	// arrival, so neither layer can boot over an incomplete identity map.
 	identitiesLoadErr error
 
+	// P31-13: the enrollment-side K2 registry — which agent name enrolled with
+	// which K2 public key. DURABLE, loaded at construction from
+	// <store dir>/agent_k2_bindings.json (or PROBE_AGENT_K2_DB); see
+	// agent_k2_bindings.go for the mint-side decision and the persistence rule.
+	//
+	// It is distinct from sec.pins on purpose: the pin table is the OPERATOR's
+	// statement ("this agent must present THIS key"), lazily allocated so `off`
+	// touches no key at all; this store is the ENROLLMENT RECORD ("this agent
+	// enrolled presenting THIS key"), which exists before any handshake and is
+	// what makes the first sealed dial verifiable instead of trust-on-first-use.
+	k2bindings *AgentK2Bindings
+	// P31-13: set when agent_k2_bindings.json exists and could not be used.
+	// Start/StartTLS refuse to serve on it: a server that cannot read its
+	// bindings cannot tell an enrolled agent from a fresh one.
+	k2LoadErr error
+
 	// P31-23: the route-verification posture (off|warn|enforce). Atomic
 	// because an operator-visible switch must not race the relay read loop
 	// that reads it at admission. Zero value is off — a Server built without
@@ -406,6 +422,16 @@ func NewServer(addr string, token string, registryPath string) *Server {
 	if err := s.loadAgentIdentities(); err != nil {
 		s.identitiesLoadErr = err
 		log.Printf("[identity] REFUSING to serve: %v", err)
+	}
+	// P31-13: the enrollment-side K2 bindings are loaded at CONSTRUCTION for the
+	// same reason. A failure is retained and Start/StartTLS refuse to listen; a
+	// server that cannot read its bindings cannot tell an enrolled agent from a
+	// fresh one, so adopting a pin from whatever key arrives first would be an
+	// inference dressed as a record. Record itself also refuses to write over the
+	// unreadable document, so a Server built directly cannot erase it either.
+	if err := s.loadAgentK2Bindings(); err != nil {
+		s.k2LoadErr = err
+		log.Printf("[k2-enroll] REFUSING to serve: %v", err)
 	}
 	return s
 }
