@@ -375,6 +375,25 @@ func p3105LogCommit(t *testing.T, root string) {
 		t.Logf("MEASURED AT %s · HEAD matches the recorded measurement commit", observed)
 		return
 	}
+	// The usual drift is the landing commit of this very file. What actually
+	// matters for a file:line table is whether PRODUCTION code moved, so ask
+	// that directly instead of asking the reader to trust a commit id.
+	diff, derr := exec.Command("git", "-C", root, "diff", "--name-only",
+		p3105RecordedCommit, "HEAD", "--", ".",
+		":(exclude)*_test.go").Output()
+	if derr == nil {
+		moved := strings.TrimSpace(string(diff))
+		if moved == "" {
+			t.Logf("MEASURED AT %s · observed HEAD %s differs, but NO non-test file changed "+
+				"between them: every production file:line in P31-05_SECCAPS_VERSION.md still holds",
+				p3105RecordedCommit, observed)
+			return
+		}
+		t.Logf("MEASURED AT %s · observed HEAD %s DIFFERS and production code moved (%s) — "+
+			"re-read every file:line in P31-05_SECCAPS_VERSION.md before citing it",
+			p3105RecordedCommit, observed, strings.Join(strings.Fields(moved), " "))
+		return
+	}
 	t.Logf("MEASURED AT %s (recorded) · observed HEAD %s — DIFFERS; re-read every file:line in "+
 		"P31-05_SECCAPS_VERSION.md against this tree before citing it", p3105RecordedCommit, observed)
 }
