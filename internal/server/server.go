@@ -311,6 +311,12 @@ type Server struct {
 	relayAllowlist  RelayAllowlist
 	mirror          mirrorStore
 	forwardStats    forwardCounters
+	// P31-14A: the sealing tallies. A VALUE field, not a pointer and not in
+	// secLedger — secLedger is created lazily so `off` allocates nothing, but a
+	// counter that only exists once sealing happened cannot count the refusal
+	// that happened because sealing was not admitted. The zero value of
+	// atomic.Int64 is usable, so a Server that never seals still answers.
+	secStats secCounters
 
 	// P21-07: relay identity. relayIdentities is the persisted record
 	// (fingerprints only); relaySecrets is the in-memory credential list per

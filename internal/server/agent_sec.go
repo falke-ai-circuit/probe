@@ -53,6 +53,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -136,6 +137,18 @@ type secLedger struct {
 	mu     sync.RWMutex
 	pins   *session.PinSet
 	sealed map[string]*sealedSession
+	// P31-14A: where each pin CAME FROM — "operator" (SetAgentSecPin, the D14
+	// act) or "enrolled" (adopted from the K2 binding recorded at enrolment).
+	// It lives here, not in session.PinSet: PinSet is a library type with a
+	// darkness guard, and server-side provenance bookkeeping has no business in
+	// a package that exists to be provably unreachable. Written under this
+	// ledger's existing mutex — no new lock, no lock-order question.
+	//
+	// A hostile client cannot grow this map: a refused handshake writes no
+	// origin (it is counted, not recorded), so connection rate cannot add keys.
+	// The bound is |operator pins| + |enrolment bindings|, both operator-created
+	// files on disk.
+	pinOrigin map[string]string
 }
 
 // secLedgerOf returns the server's ledger, creating it on first use. Lazy on
@@ -198,7 +211,17 @@ func (s *Server) agentSecAdmitsSealing() bool { return s.agentSec.Load() == agen
 // use), exposed here so the pin table has a production writer and a test can
 // mount a pin without a file.
 func (s *Server) SetAgentSecPin(agentID string, pub []byte) error {
-	return s.secLedgerOf().pins.Pin(agentID, pub)
+	led := s.secLedgerOf()
+	if err := led.pins.Pin(agentID, pub); err != nil {
+		return err
+	}
+	// P31-14A step 4: the D14 operator act is the ONLY writer that produces
+	// "operator". An operator pin also OVERWRITES an earlier adopted origin,
+	// which is the truth: the pin in force is now the operator's, and an
+	// operator disagreeing with the enrolment record is a decision this
+	// ledger records rather than argues with.
+	led.notePinOrigin(agentID, PinSourceOperator)
+	return nil
 }
 
 // AgentSecState reports what the link for agentID actually carried:
@@ -427,6 +450,12 @@ func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFr
 			if perr := led.pins.Pin(hello.AgentID, enrolled); perr != nil {
 				return nil, fmt.Errorf("adopt enrolled K2 for %s: %w", hello.AgentID, perr)
 			}
+			// P31-14A step 4: this is the "enrolled" origin — a pin that
+			// exists because the agent's K2 was recorded at ENROLMENT, before
+			// this dial. It is the distinction an operator needs when reading a
+			// refusal, and the row is the only place it can live: the wire
+			// answers one code for both causes, deliberately.
+			led.notePinOrigin(hello.AgentID, PinSourceEnrolled)
 			if fp, fok := s.k2bindings.FingerprintOf(hello.AgentID); fok {
 				log.Printf("[k2-enroll] adopted ENROLLED K2 as the pin for %s (fp=%s): the binding was recorded at enrollment, before this dial",
 					hello.AgentID, fp[:16])
@@ -457,6 +486,12 @@ func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFr
 	led.mu.Lock()
 	led.sealed[hello.AgentID] = rec
 	led.mu.Unlock()
+
+	// P31-14A step 3: a COMPLETED negotiation is counted here — after the
+	// record is written and BEFORE the ack, so a peer that drops mid-ack still
+	// counts. The negotiation did complete; reporting otherwise would make the
+	// tally understate the one thing it is good for.
+	s.noteNegotiatedSeal()
 
 	// §4.1 step 4, the server's half of the exchange: it signs the same T with
 	// K1 and states the label. The peer verifies it against the K1 it pinned.
@@ -507,12 +542,49 @@ func (s *Server) serverK1Identity() (session.Identity, error) {
 // refuseSealedHandshake answers a refused handshake on the socket that already
 // exists, with the design's E6 code, and closes. One writer: the same
 // refusalEnvelopePayload every other named refusal on this path uses.
-func refuseSealedHandshake(conn *websocket.Conn, err error) {
+//
+// P31-14A step 3: this is a METHOD, not the free function it was. The counter
+// has to be incremented where the refusal happens, and a function with no
+// receiver cannot reach the server's state — the two ways to solve that without
+// a receiver are a package-level var (P28-01's throttle globals show that cost)
+// or string-matching the reason in a leaf (which puts a policy decision where it
+// cannot be tested without a socket). One signature change, three call sites,
+// and the classifier is co-located with the refusal it counts, so the two
+// cannot drift.
+func (s *Server) refuseSealedHandshake(conn *websocket.Conn, err error) {
 	if conn == nil {
 		return
 	}
+	// Classify with errors.Is against session's own taxonomy, then DISCARD the
+	// error text. A count is safe; a stored or returned reason is a leak
+	// (P31-14A §6.1-N4/N6: today's reason string carries both full
+	// fingerprints). Nothing below reads `reason` except the existing log line.
+	s.noteSealHandshake(classifySealRefusal(err))
 	reason := err.Error()
 	log.Printf("[agent-sec] sealed handshake REFUSED: %s", reason)
 	conn.WriteMessage(websocket.TextMessage, refusalEnvelopePayload(RefusalAgentSecPinMismatch, reason))
 	conn.Close()
+}
+
+// classifySealRefusal maps a refused handshake's error onto the closed bucket
+// set. errors.Is, never string matching: the taxonomy is session's
+// (identity.go:34-40), and a wrapped error must classify by cause.
+//
+// The four buckets answer four different operator questions. `other` collects
+// everything whose operator action is identical (malformed frame, absent
+// sec_finish, silent peer, transport fault) — splitting those would be five
+// names for one remedy.
+func classifySealRefusal(err error) sealRefusalKind {
+	switch {
+	case err == nil:
+		return sealRefusalOther
+	case errors.Is(err, session.ErrNoPin):
+		return sealRefusalNoPin
+	case errors.Is(err, session.ErrPinnedKeyMismatch):
+		return sealRefusalPinMismatch
+	case errors.Is(err, session.ErrTranscriptSignature):
+		return sealRefusalTranscript
+	default:
+		return sealRefusalOther
+	}
 }

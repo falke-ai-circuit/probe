@@ -397,6 +397,11 @@ func (s *Server) decorateAgentLiveness(rec *AgentRecord) {
 	// "plaintext", and no code path can make it read otherwise.
 	rec.SecState = s.AgentSecState(rec.AgentID)
 
+	// P31-14A — where this agent's pin came from, on the same read as every
+	// other live fact on the row. "none" is reported, never omitted: an
+	// unpinned, unenrolled agent is exactly the row an operator is hunting.
+	rec.PinSource = s.AgentPinSource(rec.AgentID)
+
 	rec.Via = ""
 	if source == LivenessSourceRelay {
 		if via, ok := s.agentCarrier(rec.AgentID); ok {

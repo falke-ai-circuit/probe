@@ -110,6 +110,16 @@ type settingsPayload struct {
 		AllowAnyDownstream bool     `json:"allow_any_downstream"`
 		Allowlist          []string `json:"allowlist"`
 	} `json:"relay_downstream"`
+
+	// P31-14A — the sealing surface: three postures, four counter groups and
+	// `since`, on the same GET an operator already reads.
+	//
+	// No `omitempty`: absence and zero must be different statements, so the
+	// block always appears even when every number is zero (the rule
+	// topology_identity.go states for `advertises`). Every field is a string or
+	// an int64 by construction — the never-expose list (§6.1) has nowhere to
+	// ride here, and TestP3114A_NoSecretInSecBlock walks every leaf to prove it.
+	Sec secStateCounters `json:"sec"`
 }
 
 // handleV1Settings serves GET /api/v1/settings: the effective network and
@@ -139,6 +149,20 @@ func (s *Server) handleV1Settings(w http.ResponseWriter, r *http.Request) {
 	p.RelayDownstream.TokensRequired = policy != RelayAllowlistAllowAll
 	p.RelayDownstream.AllowAnyDownstream = policy == RelayAllowlistAllowAll
 	p.RelayDownstream.Allowlist = entries
+
+	// P31-14A — ONE ACCESSOR, READ TWICE. This is the same call the acceptance
+	// cells assert on, on the same live state; no arithmetic, no formatting of
+	// counted values, no boot-time copy. That identity is what makes the number
+	// a test proves and the number an operator reads incapable of drifting.
+	//
+	// Why a counter lives on a "settings" surface: this endpoint is already the
+	// one place that answers "what is this server actually doing", it is
+	// already gated `list`, and this tree has twice paid for a second surface
+	// for one question (api_v1.go's "deliberately no second endpoint", and
+	// servers.go's provenance built once). A separate endpoint would be the
+	// second truth those rules forbid. Do not "clean this up" into its own
+	// route without re-reading P31-14A §3.2.
+	p.Sec = s.SecCounters()
 
 	writeJSON(w, http.StatusOK, p)
 }

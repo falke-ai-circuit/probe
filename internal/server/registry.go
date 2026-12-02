@@ -104,6 +104,19 @@ type AgentRecord struct {
 	// because the posture was dual.
 	SecState string `json:"sec_state,omitempty"`
 
+	// P31-14A — where the pin in force for this agent came from:
+	// "operator" (the D14 act), "enrolled" (adopted from the K2 binding
+	// recorded at enrolment), or "none" (neither). Derived on every read from
+	// the live secLedger, never persisted, for the same reason SecState is: the
+	// provenance of a pin in a previous process is not the provenance of the pin
+	// in force now.
+	//
+	// `none` is a REPORTED VALUE, not an absence — omitempty is deliberately
+	// NOT used. An unpinned, unenrolled agent is the population that will be
+	// refused on its next sealed dial, and a row that said nothing would hide
+	// exactly the rows an operator needs to find.
+	PinSource string `json:"pin_source"`
+
 	// P23-09 — provenance. Via names the relay that actually carries this
 	// row's transport, derived on every read from the live relay route (or
 	// the forward mirror, on a server that handed the agent upstream). Empty

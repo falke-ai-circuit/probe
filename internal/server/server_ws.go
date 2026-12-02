@@ -286,7 +286,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if s.agentSecAdmitsSealing() {
 		if hello, offered := sealedOffer(env); offered {
 			if _, serr := s.negotiateSealedHandshake(conn, hello, ""); serr != nil {
-				refuseSealedHandshake(conn, serr)
+				s.refuseSealedHandshake(conn, serr)
 				return
 			}
 			sealedFor = hello.AgentID // consumed at registration, below
@@ -336,7 +336,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// serving another.
 	if sealedFor != "" {
 		if sealedFor != agentID {
-			refuseSealedHandshake(conn, fmt.Errorf("%w: handshake agent_id %q but registration names %q",
+			s.refuseSealedHandshake(conn, fmt.Errorf("%w: handshake agent_id %q but registration names %q",
 				session.ErrTranscriptField, sealedFor, agentID))
 			return
 		}
@@ -346,7 +346,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		// outcome that must never happen is registration proceeding as if a
 		// session were sealed when no keys exist for it.
 		if !s.recordSealedState(agentID) {
-			refuseSealedHandshake(conn, fmt.Errorf("sealed session was negotiated for %q but no session record survives to registration", agentID))
+			s.refuseSealedHandshake(conn, fmt.Errorf("sealed session was negotiated for %q but no session record survives to registration", agentID))
 			return
 		}
 	}

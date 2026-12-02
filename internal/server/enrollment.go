@@ -720,6 +720,10 @@ func (s *Server) handleV1Enroll(w http.ResponseWriter, r *http.Request) {
 			// A Server built without a store dir. Fail closed: an in-memory
 			// binding would vanish at the next restart and the agent's next
 			// enrolment would re-record over a pin an operator had published.
+			// P31-14A step 5: counted. A host with an unwritable store presents
+			// as a successful-looking deployment until the first sealed dial
+			// fails; this is the number that says so at enrolment time.
+			s.noteEnrollment(enrollRefusedK2Unpersisted)
 			writeError(w, http.StatusInternalServerError, "ENROLL_K2_NOT_PERSISTED",
 				"server has no store directory configured for K2 enrollment records; refusing to hold a K2 binding that would not survive a restart")
 			return
@@ -729,9 +733,17 @@ func (s *Server) handleV1Enroll(w http.ResponseWriter, r *http.Request) {
 				// NOT a rotation, and NOT a burned token: the recorded key is
 				// still in force and the operator can re-enrol with the right
 				// one using the same token.
+				//
+				// P31-14A step 5: counted BEFORE the 409 is written, so the
+				// number and the client-visible refusal are the same event. The
+				// cell pins this to the same code path that leaves the token
+				// spendable — a future unit must not be able to count the
+				// refusal while burning the token.
+				s.noteEnrollment(enrollRefusedK2Mismatch)
 				writeError(w, http.StatusConflict, protocol.CodeEnrollK2Mismatch, rerr.Error())
 				return
 			}
+			s.noteEnrollment(enrollRefusedK2Unpersisted)
 			writeError(w, http.StatusInternalServerError, "ENROLL_K2_NOT_PERSISTED", rerr.Error())
 			return
 		}
@@ -765,6 +777,16 @@ func (s *Server) handleV1Enroll(w http.ResponseWriter, r *http.Request) {
 		resp.AgentK2Registered = true
 		resp.AgentK2FP = k2FP
 		log.Printf("[k2-enroll] agent %q enrolled with K2 fp=%s recorded server-side (pin binding exists before first sealed dial)", et.AgentName, k2FP[:16])
+	}
+	// P31-14A step 5: counted before the response is written, so a 201 the
+	// client received is a number the server kept. ok_no_k2 is the DENOMINATOR
+	// — without it ok_k2 cannot answer what fraction of the fleet can seal at
+	// all, which is the number that decides whether flipping to enforce is a
+	// rollout or an outage.
+	if k2Presented {
+		s.noteEnrollment(enrollOKK2)
+	} else {
+		s.noteEnrollment(enrollOKNoK2)
 	}
 	writeJSON(w, http.StatusCreated, resp)
 }
