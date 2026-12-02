@@ -199,9 +199,13 @@ func main() {
 	srv.SetVersion(appVersion)
 	srv.SetUplinkRelayStatus(*relayStatus)
 	srv.SetAdvertisedAddr(*advertisedAddr)
-	// P22-02 §7.2: one naming rule. Empty leaves the builder's chain to the
-	// host name; the bind address is never a name.
-	srv.SetServerIdentity("", *serverName)
+	// P22-02 §7.2: one naming rule. The bind address is never a name.
+	//
+	// P31-07 (F6): the id is the persisted store id, resolved here at boot —
+	// not the empty string that used to make every server fall back to
+	// "server-<hostname>" at read time. Two listeners on this host now get
+	// different ids, and a restart re-publishes the same one.
+	srv.SetServerIdentity(srv.LocalServerID(), *serverName)
 	// P21-07: fail loud on a malformed allowlist entry — never a silent pass.
 	allowlistProvided := false
 	flag.Visit(func(f *flag.Flag) { if f.Name == "relay-allowlist" { allowlistProvided = true } })

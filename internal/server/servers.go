@@ -271,10 +271,23 @@ type serversStore struct {
 	// P17-02: set when the document was unreadable or corrupt at load —
 	// peers config is then treated as absent (local mode, spec §5.4).
 	loadFailed bool
+
+	// P31-07: the result of the most recent writeLocked, so a caller that
+	// must know whether a mint reached disk (ensureLocalIDLocked) can ask
+	// instead of guessing from a log line. Cleared at the start of each write.
+	lastWriteErr error
 }
 
 // inventory returns the process-wide inventory store, creating it on first
 // use. Lazy so Server literals in tests keep working unchanged.
+//
+// P31-07: the store RESOLVES the local id at open, not on a later read. Before
+// this, every id was minted by localID() from inside localEntry (servers.go:471)
+// — a read path — so a first read and a first write were the same event under a
+// full Lock, and two concurrent first-boot readers could both observe an empty
+// id. Minting here makes the id a property of the store's construction, and
+// every later read (localID, localEntry, peer_hello) sees a value that is
+// already on disk.
 func (s *Server) inventory() *serversStore {
 	s.invMu.Lock()
 	defer s.invMu.Unlock()
@@ -291,8 +304,61 @@ func (s *Server) inventory() *serversStore {
 			Peers:   make(map[string]*peerRecord),
 		},
 	}
+	st.resolveLocalID()
 	s.inv = st
 	return st
+}
+
+// resolveLocalID loads the document and mints this process's id if the
+// document has none. Called exactly once, from inventory(), so it runs before
+// any listener can accept a connection and before peer_hello can be built.
+func (st *serversStore) resolveLocalID() string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.loadLocked()
+	return st.ensureLocalIDLocked()
+}
+
+// ensureLocalIDLocked mints and persists the local id when absent. The id is
+// opaque and random — never derived from the host name (P31-04 F6 ruling): a
+// hostname-derived id changes under a rename and collapses two listeners on one
+// host onto the same value.
+//
+// Fail-closed: an id that could not be PERSISTED is rolled back and "" is
+// returned. The first version of this function left the minted value in memory
+// after a failed write, which is the worst of both worlds — the process
+// advertises an identity no restart will reproduce, and peers key their pins on
+// it (TestP3107_HostnameFallbackOnlyWithoutStore caught it). An id this process
+// cannot promise to have tomorrow is not an identity.
+func (st *serversStore) ensureLocalIDLocked() string {
+	if st.doc.Local.ID != "" {
+		return st.doc.Local.ID
+	}
+	prevDirty := st.dirty
+	st.doc.Local.ID = "srv-" + randomHex(8)
+	st.doc.Local.FirstSeen = time.Now().UTC().Format(time.RFC3339)
+	st.dirty = true
+	st.writeLocked(true)
+	if st.lastWriteErr != nil {
+		log.Printf("[servers] refusing to publish an id that was not persisted: %v", st.lastWriteErr)
+		st.doc.Local.ID = ""
+		st.doc.Local.FirstSeen = ""
+		st.dirty = prevDirty
+		return ""
+	}
+	return st.doc.Local.ID
+}
+
+// LocalServerID is the id this process publishes as its own principal, read
+// from the same document the peer records are keyed in. Entrypoints call it
+// once at boot and hand the result to SetServerIdentity, so the id that goes
+// on the wire is the id the operator reads in servers.json.
+//
+// Caller contract: call after construction, before Start. It opens the store
+// (and so mints the id on a first boot) — it never returns "" for a server
+// whose store is reachable.
+func (s *Server) LocalServerID() string {
+	return s.inventory().localID()
 }
 
 // serversPath resolves the document beside the registry actually in use, so
@@ -369,17 +435,17 @@ func (st *serversStore) loadLocked() {
 	st.doc = doc
 }
 
-// localID returns the persisted id of this process, generating it once.
+// localID returns the persisted id of this process. A READ: the value was
+// resolved when the store opened (resolveLocalID, from inventory()).
+//
+// It deliberately does not mint. Minting from here is how a read path became a
+// write path (P31-04 N7): localEntry calls this on every /api/v1/servers and
+// every /api/v1/health, so an empty id here would mean the store was never
+// opened through inventory() — a construction fault, not a first boot.
 func (st *serversStore) localID() string {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.loadLocked()
-	if st.doc.Local.ID == "" {
-		st.doc.Local.ID = "srv-" + randomHex(4)
-		st.doc.Local.FirstSeen = time.Now().UTC().Format(time.RFC3339)
-		st.dirty = true
-		st.writeLocked(true)
-	}
 	return st.doc.Local.ID
 }
 
@@ -392,6 +458,7 @@ func (st *serversStore) flush(force bool) {
 }
 
 func (st *serversStore) writeLocked(force bool) {
+	st.lastWriteErr = nil
 	if !st.dirty && !force {
 		return
 	}
@@ -405,10 +472,12 @@ func (st *serversStore) writeLocked(force bool) {
 	raw, err := json.MarshalIndent(st.doc, "", "  ")
 	if err != nil {
 		log.Printf("[servers] servers.json marshal: %v", err)
+		st.lastWriteErr = err
 		return
 	}
 	if err := writeFileAtomic(st.path, raw, 0o600); err != nil {
 		log.Printf("[servers] servers.json write: %v", err)
+		st.lastWriteErr = err
 		return
 	}
 	st.last = time.Now()

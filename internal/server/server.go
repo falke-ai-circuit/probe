@@ -682,6 +682,11 @@ func (s *Server) Start() error {
 	s.mux = http.NewServeMux()
 	s.registerRoutes()
 
+	// P31-07: resolve the published id from the store BEFORE any listener
+	// exists. A server that reaches here has already opened its store, so
+	// peer_hello and the chain ids never fall back to the host name.
+	s.ensureServerIdentity()
+
 	// Wrap mux with UI handler if the frontend was embedded, then apply
 	// middleware layers: security headers → blacklist → IP filter → handler.
 	handler := http.Handler(s.mux)
@@ -778,6 +783,9 @@ func (s *Server) StartTLS(certFile, keyFile string) error {
 	handler = s.ipFilterMiddleware(handler)
 	handler = s.blacklistMiddleware(handler)
 	handler = s.securityHeadersMiddleware(handler)
+
+	// P31-07: same init-time resolution as Start, before the TLS listener.
+	s.ensureServerIdentity()
 
 	s.srv = &http.Server{
 		Addr:      s.addr,

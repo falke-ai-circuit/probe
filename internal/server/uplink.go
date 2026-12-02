@@ -86,12 +86,36 @@ func (s *Server) SetAdvertisedAddr(addr string) {
 	s.uplinkMu.Unlock()
 }
 
-// SetServerIdentity overrides the id/name reported to peers. Defaults are
-// derived from the host name.
+// SetServerIdentity overrides the id/name reported to peers.
+//
+// P31-07: the id is no longer optional. Callers supply the store-resolved
+// value (LocalServerID) at boot; an empty id here leaves peerIdentitySnapshot
+// and serverChainID to synthesise "server-<hostname>", which is not stable
+// across a rename and gives two listeners on one host the same identity.
 func (s *Server) SetServerIdentity(id, name string) {
 	s.uplinkMu.Lock()
 	s.serverID = strings.TrimSpace(id)
 	s.serverName = strings.TrimSpace(name)
+	s.uplinkMu.Unlock()
+}
+
+// ensureServerIdentity resolves the wire identity from the store when the
+// caller did not set one. Called at Start/StartTLS — init time, before a
+// listener exists — so the hostname fallback is unreachable in a configured
+// server. Idempotent: an explicit SetServerIdentity wins.
+func (s *Server) ensureServerIdentity() {
+	s.uplinkMu.RLock()
+	have := s.serverID
+	s.uplinkMu.RUnlock()
+	if have != "" {
+		return
+	}
+	id := s.LocalServerID()
+	if id == "" {
+		return // store unreachable: the documented fallback applies
+	}
+	s.uplinkMu.Lock()
+	s.serverID = id
 	s.uplinkMu.Unlock()
 }
 
@@ -120,6 +144,13 @@ func normalizeUplinkAddr(raw string) string {
 }
 
 // peerIdentitySnapshot builds the identity pushed in peer_hello.
+//
+// The "server-" + host branch is the bootstrap fallback for a Server whose
+// store could not be opened at all (a bare literal in a test, or an
+// unreachable document path). A configured server reaches Start/StartTLS,
+// which calls ensureServerIdentity and fills s.serverID from the persisted
+// store id — so this branch is unreachable there, and TestP3107* pins the
+// configured case rather than leaving the claim in a comment.
 func (s *Server) peerIdentitySnapshot() *peerIdentity {
 	s.uplinkMu.RLock()
 	id, name, advertised, bind := s.serverID, s.serverName, s.advertisedAddr, s.addr

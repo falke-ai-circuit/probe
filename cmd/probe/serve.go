@@ -189,6 +189,16 @@ func runServe(args []string) {
 	srv.SetVersion(appVersion)
 	srv.SetUplinkRelayStatus(*relayStatus)
 	srv.SetAdvertisedAddr(*advertisedAddr)
+	// P31-07 (F6): this entrypoint served "server-<hostname>" as its peer id
+	// because it never set one at all. Resolve it from the store the same way
+	// cmd/probe-server does, so `probe serve` and `probe-server` on one host
+	// publish different ids rather than colliding on the host name.
+	//
+	// The name argument stays empty because this subcommand has no
+	// --server-name flag; localName() therefore keeps its documented chain
+	// (PROBE_SERVER_NAME → hostname → "probe"). Adding the flag here would be
+	// a second naming surface, which is not this unit's brief.
+	srv.SetServerIdentity(srv.LocalServerID(), "")
 	// P21-07: install the allowlist before Start. A malformed entry is a
 	// deployment error and must fail loud, not fall back to a silent pass.
 	allowlistProvided := false
