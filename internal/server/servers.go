@@ -1258,7 +1258,7 @@ func (s *Server) peerEntries(now time.Time) []serverEntry {
 			UptimeSeconds:    nil,
 			State:            "down",
 			LastSeen:         rec.LastSeen,
-			StateReason:      rec.StateReason,
+			StateReason:      downReasonForRecord(rec.StateReason),
 			DownSince:        rec.DownSince,
 			Transports:       closedTransports(rec.LastTransports),
 			Counts:           serverCounts{},
@@ -1379,6 +1379,27 @@ func (s *Server) livePeerEntry(st *serversStore, id string, sess *relaySession, 
 // stateReasonSocketOpenMapped is the §4 vocabulary for an inbound session's
 // link_state: the socket is open by the fact of the row being live.
 func stateReasonSocketOpenMapped(*relaySession) string { return peerStateConnected }
+
+// downReasonForRecord is the §8.4 closed-vocabulary guard on a DOWN row.
+//
+// P31-25B floor 2: no peer row may read state=down with
+// state_reason=socket_open. That combination is self-contradictory — a peer
+// reported down "because its socket is open" — and it was what an operator saw
+// for a displaced-but-still-live session: peerRegistered wrote socket_open on
+// the survivor's record, and the displaced predecessor's row kept that reason
+// while its socket had already been superseded. socket_open is evidence of a
+// LIVE socket; it can never be the reason a row is down.
+//
+// A record carrying it is not repairable by inference (there is no other fact
+// on the record to name what actually happened), so it is named honestly as an
+// unknown close rather than relabelled with a guess: the value that reaches the
+// operator is a true statement about a socket that closed.
+func downReasonForRecord(reason string) string {
+	if reason == "" || reason == stateReasonSocketOpen {
+		return stateReasonSocketClosed
+	}
+	return reason
+}
 
 // stringPtr is the one-word pointer helper for row fields.
 func stringPtr(s string) *string { return &s }

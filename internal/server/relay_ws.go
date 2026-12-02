@@ -431,18 +431,36 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 		}
 	}
 
-	// Store relay session in server's relay registry
-	s.relayMu.Lock()
-	displaced := s.relays[relayID]
-	s.relays[relayID] = session
-	s.relayMu.Unlock()
+	// P31-25B: ONE relay id, ONE principal — and when it is not, the split is
+	// NAMED instead of silent. The arrival path used to assign
+	// `s.relays[relayID] = session` unconditionally: nothing asked whether the
+	// arriving session had any claim to the id it displaced, so possession of
+	// the shared fleet credential was enough.
+	//
+	// The comparison is the identity the handshake actually carries — the
+	// peer's DECLARED server_id — and decide+install happen under ONE relayMu
+	// hold, so no registration can slip between the check and the write.
+	//
+	// WHY THIS ADMITS RATHER THAN REFUSES: "same relay_id + different
+	// server_id + shared credential" is exactly the shape P31-08's
+	// TestP3108_TwoPeersOnOneLinkBothSurvive pins as accepted (two different
+	// peers reusing one client-supplied link id, both records kept). Refusing
+	// here re-opens that unit; measured, that cell goes red with a refusal in
+	// place. So floor 1 takes its audit-row branch and floors 2-4 do the
+	// structural work: the displaced socket is told, cannot mint, and its row
+	// can never read down+socket_open.
+	displaced, differentPrincipal := s.admitRelaySession(session)
 
 	// P22-02: the peer is a record from the moment its socket is up. A
 	// displaced session of the same id is marked replaced so an operator sees
 	// the collision instead of a silent swap (F4).
-	if displaced != nil && displaced != session {
-		displaced.setDownReason(stateReasonDuplicateID)
-	}
+	//
+	// P31-25B floor 1+3: announceSupersession writes the both-principals audit
+	// row when the arrival crossed principals, and in every case NAMES the end
+	// of the displaced socket. Before this a displaced socket received no close
+	// frame, no refusal and no log — it kept serving its own channels while its
+	// durable row read state=down with state_reason=socket_open.
+	s.announceSupersession(displaced, session, differentPrincipal)
 	session.touch()
 	s.peerRegistered(session)
 	s.watchRelayLiveness(session)
@@ -820,6 +838,25 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 			err := refLinkMaxAgents(session.relayID, limit)
 			s.refuseRelayChannel(session, ctrl.ChannelID, err)
 			log.Printf("[server] link %s channel %d refused: %v", session.relayID, ctrl.ChannelID, err)
+			return
+		}
+		// P31-25B floor 4: a superseded session may not mint another channel into
+		// the namespace its relay id now names. Two live sockets on one link used
+		// to compose the SAME `relay/<link>/<name>` id for two different agents —
+		// the namespace was minted twice and the concurrency limit on one link
+		// counted only one of them. The named close (p3125b_principal.go) takes the
+		// old socket down, but teardown runs on its own goroutine and a frame can
+		// already be in flight; this is the structural half, checked at the moment
+		// a channel would become live. It reads the same map the registration path
+		// writes under one relayMu hold, so no arrival can slip between.
+		if !s.relaySessionHoldsLink(session) {
+			s.refuseRelayChannel(session, ctrl.ChannelID, &ForwardRefusalError{
+				Code:    RefusalRelaySuperseded,
+				AgentID: fmt.Sprintf("relay/%s/ch%d", session.relayID, ctrl.ChannelID),
+				Reason: fmt.Sprintf("link %s is held by a newer registration; this superseded session may not open channel %d",
+					session.relayID, ctrl.ChannelID),
+			})
+			log.Printf("[server] relay %s channel %d REFUSED: %s (superseded session)", session.relayID, ctrl.ChannelID, RefusalRelaySuperseded)
 			return
 		}
 		// A new agent connected behind the relay.
