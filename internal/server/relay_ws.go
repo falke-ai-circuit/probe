@@ -614,6 +614,20 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					vc.agentID = agentID
 					vc.bareName = bare
 					session.channelsMu.Unlock()
+
+					// P31-09: the registry now holds the id this server just
+					// built for this agent, so a revocation written against the
+					// BARE name can find this composed spelling and a revocation
+					// written against the composed id can deny the agent when it
+					// returns bare. Recorded AFTER the deny check (a refused
+					// arrival is not an identity this server minted) and before
+					// registration, so the identity exists the moment the
+					// channel becomes addressable. A persist failure is logged
+					// and keeps the in-memory record: bookkeeping never refuses
+					// an admission this unit is not allowed to change.
+					if err := s.identities.Record(bare, agentID); err != nil {
+						log.Printf("[server] relayed agent %s: mint registry record failed: %v", agentID, err)
+					}
 					// P21-04: policy decides whether this relayed client is
 					// served here or carried further up OUR uplink. relay_all
 					// recurses; relay and local stop at this server — that is

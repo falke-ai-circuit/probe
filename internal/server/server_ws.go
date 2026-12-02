@@ -346,6 +346,15 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// P31-09: the direct arrival's id IS its identity; recording it makes the
+	// registry answer for an agent whose composed spellings were recorded on
+	// the relay transport (a revocation against one of those now denies this
+	// bare arrival — the denyDecision union above consults them). Recorded
+	// after the deny check, so a refused arrival is not minted into the map.
+	if err := s.identities.Record(agentID, agentID); err != nil {
+		log.Printf("[server] direct agent %s: mint registry record failed: %v", agentID, err)
+	}
+
 	// P21-04: the policy decides where this client registers. `local` (and any
 	// server without an uplink, i.e. a chain root) registers here; `relay` and
 	// `relay_all` register upstream and leave a read-only mirror behind. A

@@ -130,6 +130,16 @@ type Server struct {
 	// registration, so neither layer can boot over an incomplete deny-list.
 	revokedLoadErr error
 
+	// P31-09: the mint registry — which ids the SERVER built for which agent.
+	// DURABLE, loaded at construction from <store dir>/agent_identities.json
+	// (or PROBE_AGENT_IDENTITIES_DB); see agent_identities.go for the union
+	// rule and the persistence story.
+	identities *AgentIdentities
+	// P31-09: set when agent_identities.json exists and could not be used.
+	// Start/StartTLS refuse to serve on it, and denyDecision refuses every
+	// arrival, so neither layer can boot over an incomplete identity map.
+	identitiesLoadErr error
+
 	// Agent builder: cross-compiles agent binaries with embedded config.
 	builder *BuilderManager
 
@@ -333,6 +343,7 @@ func NewServer(addr string, token string, registryPath string) *Server {
 		enrollment:      NewEnrollmentManager(""),
 		caManager:       NewCAManager(""),
 		revokedAgents:   NewRevokedAgents(),
+		identities:      NewAgentIdentities(),
 		builder:         NewBuilderManager("", ""),
 		profiles:        NewProfileManager(""),
 		tasks:           NewTaskManager("", nil),
@@ -359,6 +370,14 @@ func NewServer(addr string, token string, registryPath string) *Server {
 	if err := s.loadRevokedAgents(); err != nil {
 		s.revokedLoadErr = err
 		log.Printf("[revoke] REFUSING to serve: %v", err)
+	}
+	// P31-09: the mint registry is loaded at CONSTRUCTION for the same reason.
+	// A failure is retained twice over — denyDecision refuses every arrival while
+	// the registry is compromised, and Start/StartTLS refuse to listen. An
+	// identity map we cannot read is not an empty identity map.
+	if err := s.loadAgentIdentities(); err != nil {
+		s.identitiesLoadErr = err
+		log.Printf("[identity] REFUSING to serve: %v", err)
 	}
 	return s
 }
@@ -679,6 +698,13 @@ func (s *Server) Start() error {
 		// agent an operator already removed.
 		return fmt.Errorf("revocation state load failed, refusing to serve: %w", err)
 	}
+	if err := s.identitiesLoadErr; err != nil {
+		// P31-09: and the same rule again for the mint registry. An identity
+		// map we cannot read cannot prove that an arriving id is not the
+		// composed spelling of a revoked agent, so listening over it would
+		// serve a deny list with a hole in the union.
+		return fmt.Errorf("mint registry load failed, refusing to serve: %w", err)
+	}
 	s.mux = http.NewServeMux()
 	s.registerRoutes()
 
@@ -745,6 +771,11 @@ func (s *Server) StartTLS(certFile, keyFile string) error {
 		// P30-04: no listener and no TLS handshake over an unreadable
 		// deny-list, for the same reason Start refuses.
 		return fmt.Errorf("revocation state load failed, refusing to serve: %w", err)
+	}
+	if err := s.identitiesLoadErr; err != nil {
+		// P31-09: no listener and no TLS handshake over an unreadable mint
+		// registry, for the same reason Start refuses.
+		return fmt.Errorf("mint registry load failed, refusing to serve: %w", err)
 	}
 	if certFile != "" {
 		s.certFile = certFile

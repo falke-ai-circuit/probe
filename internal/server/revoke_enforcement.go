@@ -96,15 +96,85 @@ func relayShapeRefusal(name string) (string, bool) {
 // Callers pass a bare value that came from admission bookkeeping, never one
 // re-derived from an id the client supplied: re-deriving is what made the
 // 8b01c2e bypass possible.
+// P31-09 adds the third lookup: the MINT REGISTRY's spellings for this
+// identity. Before it, this function answered for exactly the two strings its
+// caller happened to hold, which left two holes: a revocation written against
+// the composed id did not deny the same agent arriving BARE on the direct
+// transport (the bare lookup is a literal map hit and the composed entry was
+// never consulted there), and a revocation written against a minted fallback id
+// could not name the agent's other ids. identitySpellings below is that union;
+// its scope rule — and why a composed-id revocation still does not cross relay
+// links (TestP3132_ComposedIdIsServerBuilt (b)) — is documented on
+// agent_identities.go.
+//
+// Callers pass a bare value that came from admission bookkeeping, never one
+// re-derived from an id the client supplied: re-deriving is what made the
+// 8b01c2e bypass possible.
 func (s *Server) denyDecision(composed, bare string) bool {
 	if bare == "" {
 		// Cannot name the peer, so cannot prove it is not the revoked agent.
+		// P31-33/P31-35 depend on this refusal; it is not weakened to "admit
+		// when unsure" by anything below.
+		return true
+	}
+	if s.identities != nil && s.identities.Compromised() {
+		// P31-09: an identity map we cannot read cannot prove the arrival is
+		// not the composed spelling of a revoked agent. Same fail-closed rule
+		// the deny-list applies to its own corrupt document.
 		return true
 	}
 	if s.IsAgentRevoked(bare) {
 		return true
 	}
-	return composed != "" && composed != bare && s.IsAgentRevoked(composed)
+	if composed != "" && composed != bare && s.IsAgentRevoked(composed) {
+		return true
+	}
+	for _, id := range s.identitySpellings(composed, bare) {
+		if id != bare && id != composed && s.IsAgentRevoked(id) {
+			return true
+		}
+	}
+	return false
+}
+
+// identitySpellings returns the ids the mint registry holds for the identity
+// this arrival denotes, in the scope that arrival is allowed to be judged in.
+//
+//   - direct arrival (composed == ""): the bare name IS the identity, so every
+//     spelling recorded for it counts. This is what makes a revocation written
+//     against a COMPOSED id deny the same agent when it comes back bare —
+//     acceptance 2 of P31-09.
+//   - relayed arrival (composed != ""): instance scope. Another link's composed
+//     spelling names ANOTHER instance; extending a composed-id revocation
+//     across links would deny an innocent peer that happens to advertise the
+//     same name, and TestP3132_ComposedIdIsServerBuilt (b) pins that it must
+//     not. Non-composed spellings (the server's minted fallbacks) are
+//     per-agent rather than per-link, so they stay in the union: a revocation
+//     against a minted id finds the agent's other ids, which is B2b.
+func (s *Server) identitySpellings(composed, bare string) []string {
+	if s.identities == nil {
+		return nil
+	}
+	canonical := bare
+	if c, ok := s.identities.BareOf(bare); ok {
+		canonical = c
+	}
+	recorded := s.identities.IDsOf(canonical)
+	if len(recorded) == 0 {
+		return nil
+	}
+	if composed == "" {
+		return recorded
+	}
+	scoped := make([]string, 0, len(recorded))
+	for _, id := range recorded {
+		if strings.HasPrefix(id, relayIDPrefix) {
+			// A composed spelling from a relay link: instance-scoped.
+			continue
+		}
+		scoped = append(scoped, id)
+	}
+	return scoped
 }
 
 // canonicalAgentID recovers the BARE agent name an id denotes.
@@ -149,6 +219,33 @@ func canonicalAgentID(id, relayID string) (string, bool) {
 	return bare, true
 }
 
+// canonicalAgentID (method) is the resolver production paths use: the mint
+// registry FIRST, the shape rule above as the fallback.
+//
+// The order is the point of P31-09. Shape alone can only answer for an id that
+// still carries the prefix of the link it arrived on, and it answers with a
+// name it parsed — never with a name the server RECORDED. The registry knows
+// the pairing the server itself built at admission (composed id -> bare name,
+// minted fallback -> the agent it belongs to), so an id whose link context is
+// gone — a reconnect on another link, a teardown sweep holding only an id —
+// resolves to the SAME canonical identity, and that identity is the one an
+// operator's revocation names.
+//
+// Fail-closed is unchanged: an id the registry has never seen and whose shape
+// carries no known link prefix still returns ok=false, and every caller must
+// refuse on !ok rather than admit.
+func (s *Server) canonicalAgentID(id, relayID string) (string, bool) {
+	if id == "" {
+		return "", false
+	}
+	if s.identities != nil {
+		if bare, ok := s.identities.BareOf(id); ok {
+			return bare, true
+		}
+	}
+	return canonicalAgentID(id, relayID)
+}
+
 // agentDenyForChannel is the relayed path's deny answer: the composed id the
 // server built, plus the BARE name the server recorded at admission. It returns
 // the bare name the answer was decided on and whether the peer is denied.
@@ -161,7 +258,7 @@ func canonicalAgentID(id, relayID string) (string, bool) {
 // channels), where the shape rule has already refused a self-composed name.
 func (s *Server) agentDenyForChannel(composed, bare, relayID string) (string, bool) {
 	if bare == "" {
-		resolved, ok := canonicalAgentID(composed, relayID)
+		resolved, ok := s.canonicalAgentID(composed, relayID)
 		if !ok {
 			// Cannot name it, so cannot prove it is not the revoked agent.
 			return "", true
@@ -175,15 +272,19 @@ func (s *Server) agentDenyForChannel(composed, bare, relayID string) (string, bo
 // arrived under, and returns the bare name the answer was decided on so the
 // caller can log what actually matched.
 //
+// P31-09: the resolution and the union both go through the registry-aware
+// forms, so an id whose link context is gone (a reconnect on another link, a
+// sweep holding only an id) still resolves to the identity a revocation names.
+//
 // Retained for the resolver cells and for callers that hold only an id; the
 // admission paths prefer denyRefusalForChannel/denyRefusalAtArrival, which take
 // the bare name from bookkeeping instead of re-deriving it.
 func (s *Server) agentRevoked(id, relayID string) (string, bool) {
-	bare, ok := canonicalAgentID(id, relayID)
+	bare, ok := s.canonicalAgentID(id, relayID)
 	if !ok {
 		return "", true
 	}
-	return bare, s.IsAgentRevoked(bare) || s.IsAgentRevoked(id)
+	return bare, s.denyDecision(id, bare)
 }
 
 // revokeRefusal builds the named refusal a revoked agent gets on the relay
