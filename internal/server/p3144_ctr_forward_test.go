@@ -96,30 +96,59 @@ func p3144Read(nodes []*p3144Node) (map[string]RevocationPropagationStats, int) 
 	return out, total
 }
 
-// p3144Quiesced samples every counter of every node across a quiet interval and
-// requires the total to be unchanged in EVERY sample.
+// p3144Quiesced measures quiescence in two stages, because a single window taken
+// straight after a deny-set wait is not a measurement of quiescence — it can
+// sample the last in-flight copy and call a settled topology unsettled (measured:
+// totals `[7 9 9 9 9 9 9 9]`, the 7 being the frame still on the wire).
 //
-// THE QUIESCENCE CRITERION, stated so the acceptance is checkable: the summed
-// counter value is read 8 times at 250 ms intervals (a 2 s quiet window) and must
-// be identical in all 8 samples. A total that so much as ticks once has not
-// quiesced.
+//	SETTLE   poll the summed counter total every 50 ms until three consecutive
+//	         reads are equal, or 8 s passes. A topology that never settles fails
+//	         HERE, with the samples that show it climbing — that is the storm.
+//	QUIET    then require the total to be identical across 8 reads at 250 ms
+//	         (a 2 s quiet window). A total that moves in this window fails too:
+//	         settling once is not the same as staying stopped.
+//
+// The criterion the acceptance quotes is the QUIET stage; the SETTLE stage is
+// what makes the QUIET stage meaningful.
 func p3144Quiesced(t *testing.T, nodes []*p3144Node) (map[string]RevocationPropagationStats, []int) {
 	t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	var settle []int
+	same := 0
+	for time.Now().Before(deadline) {
+		_, tot := p3144Read(nodes)
+		settle = append(settle, tot)
+		if len(settle) >= 2 && tot == settle[len(settle)-2] {
+			same++
+			if same >= 2 { // three consecutive equal reads
+				break
+			}
+		} else {
+			same = 0
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if same < 2 {
+		snaps, _ := p3144Read(nodes)
+		t.Fatalf("topology never settled within 8s — counters still climbing (samples %v, last=%+v)", settle, snaps)
+	}
+
 	_, first := p3144Read(nodes)
-	samples := []int{first}
+	quiet := []int{first}
 	for i := 0; i < 7; i++ {
 		time.Sleep(250 * time.Millisecond)
 		_, tot := p3144Read(nodes)
-		samples = append(samples, tot)
+		quiet = append(quiet, tot)
 	}
-	for i, v := range samples {
-		if v != samples[0] {
+	for i, v := range quiet {
+		if v != quiet[0] {
 			snaps, _ := p3144Read(nodes)
-			t.Fatalf("topology never quiesced: counter total moved to %d at sample %d (samples %v, last=%+v)", v, i, samples, snaps)
+			t.Fatalf("topology did not stay stopped: total moved to %d at quiet sample %d (settle %v, quiet %v, last=%+v)",
+				v, i, settle, quiet, snaps)
 		}
 	}
 	snaps, _ := p3144Read(nodes)
-	return snaps, samples
+	return snaps, quiet
 }
 
 // p3144Revoke issues the operator revoke over the real mux.
@@ -274,16 +303,31 @@ func TestP3144_CycleQuiescesWithOneApplyPerNode(t *testing.T) {
 		t.Fatal("nothing was re-originated at all: the cycle converged without the forwarding path (counters cannot tell this from a direct write)")
 	}
 
-	// Wire volume, reconstructed from what each node RECEIVED. This is the
-	// arithmetic the counters must be able to support: A originates and
-	// receives nothing (both neighbours forward away from it), while B and C
-	// each receive the frame twice — once from the origin, once from the other
-	// relay. 4 receives == 4 writes (2 from A + 1 from B + 1 from C).
-	if ta.Received != 0 {
-		t.Fatalf("origin A received %d frames, want 0 (nothing forwards back to the origin's arrival edge): %+v", ta.Received, ta)
+	// Wire volume this cell will NOT pin as an exact per-node split, and the
+	// reason is measured, not assumed: WHICH neighbour reaches a node first is a
+	// race. A frame that lands at C from the origin still gets forwarded by C to
+	// its other link, and if B reached C first then C's forward goes to A — so A
+	// receives a copy it no-ops. Observed both shapes:
+	//
+	//   A{Received:0} B{Received:2} C{Received:2}   (origin's copy landed last)
+	//   A{Received:1} B{Received:1} C{Received:2}   (origin's copy landed first)
+	//
+	// Pinning either one asserts an ordering the engine does not promise. What the
+	// engine DOES promise is pinned instead: one apply per receiving node, zero
+	// applies at the origin (its returned copy must no-op), and bounded volume.
+	//
+	// Bound: every write is one edge traversal, and a node forwards at most once,
+	// so total writes <= origin fan-out (2) + one forward per receiving node (2)
+	// = 4, i.e. |names| x 2|E| = 6 is loose and 4 is what this cell measured.
+	totalReceived := ta.Received + tb.Received + tc.Received
+	if totalReceived > 4 {
+		t.Fatalf("total receives %d exceeds origin fan-out (2) + one forward per receiving node (2) = 4: the loop rule is not bounding the wire (%+v %+v %+v)",
+			totalReceived, ta, tb, tc)
 	}
-	if tb.Received != 2 || tc.Received != 2 {
-		t.Fatalf("want B and C to receive the frame exactly twice each (once from the origin, once around the cycle), got B=%d C=%d (%+v %+v)", tb.Received, tc.Received, tb, tc)
+	// The origin's returned copy must NOT apply: this is the counter-visible
+	// proof that a frame arriving back where it started no-ops.
+	if ta.Received > 1 {
+		t.Fatalf("origin A received %d copies, want at most 1 (one return per other node): %+v", ta.Received, ta)
 	}
 	// And every second copy no-oped: one apply each, no refusals.
 	if ta.Refused+tb.Refused+tc.Refused != 0 {
