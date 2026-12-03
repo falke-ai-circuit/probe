@@ -96,16 +96,16 @@ type Server struct {
 	// without an Authorization header are allowed through with a warning log.
 	requireAPIAuth bool
 
-	tokenTTL    time.Duration        // configured token TTL (0 = rotation disabled)
-	tokenExpiry map[string]time.Time // agentID -> token expiry time
+	tokenTTL      time.Duration        // configured token TTL (0 = rotation disabled)
+	tokenExpiry   map[string]time.Time // agentID -> token expiry time
 	// P19-04/P19-06: token-expiry and rotated-token slot state. tokenMu also
 	// guards the rotatedTokens map; rotatedTokenStore (nil in tests that
 	// build a Server without SetRotatedTokensPath) mirrors writes to disk.
-	tokenMu           sync.Mutex         // guards tokenExpiry + rotatedTokens
-	rotatedTokens     map[string]string  // agentID -> last rotated token
-	rotatedTokenStore *rotatedTokenStore // P19-06: persistence (may be nil)
-	tokenStop         chan struct{}      // closes to stop rotation goroutine
-	tokenWG           sync.WaitGroup     // waits for rotation goroutine on shutdown
+	tokenMu           sync.Mutex             // guards tokenExpiry + rotatedTokens
+	rotatedTokens     map[string]string      // agentID -> last rotated token
+	rotatedTokenStore *rotatedTokenStore     // P19-06: persistence (may be nil)
+	tokenStop     chan struct{}        // closes to stop rotation goroutine
+	tokenWG       sync.WaitGroup       // waits for rotation goroutine on shutdown
 
 	// Configurable reverse proxies (path prefix → target URL)
 	proxyMu sync.RWMutex
@@ -298,10 +298,10 @@ type Server struct {
 	// server a chain root (relay/relay_all register locally there).
 	// relayAllowlist is the P7-owned gate called before a relay's clients
 	// are accepted. mirror is the read-only record of what was forwarded.
-	forwarder    *UplinkForwarder
-	forwarderID  string
-	forwardURL   string
-	forwardToken string
+	forwarder      *UplinkForwarder
+	forwarderID    string
+	forwardURL     string
+	forwardToken   string
 	// P30-11: the server id this server's forwarder links declare as their
 	// owner. Empty means "not known" and the link falls back to this
 	// server's own chain id. Set from the adopted peer record, because that

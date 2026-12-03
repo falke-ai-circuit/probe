@@ -226,7 +226,7 @@ func (cm *CAManager) SignAgentCert(agentID string) (certPEM, keyPEM, caPEM []byt
 		NotAfter:              now.Add(365 * 24 * time.Hour), // 1 year
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
+		BasicConstraintsValid:  true,
 		IsCA:                  false,
 	}
 
@@ -316,7 +316,7 @@ func (cm *CAManager) generateCA(persistDir string) error {
 		NotAfter:              now.Add(10 * 365 * 24 * time.Hour), // 10 years
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature | x509.KeyUsageCRLSign,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
+		BasicConstraintsValid:  true,
 		IsCA:                  true,
 	}
 
@@ -690,7 +690,7 @@ func generateUUID() string {
 
 // EnrollRequest is the request body for POST /api/v1/enroll.
 type EnrollRequest struct {
-	Token        string   `json:"token"`
+	Token       string   `json:"token"`
 	Capabilities []string `json:"capabilities,omitempty"`
 	// AgentK2Pub is P31-13's additive half: the agent's K2 PUBLIC key, base64
 	// (or hex), presented for the server to RECORD at enrolment. Optional in
@@ -710,10 +710,10 @@ type EnrollRequest struct {
 // P31-13's K2 half is additive, so a v1.20.5 client decoding this body sees
 // exactly the shape it always saw.
 type EnrollResponse struct {
-	AgentID      string   `json:"agent_id"`
-	Certificate  string   `json:"certificate"`
-	PrivateKey   string   `json:"private_key"`
-	ServerCA     string   `json:"server_ca"`
+	AgentID     string   `json:"agent_id"`
+	Certificate string   `json:"certificate"`
+	PrivateKey  string   `json:"private_key"`
+	ServerCA    string   `json:"server_ca"`
 	Capabilities []string `json:"capabilities,omitempty"`
 	// AgentK2Registered states that this enrolment left a K2 binding on the
 	// server, and AgentK2FP is which key it holds. Omitted when the request
