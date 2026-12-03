@@ -111,7 +111,12 @@ type UplinkForwarder struct {
 	// *Server; nil means the caller does not want peer control frames (a
 	// forwarder built in a test literal). denyList is read under mu at
 	// registration, never consulted on the data path.
-	onControl func(payload []byte)
+	//
+	// P31-44: onControl takes this link's OWN id as its first argument, because
+	// the receiver has to exclude the arrival link when it re-originates a
+	// revocation. The id is passed from here — the one object that knows which
+	// socket the frame came off — rather than left for the handler to infer.
+	onControl func(linkID string, payload []byte)
 	denyList  func() ([]string, bool)
 	// P30-20: what this link knows about its own upstream, for the server's
 	// network view. connectedAt and peer are stamped once at registration and
@@ -235,10 +240,14 @@ func (f *UplinkForwarder) SetLossCallback(fn func()) { f.onLoss = fn }
 // registration (P31-11). Both are optional: nil keeps the pre-P31-11 behaviour
 // of ignoring control frames it does not know.
 //
+// P31-44: the callback receives this link's id alongside the payload. The
+// forwarder is the only object that knows which socket a frame came off, so it
+// states the arrival link rather than letting the receiver infer one.
+//
 // The snapshot is a function rather than a slice so the caller's set stays the
 // only copy — a cached list here would be a second deny list, and a second deny
 // list is a second opinion.
-func (f *UplinkForwarder) SetPeerControlHandler(onControl func(payload []byte), denyList func() ([]string, bool)) {
+func (f *UplinkForwarder) SetPeerControlHandler(onControl func(linkID string, payload []byte), denyList func() ([]string, bool)) {
 	f.mu.Lock()
 	f.onControl = onControl
 	f.denyList = denyList
@@ -295,7 +304,7 @@ func (f *UplinkForwarder) sendDenyListUpstream(ids []string) {
 // frames are handled by the caller that asked to send. The write path is the
 // same one channel_open uses (writeMu, makeRelayFrame on channel 0), so this
 // cannot interleave with a data frame.
-func (f *UplinkForwarder) SendControl(payload []byte, onControl func(payload []byte)) error {
+func (f *UplinkForwarder) SendControl(payload []byte, onControl func(linkID string, payload []byte)) error {
 	if onControl != nil {
 		f.mu.Lock()
 		f.onControl = onControl
@@ -510,11 +519,16 @@ func (f *UplinkForwarder) dispatch() {
 			// control handler — the peer's revocation and deny-list sync
 			// arrive here. Unknown types are still ignored, so a newer peer's
 			// frame cannot wedge this link.
+			//
+			// P31-44: the handler is told WHICH link this frame arrived on. That
+			// is this forwarder's own id, and it is stated here because here is
+			// where the socket is known — the receiver cannot recover it later
+			// without guessing. It is the link the re-origination must exclude.
 			f.mu.Lock()
 			onCtrl := f.onControl
 			f.mu.Unlock()
 			if onCtrl != nil {
-				onCtrl(payload)
+				onCtrl(f.linkID, payload)
 			}
 			continue
 		}

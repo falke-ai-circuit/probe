@@ -1116,8 +1116,12 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 	// through s.revokedAgents — the set denyDecision consults — and through
 	// s.closeSessionsFor, the same two calls handleV1RevokeAgent makes for a
 	// local revocation.
+	//
+	// P31-44: the arrival session is named here, where it is in hand, because
+	// the apply now re-originates the frame and must exclude this very link.
+	// It is passed by identity — the session object, not its relay id string.
 	case frameRevocation, frameRevocationSync:
-		s.handleRevocationFrame(payload)
+		s.handleRevocationFrame(payload, revokeArrival{session: session})
 	}
 }
 

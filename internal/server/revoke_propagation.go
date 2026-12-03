@@ -51,12 +51,20 @@ package server
 // heals a peer restart, a link flap and a missed frame, because the sync is a
 // full state statement rather than a delta replay.
 //
-// LOOPS: a received revocation is applied and NOT re-originated. Propagation
-// therefore reaches DIRECTLY LINKED peers only — in a chain A—B—C a revocation
-// on A reaches B and stops. That is a stated limit, not an oversight; the
-// alternative (forwarding received revocations) needs an origin/epoch scheme
-// this unit does not build, and a loop here would be a write storm on a
-// security-critical file.
+// LOOPS: a received revocation IS re-originated, and the rule that makes that
+// safe is one line — forward to every link EXCEPT the one the frame arrived on,
+// and only when the apply returned true (P31-44). Propagation therefore reaches
+// the whole connected component, not just the directly linked peers: in a chain
+// A—B—C a revocation on A reaches C. No epoch, no seen-set and no hop budget is
+// needed, because the gate is the deny set itself: each (node, name) transitions
+// absent -> present exactly once, that single transition is the only one that
+// forwards, and every later copy finds the id already in force and stops. The
+// message count is bounded by |names| x |edges| per revocation and the process
+// quiesces on its own. The exclude-the-arrival-link half is what keeps a cycle
+// from sending a frame straight back down the wire it came from.
+//
+// REMOVALS ARE NOT COVERED: additions commute, so an order-free rule converges;
+// a removal needs a sequence, and this unit does not build one (P31-47).
 //
 // TRUST BOUNDARY — stated plainly. Any peer that completes relay registration
 // (bindRelayIdentity, relay_ws.go:353, on the shared fleet token) can push a
@@ -132,19 +140,27 @@ type revocationSyncFrame struct {
 // revocationPropagation holds the counters an operator surface and the
 // acceptance run read. Written under its own mutex; nothing branches on it.
 type revocationPropagation struct {
-	mu       sync.RWMutex
-	sent     int
-	received int
-	applied  int
-	refused  int
+	mu        sync.RWMutex
+	sent      int
+	received  int
+	applied   int
+	refused   int
+	forwarded int
 }
 
 // RevocationPropagationStats is the read-only shape returned to callers.
+//
+// Forwarded (P31-44) counts frames RE-ORIGINATED, one increment per link a
+// received frame was written out on. It is deliberately separate from Sent: Sent
+// counts locally-originated revocations (one per operator action), Forwarded
+// counts the hops a received frame was passed on. Without it a converging
+// topology and a topology that never propagated can report the same Sent.
 type RevocationPropagationStats struct {
-	Sent     int `json:"sent"`
-	Received int `json:"received"`
-	Applied  int `json:"applied"`
-	Refused  int `json:"refused"`
+	Sent      int `json:"sent"`
+	Received  int `json:"received"`
+	Applied   int `json:"applied"`
+	Refused   int `json:"refused"`
+	Forwarded int `json:"forwarded"`
 }
 
 // PropagationStats reports what this server has sent and applied. Exported so
@@ -154,11 +170,50 @@ func (s *Server) PropagationStats() RevocationPropagationStats {
 	s.revocationProp.mu.RLock()
 	defer s.revocationProp.mu.RUnlock()
 	return RevocationPropagationStats{
-		Sent:     s.revocationProp.sent,
-		Received: s.revocationProp.received,
-		Applied:  s.revocationProp.applied,
-		Refused:  s.revocationProp.refused,
+		Sent:      s.revocationProp.sent,
+		Received:  s.revocationProp.received,
+		Applied:   s.revocationProp.applied,
+		Refused:   s.revocationProp.refused,
+		Forwarded: s.revocationProp.forwarded,
 	}
+}
+
+// revokeArrival names the link a revocation frame arrived on, so the
+// re-origination can exclude exactly that link and no other.
+//
+// It is a VALUE, threaded through the call that decoded the frame, rather than
+// a value read from ambient server state at forward time: the arrival link is a
+// fact about ONE frame, and the link set can change between the read and the
+// write (a peer reconnects, an uplink is retired and rebuilt). Guessing it from
+// "the only link there is" would forward a frame back down its own arrival link
+// the moment a second link exists — which is the loop this unit removes.
+//
+// Exactly one field is set:
+//
+//	session  the downstream link this server accepted the peer on
+//	linkID   the upstream link id this server dialled (UplinkForwarder.LinkID)
+//
+// Both empty means "locally originated": there is no arrival link to exclude,
+// which is the operator-revocation path.
+type revokeArrival struct {
+	session *relaySession
+	linkID  string
+}
+
+// String names the arrival link for a log line. It is not a wire spelling.
+func (a revokeArrival) String() string {
+	switch {
+	case a.session != nil:
+		return "downstream link " + a.session.relayID
+	case a.linkID != "":
+		return "uplink " + a.linkID
+	}
+	return "local"
+}
+
+// isUplink reports whether the frame arrived on the uplink carrying linkID.
+func (a revokeArrival) isUplink(linkID string) bool {
+	return a.session == nil && a.linkID != "" && a.linkID == linkID
 }
 
 // ownServerID is the name this server declares to peers. Frames carry it so a
@@ -356,7 +411,11 @@ func (s *Server) sendDenyListSync(session *relaySession) {
 // handlePeerControl is the receiver for control frames arriving on OUR uplink
 // (forward_uplink.go dispatch, channel 0). It is passed to the forwarder as a
 // callback so the forwarder keeps no *Server and the coupling stays one-way.
-func (s *Server) handlePeerControl(payload []byte) {
+//
+// P31-44: linkID is the uplink the frame arrived on. The forwarder knows its own
+// id and states it, so the arrival link is threaded from the read that decoded
+// the frame instead of being guessed here from whichever link exists.
+func (s *Server) handlePeerControl(linkID string, payload []byte) {
 	var head struct {
 		Type string `json:"type"`
 	}
@@ -365,14 +424,35 @@ func (s *Server) handlePeerControl(payload []byte) {
 	}
 	switch head.Type {
 	case frameRevocation, frameRevocationSync:
-		s.handleRevocationFrame(payload)
+		s.handleRevocationFrame(payload, revokeArrival{linkID: linkID})
 	}
 }
 
 // handleRevocationFrame decodes and applies one revocation or sync frame. Both
 // frame types land in the same apply function, so there is exactly one place a
 // peer-supplied id can enter the deny set.
-func (s *Server) handleRevocationFrame(payload []byte) {
+//
+// P31-44 — THE LOOP RULE. A frame is re-originated to every link EXCEPT the one
+// it arrived on, and ONLY when an apply actually transitioned something from
+// absent to present. Nothing else forwards. That single rule is what makes a
+// storm structurally impossible rather than bounded by a budget:
+//
+//	each (node, name) transitions absent -> present exactly once,
+//	only that transition forwards,
+//	so the message count is bounded by |names| x |edges| per revocation
+//	and the process quiesces with no epoch, no seen-set and no hop budget.
+//
+// A duplicate copy, a replayed sync chunk and a frame coming back around a cycle
+// all find the id already in force, applyPeerRevocation answers false, and the
+// frame stops there. The exclude-arrival-link half keeps a two-node link from
+// echoing a frame straight back to its sender even in the one case where the
+// apply DID succeed (the sender's copy of its own frame is dropped by the origin
+// check, but a cycle with three nodes would otherwise bounce a frame back down
+// the first hop, and that is traffic with no purpose).
+//
+// arrived names the link the frame came in on and is threaded from the call site
+// that owns the socket; it is never derived from ambient state here.
+func (s *Server) handleRevocationFrame(payload []byte, arrived revokeArrival) {
 	var head struct {
 		Type   string `json:"type"`
 		V      int    `json:"v"`
@@ -405,12 +485,81 @@ func (s *Server) handleRevocationFrame(payload []byte) {
 
 	switch head.Type {
 	case frameRevocation:
-		s.applyPeerRevocation(head.ID, head.Origin)
+		if s.applyPeerRevocation(head.ID, head.Origin) {
+			s.forwardRevocationFrame(payload, arrived)
+		}
 	case frameRevocationSync:
+		// One increment per id that actually landed. A sync chunk is a full-
+		// state statement, so it is re-originated ONCE when any id in it was
+		// new here — re-sending the chunk per id would multiply the frame by
+		// its own length. A chunk whose ids are all already in force forwards
+		// nothing, which is the convergence case on every reconnect.
+		applied := false
 		for _, id := range head.IDs {
-			s.applyPeerRevocation(id, head.Origin)
+			if s.applyPeerRevocation(id, head.Origin) {
+				applied = true
+			}
+		}
+		if applied {
+			s.forwardRevocationFrame(payload, arrived)
 		}
 	}
+}
+
+// forwardRevocationFrame re-originates ONE received frame to every peer link
+// except the link it arrived on.
+//
+// Called only from handleRevocationFrame, only after an apply returned true, so
+// the caller has already established that this (node, name) transition is new.
+// The ORIGINAL bytes go out unchanged: origin and the sync-vs-single type are
+// provenance, and a re-marshalled frame that dropped or rewrote them would let a
+// far node mistake a relayed revocation for a local one — and would break the
+// echo check that stops a node applying its own decision twice.
+//
+// Failure to write one link is not a failure of the revocation: the id is
+// already in this server's deny set, and the next link establishment carries it
+// in revocation_sync. Every failure is logged with that repair named, exactly as
+// propagateRevoke does for a locally originated revocation.
+func (s *Server) forwardRevocationFrame(payload []byte, arrived revokeArrival) {
+	links := 0
+	// Downstream links: peers that registered with US. The arrival link is
+	// skipped by IDENTITY (the *relaySession the frame came off), not by id
+	// string: a peer that reconnected between the read and this write is a
+	// different session holding the same relay id, and writing to the new
+	// session is correct — it is not the wire the frame arrived on.
+	s.relayMu.RLock()
+	sessions := make([]*relaySession, 0, len(s.relays))
+	for _, rs := range s.relays {
+		if rs == arrived.session {
+			continue
+		}
+		sessions = append(sessions, rs)
+	}
+	s.relayMu.RUnlock()
+	for _, session := range sessions {
+		if err := s.sendDownstreamControl(session, payload); err != nil {
+			log.Printf("[revoke] forwarded frame not written to link %s: %v (carried by the next revocation_sync)", session.relayID, err)
+			continue
+		}
+		links++
+	}
+	// Our uplink: the peer we dialled, unless that is the link the frame
+	// arrived on. Never created here for its own sake — uplinkForward returns
+	// nil on a server with no forward target, which is a chain root.
+	if f := s.uplinkForward(); f != nil && !arrived.isUplink(f.LinkID()) {
+		if err := f.SendControl(payload, s.handlePeerControl); err != nil {
+			log.Printf("[revoke] forwarded frame not written upstream via %s: %v (carried by the next revocation_sync)", f.LinkID(), err)
+		} else {
+			links++
+		}
+	}
+
+	if links > 0 {
+		s.revocationProp.mu.Lock()
+		s.revocationProp.forwarded += links
+		s.revocationProp.mu.Unlock()
+	}
+	log.Printf("[revoke] received frame re-originated from %s to %d link(s)", arrived, links)
 }
 
 // applyPeerRevocation writes one peer-supplied id into the local deny set and
