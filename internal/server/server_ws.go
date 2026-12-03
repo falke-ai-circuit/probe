@@ -159,9 +159,18 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		// credential on reconnect, not the shared token. Accepting it here is
 		// what lets rotation finish without a server restart; the credential
 		// is bound to one relay id by bindRelayIdentity at registration.
+		//
+		// P31-54: after a restart relaySecrets is empty, so the in-memory list
+		// above cannot answer for a per-node node reconnecting with its own
+		// credential. A value that hashes to a PERSISTED per-node record's
+		// token_fp (current or rotation-grace previous) is admitted here so
+		// bindRelayIdentity can verify it against that fingerprint. Without this
+		// line the only credential such a node could get past the gate with is the
+		// shared fleet token — the re-adoption path P31-54 removes.
 		ok := false
 		if strings.HasPrefix(authHeader, "Bearer ") {
-			ok = s.isValidRelayCredential(strings.TrimPrefix(authHeader, "Bearer "))
+			presentedCred := strings.TrimPrefix(authHeader, "Bearer ")
+			ok = s.isValidRelayCredential(presentedCred) || s.isPersistedPerNodeCredential(presentedCred)
 		}
 		if !ok {
 			log.Printf("[server] auth rejected from %s", r.RemoteAddr)

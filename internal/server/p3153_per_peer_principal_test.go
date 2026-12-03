@@ -341,10 +341,9 @@ func TestP3153_PerNodeCredentialsYieldDistinctPersistedPrincipals(t *testing.T) 
 	}
 }
 
-// TestP3153_SharedTokenIsRefusedLive_ButReBindsAPerNodeRecordToTheFleetFPAfterRestart
-// is acceptance 2: the shared-token-on-a-per-node-record case, pinned to the
-// behaviour the code actually has — and the behaviour differs either side of a
-// restart.
+// TestP3153_SharedTokenIsRefusedLiveAndAfterRestart is acceptance 2: the
+// shared-token-on-a-per-node-record case, pinned on BOTH sides of a restart —
+// and since P31-54 both sides answer the same way.
 //
 // LIVE: refused. The /ws gate admits "test-token" because it IS the server
 // token, and bindRelayIdentity then refuses the registration with
@@ -352,16 +351,18 @@ func TestP3153_PerNodeCredentialsYieldDistinctPersistedPrincipals(t *testing.T) 
 // bound to that id (relay_identity.go, the mismatch branch). The record is left
 // as it was.
 //
-// AFTER A RESTART: admitted, and the record's fingerprint is RE-BOUND to the
-// fleet's, with verified=false and TokenFPScope still reading "per-node". The
-// credential itself is never persisted, so the restart branch cannot check what
-// was presented against anything — and with the fleet token the only credential
-// the /ws gate accepts in that state, every reloaded per-node record collapses
-// onto the fleet principal the first time the node reconnects. THAT IS THE
-// LIMITATION THIS CELL NAMES, and it is why the cell is not evidence that a
-// per-node deployment already yields per-peer attribution: it yields it only
-// while the secret is in memory and the node presents it.
-func TestP3153_SharedTokenIsRefusedLive_ButReBindsAPerNodeRecordToTheFleetFPAfterRestart(t *testing.T) {
+// AFTER A RESTART: REFUSED, with the same code and with the record untouched.
+// Until P31-54 this half pinned the opposite — the registration was ADMITTED,
+// the record RE-BOUND to the fleet fingerprint with verified=false while
+// TokenFPScope still read "per-node", and this cell's name said so
+// (…_ButReBindsAPerNodeRecordToTheFleetFPAfterRestart). P31-54 made the restart
+// branch verify the presented credential against the persisted fingerprint
+// instead of adopting it, so that collapse no longer happens and the old
+// assertion could not stay: pinning it would be pinning the defect. The change
+// to this cell is deliberate and is recorded as finding F1 in
+// P31-54_RELAY_SECRET_DURABILITY.md; the LIVE half above is unchanged byte for
+// byte and is the half that was never in doubt.
+func TestP3153_SharedTokenIsRefusedLiveAndAfterRestart(t *testing.T) {
 	rig := p3153NewRig(t)
 
 	const (
@@ -426,30 +427,37 @@ func TestP3153_SharedTokenIsRefusedLive_ButReBindsAPerNodeRecordToTheFleetFPAfte
 		t.Fatalf("test fixture collision: the fleet fingerprint equals the per-node one")
 	}
 
-	// The reloaded per-node node presents the SHARED fleet token.
-	ctrl2, _ := p3153Dial(t, restarted.ts, restartID, "test-token")
+	// The reloaded per-node node presents the SHARED fleet token. Since P31-54
+	// the restart branch VERIFIES the presented credential against the persisted
+	// fingerprint instead of adopting it, so this is the same answer the live
+	// half gives — and the record is not touched.
+	ctrl2, closed2 := p3153Dial(t, restarted.ts, restartID, "test-token")
 	type2, _ := ctrl2["type"].(string)
-	t.Logf("after restart, per-node record + shared token -> %v", ctrl2)
-	if type2 != "peer_hello" {
-		t.Fatalf("after a restart a per-node record presenting the shared token was answered %q; this cell pins the ADMITTED behaviour the code has (relay_identity.go restart branch), so a change of that branch must change this assertion deliberately", type2)
+	code2, _ := ctrl2["code"].(string)
+	t.Logf("after restart, per-node record + shared token -> type=%q code=%q closed=%v reason=%v", type2, code2, closed2, ctrl2["reason"])
+	if type2 != "forward_refused" {
+		t.Fatalf("after a restart a per-node record presenting the shared token was answered %q, want forward_refused — admission here re-binds the principal to the fleet on every bounce (P31-54)", type2)
+	}
+	if code2 != RefusalCredential {
+		t.Fatalf("after-restart refusal code %q, want %q", code2, RefusalCredential)
 	}
 	postRec, ok := p3153IdentityRecord(t, rig.dir, restartID)
 	if !ok {
-		t.Fatalf("the re-bound record vanished from the document")
+		t.Fatalf("the identity record vanished from the document")
 	}
 	t.Logf("after restart: token_fp=%q scope=%q verified=%v  (fleet fp is %q, its own was %q)",
 		postRec.TokenFP, postRec.TokenFPScope, postRec.TokenFPVerified, fleetFP, wantRestart)
-	if postRec.TokenFP != fleetFP {
-		t.Fatalf("the re-bound record reads token_fp %q, want the FLEET fingerprint %q — this cell pins the collapse it observes; if that collapse was fixed, change this cell deliberately", postRec.TokenFP, fleetFP)
+	if postRec.TokenFP != wantRestart {
+		t.Fatalf("the refused attempt REWROTE the record: token_fp %q, want the fingerprint it was issued %q", postRec.TokenFP, wantRestart)
 	}
-	if postRec.TokenFPVerified {
-		t.Fatalf("the re-bound record claims verified=true (%+v) — no credential was checked against anything", postRec)
+	if postRec != preRec {
+		t.Fatalf("the refused attempt changed the persisted record:\n before %+v\n after  %+v", preRec, postRec)
 	}
 
-	// THE DISCRIMINATION: the same server, a fresh id, the same shared token.
-	// That one is recorded scope=shared. A reloaded PER-NODE record re-binding to
-	// the fleet value still reads scope=per-node — the label is not what
-	// distinguishes them, and a reader who trusts the label would be wrong.
+	// THE DISCRIMINATION still holds, now from the other side: the reloaded
+	// PER-NODE record reads per-node and its own fingerprint, while a fresh id
+	// on the shared token reads scope=shared and the fleet fingerprint. The two
+	// are distinguishable in the document without consulting the label alone.
 	freshCtrl, _ := p3153Dial(t, restarted.ts, "p3153-fresh-shared", "test-token")
 	if type3, _ := freshCtrl["type"].(string); type3 != "peer_hello" {
 		t.Fatalf("a fresh id presenting the shared token was answered %q, want peer_hello", type3)

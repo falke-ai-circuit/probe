@@ -258,12 +258,55 @@ func (s *Server) bindRelayIdentity(relayID, presented, relayFP string) (RelayIde
 
 	known := s.relaySecrets[relayID]
 	if len(known) == 0 {
-		// Restart: fingerprints survived, credentials did not.
-		if presented == "" {
-			presented = s.token
+		// RESTART: fingerprints survived, credentials did not.
+		//
+		// P31-54: a PER-NODE record is VERIFIED against the fingerprint it was
+		// issued, never re-bound to whatever the node now presents. The
+		// fingerprint is a one-way handle, so a restart can reach the same
+		// verdict the live path reaches: the node's own credential is admitted
+		// (verified=true, scope per-node, fingerprint unchanged) and any other
+		// credential — the shared fleet token included — is refused with
+		// RELAY_CREDENTIAL_DENIED. Before this, a per-node record silently
+		// adopted the presented fleet token and kept reading scope=per-node, so
+		// every peer's asserted_by collapsed onto the fleet fingerprint on every
+		// bounce (P31-53 measured exactly that).
+		//
+		// Nothing is written on the refusal: the record keeps the fingerprint
+		// the operator minted, so the refusal is repeatable and the operator
+		// can tell which credential the node is supposed to hold.
+		candidate := presented
+		if candidate == "" {
+			candidate = s.token
 		}
-		s.relaySecrets[relayID] = []string{presented}
-		rec.TokenFP = tokenFingerprint(presented)
+		if rec.TokenFPScope == CredentialScopePerNode {
+			fp := tokenFingerprint(candidate)
+			matchesCurrent := rec.TokenFP != "" && fp == rec.TokenFP
+			matchesPrevious := rec.PreviousTokenFP != "" && fp == rec.PreviousTokenFP
+			if !matchesCurrent && !matchesPrevious {
+				return RelayIdentity{}, &ForwardRefusalError{
+					Code:    RefusalCredential,
+					AgentID: relayID,
+					Reason:  fmt.Sprintf("relay %s has a per-node identity and the presented credential is not the one bound to it (token_fp mismatch after restart)", relayID),
+				}
+			}
+			// The presented value IS this node's own credential, so restoring it
+			// in memory is what carries the per-node principal across the
+			// process boundary. A rotation grace match (previous fp) admits the
+			// node without rolling the record's fingerprint backwards.
+			s.relaySecrets[relayID] = []string{candidate}
+			rec.TokenFPVerified = true
+			if relayFP != "" {
+				rec.RelayFingerprint = relayFP
+			}
+			s.persistRelayIdentitiesLocked()
+			log.Printf("[relay-identity] re-verified relay %s after restart (token_fp=%s scope=%s verified=true)", relayID, rec.TokenFP, rec.TokenFPScope)
+			return *rec, nil
+		}
+		// Shared scope: unchanged. The record names the fleet, the presented
+		// fleet token is the credential actually in force, and verified stays
+		// false because the value identifies the fleet rather than the node.
+		s.relaySecrets[relayID] = []string{candidate}
+		rec.TokenFP = tokenFingerprint(candidate)
 		rec.TokenFPVerified = false
 		if relayFP != "" {
 			rec.RelayFingerprint = relayFP
@@ -349,6 +392,40 @@ func (s *Server) isValidRelayCredential(secret string) bool {
 			if subtle.ConstantTimeCompare([]byte(known), []byte(secret)) == 1 {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// isPersistedPerNodeCredential reports whether a presented value is the
+// credential a PERSISTED per-node record was issued, judged by fingerprint.
+// It is the restart half of isValidRelayCredential: after a restart the
+// credential list is empty and only fingerprints survive, so a node
+// reconnecting with the per-node credential the operator minted it would be
+// refused at the /ws gate — before bindRelayIdentity could verify it against
+// the very fingerprint that survives (P31-54).
+//
+// Admission is exactly one fingerprint wide: the presented value must hash to
+// a per-node record's current or previous token_fp. It grants no relay id —
+// bindRelayIdentity still refuses a registration whose presented credential
+// does not hash to THAT id's record — and it writes nothing: the map is read
+// under relayIdentityMu and no secret is ever stored.
+func (s *Server) isPersistedPerNodeCredential(secret string) bool {
+	if secret == "" {
+		return false
+	}
+	fp := tokenFingerprint(secret)
+	s.relayIdentityMu.Lock()
+	defer s.relayIdentityMu.Unlock()
+	for _, rec := range s.relayIdentities {
+		if rec.TokenFPScope != CredentialScopePerNode {
+			continue
+		}
+		if rec.TokenFP != "" && subtle.ConstantTimeCompare([]byte(rec.TokenFP), []byte(fp)) == 1 {
+			return true
+		}
+		if rec.PreviousTokenFP != "" && subtle.ConstantTimeCompare([]byte(rec.PreviousTokenFP), []byte(fp)) == 1 {
+			return true
 		}
 	}
 	return false
