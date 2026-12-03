@@ -110,14 +110,59 @@ func TestP2314_PlaintextHelloRefused(t *testing.T) {
 	}
 }
 
-// TestP2314_RelayedEncryptedAgentRegisters — (c). An e2e-sealed agent behind
-// a relay registers upstream: its channel payloads are decrypted before the
-// envelope parse. The test speaks the relay wire format by hand (same shape
-// as P2103/P2312): a relay_register frame, a channel_open control, then the
-// agent's agent-info envelope AES-GCM-sealed with the shared token as the
-// first channel frame.
+// p2314AwaitRefusal reads relay frames until a forward_refused control arrives,
+// tolerating any number of unrelated frames before it.
+//
+// The read loop is the defect this pair of cells reached review with. It called
+// conn.ReadMessage() AGAIN after a failed read; gorilla/websocket panics on a
+// repeated read of a failed connection ("repeated read on failed websocket
+// connection", vendor/github.com/gorilla/websocket/conn.go:1030). One failed
+// read poisons the connection, so on rerr this helper STOPS READING and lets the
+// deadline decide whether the missing refusal is a failure.
+func p2314AwaitRefusal(t *testing.T, conn *websocket.Conn, deadline time.Time) map[string]interface{} {
+	t.Helper()
+	var lastErr error
+	for {
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			t.Fatalf("set read deadline: %v", err)
+		}
+		_, data, rerr := conn.ReadMessage()
+		if rerr != nil {
+			lastErr = rerr
+			break // never read a second time on a failed connection
+		}
+		_, _, body, perr := parseRelayFrame(data)
+		if perr != nil {
+			continue // not a relay frame — keep listening
+		}
+		var ctrl map[string]interface{}
+		if json.Unmarshal(body, &ctrl) != nil {
+			continue
+		}
+		if ctrl["type"] == "forward_refused" {
+			return ctrl
+		}
+	}
+	t.Fatalf("no forward_refused control arrived before the deadline (last read error: %v)", lastErr)
+	return nil
+}
+
+// TestP2314_RelayedEncryptedAgentRegisters — (c), the ENDPOINT half.
+//
+// ONE CONTRACT, TWO RIGS. A sealed relayed channel is only ever TERMINATED by a
+// hop that holds the key for it; everywhere else it is CARRIED or REFUSED. This
+// cell is the first case: this server runs with the E2E posture ON, so it is the
+// endpoint that serves the agent, and it opens the channel's frame before
+// parsing it. An id read out of a payload is only an identity where the reader
+// holds the key the id was sealed under — that is the whole distinction.
+//
+// The other half — a hop holding NO key and with no uplink to carry the channel
+// — is TestP2314_RelayedEncryptedAgentIsRefusedByName below, on a posture-off
+// rig. Neither cell contradicts the other: they are the two answers to the two
+// questions the data loop asks, in the order it asks them (can I read it? can I
+// carry it?), and P31-23A's relay_ws.go implements exactly that order.
 func TestP2314_RelayedEncryptedAgentRegisters(t *testing.T) {
-	srv, wsURL := p2312StartWSServer(t)
+	srv, wsURL := p2312StartWSServer(t) // e2e ON: this server holds the key
 
 	conn := p2314Dial(t, wsURL)
 
@@ -173,6 +218,88 @@ func TestP2314_RelayedEncryptedAgentRegisters(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// TestP2314_RelayedEncryptedAgentIsRefusedByName — (c), the KEYLESS half.
+//
+// The rig is the point: this server runs with the E2E posture OFF, so it holds
+// no key for anything, and it has no uplink. An E2E-active agent's sealed hello
+// sent through the relay therefore cannot be opened here and cannot be carried
+// anywhere. The one honest answer is the named refusal — E2E_KEY_REQUIRED — and
+// the channel must not become live, register, or take a route on the way out.
+//
+// This is the half HEAD omitted. At ea5cb25 the cell that carries this name runs
+// on a posture-ON rig, where the key DOES exist, so it never exercised the
+// keyless hop it claims to describe; the refusal it observed came from the
+// decrypt having been deleted from every relayed path — including the endpoint
+// one, which is what turned six shipped sealed-forward cells red.
+func TestP2314_RelayedEncryptedAgentIsRefusedByName(t *testing.T) {
+	srv, wsURL := p2312StartWSServer(t)
+	srv.SetE2E("test-token", false) // NO key material at this hop
+
+	conn := p2314Dial(t, wsURL)
+
+	sendFrame := func(chanID uint32, payload []byte) {
+		t.Helper()
+		frame := make([]byte, 5+len(payload))
+		frame[0] = 0x43
+		binary.BigEndian.PutUint32(frame[1:5], chanID)
+		copy(frame[5:], payload)
+		if err := conn.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+			t.Fatalf("frame write: %v", err)
+		}
+	}
+
+	const (
+		relayID = "p2314-keyless"
+		chanID  = uint32(9)
+	)
+	sendFrame(0, []byte(`{"type":"relay_register","relay_id":"`+relayID+`","token":"test-token"}`))
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		srv.relayMu.RLock()
+		_, up := srv.relays[relayID]
+		srv.relayMu.RUnlock()
+		if up {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("relay never registered")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	open, _ := json.Marshal(map[string]interface{}{"type": "channel_open", "channel_id": chanID, "relay_id": relayID})
+	sendFrame(0, open)
+	time.Sleep(100 * time.Millisecond)
+
+	// Sealed with the fleet token, as an E2E-active agent's first channel frame
+	// arrives. The hop below has no manager at all, so it cannot open this.
+	mgr := crypto.NewManager("test-token", true)
+	info, _ := json.Marshal(protocol.AgentInfo{Name: "p2314-keyless-agent", Version: "1", OS: "linux", Arch: "amd64", Mode: "outbound"})
+	hello, _ := json.Marshal(protocol.Envelope{ID: "agent-info", Type: "agent_info", Result: info})
+	sealed, err := mgr.Encrypt(hello)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendFrame(chanID, sealed)
+
+	ctrl := p2314AwaitRefusal(t, conn, time.Now().Add(3*time.Second))
+	if ctrl["code"] != "E2E_KEY_REQUIRED" {
+		t.Fatalf("refusal code = %v, want E2E_KEY_REQUIRED — a keyless hop must name a channel it cannot read", ctrl["code"])
+	}
+	if got, _ := ctrl["channel_id"].(float64); uint32(got) != chanID {
+		t.Fatalf("refusal channel_id = %v, want %d", ctrl["channel_id"], chanID)
+	}
+	principal := blindChannelPrincipal(relayID, chanID)
+	if registered(srv, principal) || registered(srv, relayIDPrefix+relayID+"/p2314-keyless-agent") {
+		t.Fatal("a sealed relayed channel registered at a hop holding no key — the hop invented an identity")
+	}
+	if _, ok := srv.relayRouteFor(principal); ok {
+		t.Fatalf("%s holds a route after a refusal — the channel is still addressable", principal)
+	}
+	t.Logf("refused by name: %v: %v", ctrl["code"], ctrl["reason"])
 }
 
 // TestP2314_HelperFailsClosedOnGarbage — the shared helper must never pass a
