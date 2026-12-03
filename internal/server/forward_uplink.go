@@ -118,6 +118,15 @@ type UplinkForwarder struct {
 	// socket the frame came off — rather than left for the handler to infer.
 	onControl func(linkID string, payload []byte)
 	denyList  func() ([]string, bool)
+	// P31-45: the identity this link declares on a deny-list sync. It is a
+	// function, not a string, for the reason the deny list is: the value is
+	// read when the frame is WRITTEN, so a link built before boot resolved
+	// this server's name declares the name it holds at send time — the same
+	// live read the downstream twin (sendDenyListSync -> ownServerID) does.
+	// nil means "no claim": the sync travels with an empty origin, which is
+	// the pre-P31-45 shape and reads at the receiver as an unattributable
+	// peer frame, so its own-echo guard cannot fire on it.
+	origin func() string
 	// P30-20: what this link knows about its own upstream, for the server's
 	// network view. connectedAt and peer are stamped once at registration and
 	// RETAINED when the socket dies — they are the last known facts, which is
@@ -254,6 +263,37 @@ func (f *UplinkForwarder) SetPeerControlHandler(onControl func(linkID string, pa
 	f.mu.Unlock()
 }
 
+// SetOriginSource declares WHERE this link learns the identity it puts in the
+// Origin field of a deny-list sync (P31-45).
+//
+// The downstream twin reads it live at write time — sendDenyListSync calls
+// s.ownServerID() for every batch — so this link is given the same accessor,
+// not a snapshot of it: a forwarder can be built before the server's boot
+// resolved a name, and a string copied at build time would then declare ""
+// forever. The value source is the same function the downstream path uses, and
+// the field name and JSON tag are the frame's existing ones: this adds no second
+// spelling of the concept.
+//
+// Nothing is authenticated here. Origin is the SELF-DECLARED string the frame
+// already carries; an uplink sync is now attributable to the server that sent
+// it, not proven to be from it.
+func (f *UplinkForwarder) SetOriginSource(origin func() string) {
+	f.mu.Lock()
+	f.origin = origin
+	f.mu.Unlock()
+}
+
+// originNow reads the declared identity, or "" when no source was set.
+func (f *UplinkForwarder) originNow() string {
+	f.mu.Lock()
+	fn := f.origin
+	f.mu.Unlock()
+	if fn == nil {
+		return ""
+	}
+	return strings.TrimSpace(fn())
+}
+
 // denyListSnapshot calls the registered snapshot function, if any. ok=false
 // means this link must NOT sync (no handler, or a local deny list that cannot
 // be read — an unreadable document has no honest snapshot to send).
@@ -270,8 +310,17 @@ func (f *UplinkForwarder) denyListSnapshot() ([]string, bool) {
 // sendDenyListUpstream pushes the whole deny list on this link, chunked. The
 // downstream path's twin is (*Server).sendDenyListSync; the batching rule and
 // the frame shape are the same, so a receiver needs one reader for both.
+//
+// P31-45: the frame carries Origin, set from this server's own identity through
+// the same accessor the downstream twin reads (ownServerID), so the receiver's
+// own-echo guard can fire on an uplink sync and every entry it applies is
+// attributable to the server that originated it. Without it the origin was ""
+// and the guard — which drops a frame whose origin equals this server's id —
+// could not fire on this path at all. The batching is deliberately untouched:
+// Origin is one field, not a change to the frame's size model.
 func (f *UplinkForwarder) sendDenyListUpstream(ids []string) {
 	batches := (len(ids) + revocationSyncBatch - 1) / revocationSyncBatch
+	origin := f.originNow()
 	for b := 0; b < batches; b++ {
 		lo := b * revocationSyncBatch
 		hi := lo + revocationSyncBatch
@@ -284,6 +333,7 @@ func (f *UplinkForwarder) sendDenyListUpstream(ids []string) {
 			AgentIDs: ids[lo:hi],
 			Batch:    b,
 			Batches:  batches,
+			Origin:   origin,
 			At:       time.Now().UTC().Format(time.RFC3339),
 		})
 		if err != nil {

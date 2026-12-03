@@ -574,6 +574,12 @@ func (s *Server) uplinkForward() *UplinkForwarder {
 		// that was disconnected when a revocation was written converges without
 		// an outbox.
 		nf.SetPeerControlHandler(s.handlePeerControl, s.revocationsSnapshot)
+		// P31-45: and the identity every sync this link pushes declares. It is
+		// the SAME accessor the downstream twin (sendDenyListSync) reads —
+		// ownServerID — passed as a function so a link built before boot
+		// resolved this server's name still declares the live value. One
+		// spelling of the concept, both directions.
+		nf.SetOriginSource(s.ownServerID)
 		s.forwarder = nf
 	}
 	return s.forwarder
