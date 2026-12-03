@@ -161,8 +161,8 @@ type DispatchRefusal struct {
 // AGENT_UNAVAILABLE there is the lie this unit removes.
 func (s *Server) dispatchRefusal(agentID, call string, err error) DispatchRefusal {
 	detail := map[string]interface{}{
-		"call":        call,
-		"agent_id":    agentID,
+		"call":     call,
+		"agent_id": agentID,
 	}
 	// P21-05: a routing failure names its code and its link. An id that never
 	// had a route is NOT this case — it stays the predicate's absence answer.
@@ -396,6 +396,12 @@ func (s *Server) decorateAgentLiveness(rec *AgentRecord) {
 	// agent's transport is live. Under `off` (the default) this is always
 	// "plaintext", and no code path can make it read otherwise.
 	rec.SecState = s.AgentSecState(rec.AgentID)
+
+	// P31-56 — the payload-seal label, from the same live truth as the row's
+	// other derived fields. "" when nothing was negotiated, "v0" when the
+	// shared operator token is what a relay would need, "v1" when the payloads
+	// are sealed under per-agent keys the relay does not hold.
+	rec.PayloadSeal = s.AgentPayloadSeal(rec.AgentID)
 
 	// P31-14A — where this agent's pin came from, on the same read as every
 	// other live fact on the row. "none" is reported, never omitted: an

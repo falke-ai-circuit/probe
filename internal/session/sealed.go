@@ -85,12 +85,37 @@ type Keys struct {
 // handshakes that differ in any id, ephemeral or nonce produce different keys,
 // so a key derived on one link cannot be transplanted onto another principal's
 // session even by a party holding the ECDH secret.
-func DeriveKeys(k KDF, shared, salt []byte, t Transcript) (*Keys, error) {
+// L2LabelC2S and L2LabelS2C are the two L2 direction labels. They are
+// constants, not inline literals, because P31-56 made the label the ONE thing
+// DeriveKeys spells: three separate call sites spelling the same label is how a
+// key schedule drifts.
+const (
+	L2LabelC2S = l2Domain + " c2s"
+	L2LabelS2C = l2Domain + " s2c"
+)
+
+// DeriveRoleKey is the single spelling of "one HKDF role key". Every key this
+// package derives from an ECDH secret — L2's two directions and L3's three
+// payload roles (l3.go) — goes through here, so the extract/expand pair exists
+// once and a label is never assembled from parts at a call site.
+//
+//	prk = KDF.Extract(shared, salt)
+//	key = KDF.Expand(prk, label ‖ T, 32)
+//
+// Deriving the PRK per call (rather than passing it in) costs one HMAC per key
+// and buys the invariant that matters more here: there is no prk in scope
+// anywhere else for a caller to expand under a label of its own invention. The
+// P31-12D design fixes the label as the ONLY role-separation input; a function
+// that took a prk would invite a second one.
+func DeriveRoleKey(k KDF, shared, salt []byte, t Transcript, label string) ([]byte, error) {
 	if k == nil {
 		return nil, fmt.Errorf("%w: nil kdf", ErrKDFInput)
 	}
 	if len(shared) == 0 {
 		return nil, fmt.Errorf("%w: empty ecdh secret", ErrKDFInput)
+	}
+	if label == "" {
+		return nil, fmt.Errorf("%w: empty role label", ErrKDFInput)
 	}
 	if !t.Built() {
 		return nil, ErrTranscriptUnbuilt
@@ -99,14 +124,28 @@ func DeriveKeys(k KDF, shared, salt []byte, t Transcript) (*Keys, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive prk: %w", err)
 	}
-	sum := t.Sum()
-	c2s, err := k.Expand(prk, append([]byte(l2Domain+" c2s"), sum...), 32)
+	// T is the key-separation input as well as the signature input (D2): two
+	// handshakes that differ in any id, ephemeral or nonce produce different
+	// keys, so a key derived on one link cannot be transplanted onto another
+	// principal's session even by a party holding the ECDH secret.
+	out, err := k.Expand(prk, append([]byte(label), t.Sum()...), 32)
 	if err != nil {
-		return nil, fmt.Errorf("derive k_c2s: %w", err)
+		return nil, fmt.Errorf("derive %q: %w", label, err)
 	}
-	s2c, err := k.Expand(prk, append([]byte(l2Domain+" s2c"), sum...), 32)
+	return out, nil
+}
+
+// DeriveKeys builds the two direction keys from the ECDH secret and T. Two
+// calls to DeriveRoleKey, one label each: the schedule is unchanged from
+// P31-06, only its spelling moved.
+func DeriveKeys(k KDF, shared, salt []byte, t Transcript) (*Keys, error) {
+	c2s, err := DeriveRoleKey(k, shared, salt, t, L2LabelC2S)
 	if err != nil {
-		return nil, fmt.Errorf("derive k_s2c: %w", err)
+		return nil, err
+	}
+	s2c, err := DeriveRoleKey(k, shared, salt, t, L2LabelS2C)
+	if err != nil {
+		return nil, err
 	}
 	return &Keys{kdfName: k.Name(), c2s: c2s, s2c: s2c}, nil
 }

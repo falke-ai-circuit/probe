@@ -1,0 +1,345 @@
+package server
+
+// P31-56 — THE L3 TERMINUS: this server's half of per-agent payload sealing,
+// implemented to the closed P31-12D design.
+//
+// WHAT THIS FILE REPLACES, and why the replacement is not a refactor. Until now
+// the only payload-confidentiality path was internal/crypto/e2e.go, whose key is
+// sha256(operator token) — one AES-256 key for the whole fleet, a nil AAD and no
+// sequence. A relay holding the token can therefore read every payload it
+// forwards and replay any of them anywhere in the fleet. P31-28 measured that;
+// this file is the fix the design names.
+//
+// THE DISPATCH RULE, which is the mechanism that makes a silent downgrade
+// structurally impossible (P31-12D §4.2):
+//
+//	does a sealedL3Session exist for this agent?
+//	  yes → the frame is L3. It opens under the agent's own k_c2s, or it is
+//	        DROPPED. There is no second attempt under the shared token.
+//	  no  → today's posture path, byte-identical (the shared token when E2E is
+//	        active, passthrough when it is not).
+//
+// Key choice is a function of a SESSION RECORD, never of configuration. A fresh
+// process, a restored registry row, or a stale --payload-seal flag cannot
+// produce L3 cipher that was never negotiated, because the record is only
+// written inside a completed handshake in the same package (agent_sec.go) and
+// is dropped on teardown and revocation.
+//
+// THERE IS NO RETRY LADDER. `openL3Payload` returns one error and the caller
+// refuses the frame. The absence of a fallback is the property, so it is
+// asserted by a cell rather than left as a comment: a fallback would make
+// "wrong key" indistinguishable from "cleartext", which P23-14 already treats
+// as a defect class.
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/falke-ai-circuit/probe/internal/protocol"
+	"github.com/falke-ai-circuit/probe/internal/session"
+	"github.com/gorilla/websocket"
+)
+
+// payloadSealV0 and payloadSealV1 are the closed set of `payload_seal` values
+// P31-12D §7.2 defines, plus the empty string for "nothing was negotiated".
+const (
+	// PayloadSealNone is the value for a row where no payload posture was
+	// negotiated at all: relay/peer rows, pre-handshake rows. It is "" rather
+	// than a word because the design fixes the vocabulary and a second
+	// spelling of "none" is how a field starts meaning two things.
+	PayloadSealNone = ""
+	// PayloadSealV0 is the shared operator token — the pre-P31-12D posture.
+	PayloadSealV0 = "v0"
+	// PayloadSealV1 is the per-agent L3 keys.
+	PayloadSealV1 = "v1"
+)
+
+// sealedL3Session is one agent's live L3 keys. It sits BESIDE sealedSession
+// rather than growing it: the P31-10 cells read sealedSession's exact shape,
+// and a session with L3 keys is a strictly larger claim than one without.
+type sealedL3Session struct {
+	agentID string
+	at      time.Time
+	kdfName string
+	keys    *session.L3RoleKeys
+	// ledger is this agent's inbound seq state, one per direction. It lives
+	// with the keys because both die together: a counter that outlived its
+	// keys would be a replay hole, and keys without a counter cannot detect
+	// one.
+	ledger *session.L3Ledger
+	// channelID is the id this session's frames are bound to. On the direct
+	// path it is 0 (there is one socket and no multiplexing); on a relayed
+	// channel it is the channel number. It is recorded rather than passed at
+	// each call site so the AAD cannot be built from a frame's claim.
+	channelID uint32
+	// outMu serialises allocate-seq → seal → write for the server→agent
+	// direction. outSeq is the last seq handed out; frames start at 1.
+	outMu  sync.Mutex
+	outSeq uint64
+}
+
+// recordL3Session installs an agent's L3 session. Called ONLY from the
+// handshake, inside this package — the keys are unexported on the record and
+// there is no exported setter, which is §4.2 mechanism 4: no config loader or
+// API path can populate a crypto field.
+func (s *Server) recordL3Session(agentID string, keys *session.L3RoleKeys, channelID uint32) {
+	if agentID == "" || keys == nil {
+		return
+	}
+	led := s.secLedgerOf()
+	led.mu.Lock()
+	defer led.mu.Unlock()
+	if led.l3 == nil {
+		led.l3 = make(map[string]*sealedL3Session)
+	}
+	led.l3[agentID] = &sealedL3Session{
+		agentID:   agentID,
+		at:        time.Now().UTC(),
+		kdfName:   keys.KDFName(),
+		keys:      keys,
+		ledger:    session.NewL3Ledger(agentID, channelID),
+		channelID: channelID,
+	}
+}
+
+// l3Session returns the live L3 record for agentID, or nil. Read under the
+// ledger's existing mutex — no new lock, no lock-order question.
+func (s *Server) l3Session(agentID string) *sealedL3Session {
+	if s.sec == nil {
+		return nil
+	}
+	s.sec.mu.RLock()
+	defer s.sec.mu.RUnlock()
+	return s.sec.l3[agentID]
+}
+
+// dropL3Session forgets an agent's L3 keys and its ledger. Teardown and
+// revocation both call it: a revoked agent whose keys survived is the F3 class
+// (the record says terminated, the session keeps running), and a stale record
+// would keep a plaintext row labelled v1.
+func (s *Server) dropL3Session(agentID string) bool {
+	if s.sec == nil {
+		return false
+	}
+	s.sec.mu.Lock()
+	defer s.sec.mu.Unlock()
+	if _, ok := s.sec.l3[agentID]; !ok {
+		return false
+	}
+	delete(s.sec.l3, agentID)
+	return true
+}
+
+// AgentPayloadSeal reports what THIS agent's payloads are sealed with, in the
+// closed vocabulary. It mirrors AgentSecState's liveness rule exactly: a record
+// whose transport is gone is not a live posture, so a stale entry never
+// promotes a row.
+//
+// "" means nothing was negotiated. "v0" means the shared operator token is what
+// a reading relay would need. "v1" means the per-agent L3 keys, which the relay
+// does not hold. The distinction is the whole point: v0 on a row is now a
+// visible per-agent security debt instead of an invisible fleet-wide one.
+func (s *Server) AgentPayloadSeal(agentID string) string {
+	if rec := s.l3Session(agentID); rec != nil {
+		s.mu.RLock()
+		_, live := s.conns[agentID]
+		s.mu.RUnlock()
+		if live {
+			return PayloadSealV1
+		}
+		return PayloadSealNone
+	}
+	// No L3 record: the payload posture is whatever the shared-token path is
+	// doing, which is only a posture for an agent that is actually connected.
+	s.mu.RLock()
+	_, live := s.conns[agentID]
+	s.mu.RUnlock()
+	if !live {
+		return PayloadSealNone
+	}
+	if s.e2eMgr != nil && s.e2eMgr.IsActive() {
+		return PayloadSealV0
+	}
+	return PayloadSealNone
+}
+
+// l3RefusalLog is declared in refusal_log.go beside the other bounded classes;
+// this file only carries the class name through to it.
+
+// decryptAgentPayloadL3 is the terminus dispatch: L3 first when a record
+// exists, the shared-token posture otherwise.
+//
+// returnL3 reports whether the returned plaintext came from L3, so a caller can
+// distinguish "opened under per-agent keys" from "opened under the fleet token"
+// without re-deriving the decision.
+func (s *Server) decryptAgentPayloadL3(agentID string, data []byte) (plain []byte, l3 bool, err error) {
+	rec := s.l3Session(agentID)
+	if rec == nil {
+		p, _, derr := s.decryptAgentPayload(data)
+		return p, false, derr
+	}
+
+	seq, serr := session.L3FrameSeq(data)
+	if serr != nil {
+		l3Refusals.refused(l3RefusalClass, agentID)
+		return nil, true, serr
+	}
+	// Check WITHOUT committing: a frame that fails to open must not burn its
+	// seq, or a forged frame at n+1 would wedge the channel by consuming n+1.
+	if cerr := rec.ledger.Check(session.DirC2S, seq); cerr != nil {
+		// ONLY AN AUTHENTIC FRAME MAY FAIL THE LINK.
+		//
+		// A seq fault means "injector or desync", and the design's answer is to
+		// close. But the seq is read from the frame's own cleartext prefix, so
+		// an attacker can claim ANY seq — and if a claim were enough to close a
+		// link, the cheapest attack on this server would be one garbage frame
+		// per link. So the frame must first PROVE it is the traffic we are
+		// talking about: if it opens under the session key at the seq it
+		// declared, it is authentic and genuinely out of order, and the link
+		// fails. If it does not open, it is a forgery and only the frame dies.
+		//
+		// This does not weaken replay protection: a replayed frame IS authentic
+		// (it opened once), so it still fails the link. It only stops a party
+		// with no key from taking the link down.
+		if _, probe := session.OpenL3(rec.keys.AgentKey(), agentID, rec.channelID, seq,
+			session.DirC2S, session.L3OriginAgent, data); probe != nil {
+			l3Refusals.refused(l3RefusalClass, agentID)
+			return nil, true, probe
+		}
+		if session.ClassifyL3(cerr) == session.L3FailLink {
+			// A reuse or a gap in AUTHENTIC traffic is an injector or a desynced
+			// pair. The LINK dies, and the local audit names every field —
+			// nothing diagnostic goes to the peer, which is mid-attack.
+			log.Printf("[l3] FAILING LINK for agent %q channel %d dir %d origin %d expected-next %d observed %d: %v",
+				agentID, rec.channelID, session.DirC2S, session.L3OriginAgent,
+				rec.ledger.NextExpected(session.DirC2S), seq, cerr)
+			return nil, true, &l3LinkFault{err: cerr, agentID: agentID, channelID: rec.channelID,
+				dir: session.DirC2S, origin: session.L3OriginAgent,
+				expected: rec.ledger.NextExpected(session.DirC2S), observed: seq}
+		}
+		l3Refusals.refused(l3RefusalClass, agentID)
+		return nil, true, cerr
+	}
+
+	body, oerr := session.OpenL3(rec.keys.AgentKey(), agentID, rec.channelID, seq, session.DirC2S, session.L3OriginAgent, data)
+	if oerr != nil {
+		// NO FALLBACK. One attempt, one answer. A frame sealed under the
+		// shared token while a v1 record exists lands here and is dropped.
+		l3Refusals.refused(l3RefusalClass, agentID)
+		return nil, true, oerr
+	}
+	rec.ledger.Commit(session.DirC2S, seq)
+	return body, true, nil
+}
+
+// l3LinkFault is the typed reason a link must close. It is separate from a
+// plain frame rejection because the callers treat the two differently and only
+// one of them is allowed to touch the socket.
+//
+// It carries all five audit fields — agent, channel, dir, expected, observed —
+// and renders them in Error(), so an operator reading the log line and a cell
+// asserting on the error read the SAME facts. The expected value is captured at
+// fault time rather than re-read later: by the time anything formats this, the
+// ledger may have moved.
+type l3LinkFault struct {
+	err       error
+	agentID   string
+	channelID uint32
+	dir       byte
+	origin    byte
+	expected  uint64
+	observed  uint64
+}
+
+func (e *l3LinkFault) Error() string {
+	return fmt.Sprintf("l3 link fault: agent %q channel %d dir %d origin %d expected-next %d observed %d: %v",
+		e.agentID, e.channelID, e.dir, e.origin, e.expected, e.observed, e.err)
+}
+
+func (e *l3LinkFault) Unwrap() error { return e.err }
+
+// isL3LinkFault reports whether err requires the socket to close.
+func isL3LinkFault(err error) bool {
+	var f *l3LinkFault
+	return errors.As(err, &f)
+}
+
+// sealAgentFrameL3 is the outbound half. When the agent has a live L3 record
+// the frame is sealed under k_s2c_agent with origin=server; otherwise today's
+// posture path runs unchanged.
+//
+// The seq is allocated INSIDE the caller's write lock by advanceOutbound, not
+// here, because allocate-and-seal-and-write must be atomic per hop
+// (P31-12D §3.3 hazard 1): two goroutines taking the same `next` produce a
+// duplicate the peer kills the link over.
+func (s *Server) sealAgentFrameL3(agentID string, env protocol.Envelope, seq uint64) (int, []byte, error) {
+	rec := s.l3Session(agentID)
+	if rec == nil {
+		return s.encryptAgentFrame(env)
+	}
+	plain, err := json.Marshal(env)
+	if err != nil {
+		return websocket.BinaryMessage, nil, err
+	}
+	sealed, err := session.SealL3(rec.keys.ServerKey(), agentID, rec.channelID, seq,
+		session.DirS2C, session.L3OriginServer, plain)
+	if err != nil {
+		return websocket.BinaryMessage, nil, err
+	}
+	return websocket.BinaryMessage, sealed, nil
+}
+
+// sendAgentFrame is the ONE agent-ward write, and it exists for the atomicity
+// P31-12D §3.3 names as the most likely way to ship a unit that passes its
+// tests and dies under load:
+//
+//	allocate seq → seal → write, under ONE lock per hop.
+//
+// Splitting those three across a mutex boundary lets two goroutines take
+// sequential seqs and then write them out of order, which the peer's
+// exactly-next ledger correctly reads as a gap and kills the link over. So the
+// lock here is not protecting a counter; it is protecting the ORDER OF BYTES ON
+// THE SOCKET, which is the property the ledger checks.
+//
+// The posture path is unchanged and unreordered (it has no seq): when no L3
+// record exists this is byte-identical to writeEncryptedJSON.
+func (s *Server) sendAgentFrame(agentID string, conn Conn, env protocol.Envelope) error {
+	rec := s.l3Session(agentID)
+	if rec == nil {
+		msgType, payload, err := s.encryptAgentFrame(env)
+		if err != nil {
+			return err
+		}
+		if msgType == websocket.TextMessage {
+			// E2E inactive: plain JSON envelope, written through WriteJSON so
+			// transport shims and test conns keep their reply hooks firing
+			// (P28-20's regression note).
+			return conn.WriteJSON(env)
+		}
+		// P31-56: the binary path goes through writeAgentFrameLocked, NOT a
+		// bare conn.WriteMessage. That helper is where writeMuProbe fires, and
+		// TestP2820 asserts every agent-ward binary write names the mutex
+		// guarding its socket — a write that skips it is an unreported
+		// unlocked writer as far as the probe (and so the cell) can tell.
+		return s.writeAgentFrameLocked(agentID, conn, msgType, payload)
+	}
+
+	plain, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	rec.outMu.Lock()
+	defer rec.outMu.Unlock()
+	rec.outSeq++
+	sealed, err := session.SealL3(rec.keys.ServerKey(), agentID, rec.channelID, rec.outSeq,
+		session.DirS2C, session.L3OriginServer, plain)
+	if err != nil {
+		return err
+	}
+	// Written while the lock is still held: see the doc comment.
+	return s.writeAgentFrameLocked(agentID, conn, websocket.BinaryMessage, sealed)
+}

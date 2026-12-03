@@ -153,6 +153,13 @@ var plaintextFrameRefusals = newRefusalLogThrottle(refusalLogWindow, refusalLogM
 // is the same disk-filling shape as P28-01's reconnect loop.
 var duplicateUplinkRefusals = newRefusalLogThrottle(refusalLogWindow, refusalLogMaxLinesPerWindow)
 
+// l3Refusals bounds the P31-56 L3 frame refusal: an agent whose keys are wrong
+// (or an injector) can send forged frames in a loop, and each one is a drop.
+// Same exposure as the two plaintext classes above; the LINK-fatal seq case is
+// deliberately outside this throttle because it fires once, on a link that
+// closes.
+var l3Refusals = newRefusalLogThrottle(refusalLogWindow, refusalLogMaxLinesPerWindow)
+
 var (
 	// helloRefusalClass is the hello refusal's log shape. The wording of the
 	// first line is preserved from the pre-P28-01 line (it is what made the
@@ -176,5 +183,15 @@ var (
 		key:     "duplicate-host-uplink",
 		first:   "[server] one uplink per host: host_id %s already holds an uplink — refusing this registration (relay=%s)",
 		summary: "[server] one uplink per host: refused %d duplicate registration(s) since last report (every one was refused and closed, last relay=%s)",
+	}
+	// P31-56 l3RefusalClass is the L3 payload-frame refusal. The FRAME is
+	// dropped and the link survives (a single forged frame is not evidence the
+	// peer is desynced), so this is a bounded log line and nothing else. The
+	// LINK-fatal case (seq reuse or gap) is NOT throttled: it happens once per
+	// link, because the link closes, and an operator needs that line in full.
+	l3RefusalClass = refusalClass{
+		key:     "l3-frame-refused",
+		first:   "[l3] payload frame from %s did not authenticate under its session keys — dropped, no fallback to the shared token, remote=%s",
+		summary: "[l3] refused %d payload frame(s) since last report from %s (throttled log only; every one was dropped without a fallback attempt)",
 	}
 )

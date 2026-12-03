@@ -149,6 +149,13 @@ type secLedger struct {
 	// The bound is |operator pins| + |enrolment bindings|, both operator-created
 	// files on disk.
 	pinOrigin map[string]string
+	// P31-56 — the L3 payload-sealing sessions, keyed by the id this server
+	// ADMITTED. A separate map from `sealed` on purpose: `sealed` is the L2
+	// handshake record (P31-10 cells read its exact shape) and L3 keys are a
+	// strictly larger claim. Both are guarded by this ledger's existing mutex,
+	// so there is no new lock and no lock-order question; entries die with the
+	// transport (dropL3Session) exactly as the L2 records do.
+	l3 map[string]*sealedL3Session
 }
 
 // secLedgerOf returns the server's ledger, creating it on first use. Lazy on
@@ -481,11 +488,25 @@ func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFr
 	if err != nil {
 		return nil, err
 	}
+	// P31-56 — the L3 payload keys, from the SAME shared secret and salt, under
+	// three role labels. Derived here because this is the only place the ECDH
+	// secret is in scope; recorded beside the L2 record. Channel 0: a direct
+	// arrival has one socket and no multiplexing, so the AAD's channel field is
+	// a constant the agent can reproduce.
+	l3keys, err := session.DeriveRoleKeys(session.DefaultKDF(), shared, salt, t)
+	if err != nil {
+		return nil, err
+	}
 
 	rec := &sealedSession{agentID: hello.AgentID, kdfName: keys.KDFName(), at: time.Now().UTC(), keys: keys}
 	led.mu.Lock()
 	led.sealed[hello.AgentID] = rec
 	led.mu.Unlock()
+
+	// P31-56: the payload session, recorded on the same completed handshake and
+	// dropped by every failure path below — a record that outlived a refused
+	// ack would seal payloads the peer never negotiated keys for.
+	s.recordL3Session(hello.AgentID, l3keys, 0)
 
 	// P31-14A step 3: a COMPLETED negotiation is counted here — after the
 	// record is written and BEFORE the ack, so a peer that drops mid-ack still
@@ -511,14 +532,14 @@ func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFr
 	ack, _ := json.Marshal(protocol.Envelope{
 		Type: secFrameSealed,
 		Result: json.RawMessage(mustMarshalRaw(map[string]interface{}{
-			"type":        secFrameSealed,
-			"v":           1,
-			"server_id":   serverID,
-			"server_pub":  base64.StdEncoding.EncodeToString(k1.Pub),
-			"sig_s":       base64.StdEncoding.EncodeToString(sigS),
-			"transcript":  t.Hex(),
-			"kdf":         keys.KDFName(),
-			"sec_state":   AgentSecStateSealed,
+			"type":       secFrameSealed,
+			"v":          1,
+			"server_id":  serverID,
+			"server_pub": base64.StdEncoding.EncodeToString(k1.Pub),
+			"sig_s":      base64.StdEncoding.EncodeToString(sigS),
+			"transcript": t.Hex(),
+			"kdf":        keys.KDFName(),
+			"sec_state":  AgentSecStateSealed,
 		})),
 	})
 	if err := conn.WriteMessage(websocket.TextMessage, ack); err != nil {

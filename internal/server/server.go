@@ -170,6 +170,9 @@ type Server struct {
 	// no key file is read and no pin is consulted.
 	agentSec atomic.Int32
 	secOnce  sync.Once
+	// P31-56 — the L3 payload-seal posture (--payload-seal). Atomic like
+	// agentSec: read on every admission, written once at boot.
+	payloadSeal atomic.Int32
 	sec      *secLedger
 
 	// P31-12 — the L1 (server↔server) sealing posture (--uplink-sec). Atomic

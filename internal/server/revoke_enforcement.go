@@ -457,6 +457,14 @@ func (s *Server) closeSessionsFor(agentID string) int {
 		log.Printf("[server] revoke: dropped sealed session state for %s", agentID)
 		closed++
 	}
+	// P31-56: the payload keys go with the handshake keys, and for the same
+	// reason — a revoked agent whose L3 record survived would keep a socket
+	// open under a key the operator believes is gone, and the F3 class is
+	// exactly "the record says terminated, the session keeps running".
+	if s.dropL3Session(agentID) {
+		log.Printf("[server] revoke: dropped L3 payload keys for %s", agentID)
+		closed++
+	}
 
 	// Direct transport. One lookup; a relayed conn answering to the bare name
 	// is handled by the relay sweep below, where its channel bookkeeping is.

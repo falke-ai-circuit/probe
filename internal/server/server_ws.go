@@ -3,17 +3,16 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/falke-ai-circuit/probe/internal/protocol"
+	"github.com/falke-ai-circuit/probe/internal/session"
+	"github.com/gorilla/websocket"
 	"log"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
 	"time"
-	"github.com/falke-ai-circuit/probe/internal/protocol"
-	"github.com/falke-ai-circuit/probe/internal/session"
-	"github.com/gorilla/websocket"
 )
-
 
 // writeAgentFrameLocked writes one raw frame on an agent connection. The lock
 // is the CONNECTION's, not a lookup: a directConn takes the mutex it carries
@@ -117,16 +116,10 @@ func (s *Server) encryptAgentFrame(env protocol.Envelope) (int, []byte, error) {
 // the caller until the timeout. Active posture keeps the sealed-BinaryMessage
 // WriteMessage path, which no E2E-off deploy ever exercises.
 func (s *Server) writeEncryptedJSON(agentID string, conn Conn, env protocol.Envelope) error {
-	msgType, payload, err := s.encryptAgentFrame(env)
-	if err != nil {
-		return err
-	}
-	if msgType == websocket.TextMessage {
-		// E2E inactive: plain JSON envelope, written through WriteJSON so
-		// transport shims and test conns keep their reply hooks firing.
-		return conn.WriteJSON(env)
-	}
-	return conn.WriteMessage(msgType, payload)
+	// P31-56: route through the ONE agent-ward write so a v1 agent's commands
+	// carry an L3 seq allocated under the same lock that writes them. When no
+	// L3 record exists this is byte-identical to the pre-P31-56 path.
+	return s.sendAgentFrame(agentID, conn, env)
 }
 
 // completeUpdatePromotion is the completion half of an update: after the
@@ -425,6 +418,20 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// P31-56 §4.2 mechanism 5 — the payload-seal FLOOR, checked BEFORE the agent
+	// is registered. Under `require`, a peer that never reached v1 would have
+	// its payloads sealed with the shared operator token, which a relay holds;
+	// admitting it and logging the fact is how a posture becomes a suggestion.
+	// The refusal is named and closes the socket, and no registry row is
+	// created, so "refused" and "admitted at v0" cannot look the same.
+	if ferr := s.payloadSealFloorRefusal(agentID); ferr != nil {
+		log.Printf("[agent-sec] payload seal REFUSED: %s offered v0 under posture %s",
+			agentID, s.PayloadSealPosture())
+		writeForwardRefusal(conn, nil, RefusalAgentSecPinMismatch, ferr)
+		conn.Close()
+		return
+	}
+
 	// P31-09: the direct arrival's id IS its identity; recording it makes the
 	// registry answer for an agent whose composed spellings were recorded on
 	// the relay transport (a revocation against one of those now denies this
@@ -585,7 +592,6 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	go s.reconcileAgentJobs(agentID)
 }
 
-
 // handleMessages processes incoming WebSocket messages from an agent. The
 // socket arrives as a *directConn so that every agent-ward write it makes (the
 // pong reply and the in-session plaintext refusal) carries the same lock the
@@ -618,6 +624,11 @@ func (s *Server) handleMessages(agentID string, conn *directConn) {
 			s.registry.Unregister(agentID)
 			s.sessions.RemoveSession(agentID)
 			s.ClearTokenExpiry(agentID)
+			// P31-56: the L3 payload keys and their seq ledger die with the
+			// transport. A record that outlived its socket would keep a
+			// plaintext row labelled v1 and, worse, would let a later
+			// reconnecting socket inherit a counter it never earned.
+			s.dropL3Session(agentID)
 			// P8-04: an agent dropped with a detached job open cannot be the
 			// executor of its cleanup. Arm the 120s recovery escalation; the
 			// guardian on the host is still the one that runs on_death.
@@ -661,14 +672,31 @@ func (s *Server) handleMessages(agentID string, conn *directConn) {
 			_ = s.writeAgentFrameLocked(agentID, conn, websocket.TextMessage, forwardRefusalPayload(ref))
 			continue
 		}
-		plain, active, derr := s.decryptAgentPayload(data)
+		// P31-56 — the L3 dispatch, BEFORE the shared-token helper. A live L3
+		// record means this agent's frames are per-agent sealed: they open
+		// under k_c2s or they are dropped. There is no second attempt under
+		// the token, which is the mechanism that makes a silent downgrade
+		// structurally impossible rather than merely discouraged.
+		//
+		// The link-fatal case (seq reuse or gap) closes the socket: continuing
+		// would leave the ledger permanently wrong, so every later honest frame
+		// would be refused too and the link would be dead while still counting
+		// bytes. Nothing diagnostic is written to the peer.
+		plain, l3, derr := s.decryptAgentPayloadL3(agentID, data)
 		if derr != nil {
+			if isL3LinkFault(derr) {
+				log.Printf("[l3] closing the link for %s: %v", agentID, derr)
+				return
+			}
+			if l3 {
+				// A frame that did not authenticate: DROPPED, never parsed.
+				// The bounded line was already written by the dispatch.
+				continue
+			}
 			log.Printf("[server] e2e decrypt error from %s: %v", agentID, derr)
 			continue
 		}
-		if active {
-			data = plain
-		}
+		data = plain
 
 		var env protocol.Envelope
 		if err := json.Unmarshal(data, &env); err != nil {
@@ -711,8 +739,8 @@ func (s *Server) handleMessages(agentID string, conn *directConn) {
 			// handleMessages and virtualConn never reaches this loop; assert
 			// through the Conn interface instead of a dead concrete type-assert.
 			var connI Conn = conn
-			if mt, payload, e2 := s.encryptAgentFrame(pong); e2 == nil {
-				_ = s.writeAgentFrameLocked(agentID, connI, mt, payload)
+			if err := s.sendAgentFrame(agentID, connI, pong); err != nil {
+				log.Printf("[server] pong to %s failed: %v", agentID, err)
 			}
 			s.registry.Heartbeat(agentID)
 
@@ -814,4 +842,3 @@ func (s *Server) handleMessages(agentID string, conn *directConn) {
 		}
 	}
 }
-

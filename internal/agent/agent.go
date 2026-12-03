@@ -19,6 +19,7 @@ import (
 	cryptomanager "github.com/falke-ai-circuit/probe/internal/crypto"
 	"github.com/falke-ai-circuit/probe/internal/platform"
 	"github.com/falke-ai-circuit/probe/internal/protocol"
+	"github.com/falke-ai-circuit/probe/internal/session"
 	"github.com/falke-ai-circuit/probe/internal/version"
 	"github.com/gorilla/websocket"
 )
@@ -370,6 +371,25 @@ func (a *Agent) writeMessage(conn *websocket.Conn, env protocol.Envelope) error 
 	defer a.writeMu.Unlock()
 	agentMsgSent.Add(1)
 
+	// P31-56 — L3 when the live session has the payload keys. The seq is
+	// allocated INSIDE this lock (P31-12D §3.3 hazard 1): allocate-and-seal-and-
+	// write must be atomic per hop, or two goroutines take sequential seqs and
+	// write them out of order, which the server's exactly-next ledger correctly
+	// reads as a gap and kills the link over.
+	if rec, agentID, channelID := a.liveL3(); rec != nil {
+		plaintext, err := json.Marshal(env)
+		if err != nil {
+			return fmt.Errorf("marshal for l3: %w", err)
+		}
+		rec.seq++
+		frame, err := session.SealL3(rec.keys.AgentKey(), agentID, channelID, rec.seq,
+			session.DirC2S, session.L3OriginAgent, plaintext)
+		if err != nil {
+			return fmt.Errorf("l3 seal: %w", err)
+		}
+		return conn.WriteMessage(websocket.BinaryMessage, frame)
+	}
+
 	if a.e2eMgr != nil && a.e2eMgr.IsActive() {
 		// Encrypt the JSON payload
 		plaintext, err := json.Marshal(env)
@@ -383,6 +403,20 @@ func (a *Agent) writeMessage(conn *websocket.Conn, env protocol.Envelope) error 
 		return conn.WriteMessage(websocket.BinaryMessage, ciphertext)
 	}
 	return protocol.WriteMessage(conn, env)
+}
+
+// liveL3 returns the live payload session with the two facts its AAD needs, or
+// nil when this connection has none (the shared-token path then runs exactly as
+// before). The identity it reports is the one REGISTRATION used — cfg.Name —
+// because that is the id the server admitted and therefore the id its record is
+// keyed under; a disagreement would fail the GCM tag, not silently mis-seal.
+func (a *Agent) liveL3() (*l3Payload, string, uint32) {
+	a.secMu.Lock()
+	defer a.secMu.Unlock()
+	if a.sec == nil || a.sec.live == nil || a.sec.live.l3 == nil {
+		return nil, "", 0
+	}
+	return a.sec.live.l3, a.cfg.Name, 0
 }
 
 // New creates a new agent.
@@ -720,7 +754,26 @@ func (a *Agent) handleConnection(conn *websocket.Conn) {
 			// sealed frame arrives TEXT-labeled on that leg). A decrypt
 			// failure is an error, never a pass-through: fail closed.
 			// Inactive posture keeps today's pass-through exactly.
-			if a.e2eMgr != nil && a.e2eMgr.IsActive() {
+			// P31-56 — the inbound L3 dispatch, mirroring the server's: a live
+			// payload session means server-ward frames open under k_s2c_agent
+			// or they are dropped. No fallback to the shared token.
+			//
+			// A seq reuse or gap FAILS THE LINK: close and stop reading. The
+			// peer is an injector or the pair is desynced, and continuing
+			// leaves the ledger permanently wrong.
+			if rec, agentID, channelID := a.liveL3(); rec != nil {
+				plain, oerr := a.openL3Inbound(rec, agentID, channelID, msg)
+				if oerr != nil {
+					if isL3LinkFault(oerr) {
+						log.Printf("[l3] failing the link: %v", oerr)
+						readErr <- oerr
+						return
+					}
+					log.Printf("[l3] dropping server frame that did not authenticate: %v", oerr)
+					continue
+				}
+				msg = plain
+			} else if a.e2eMgr != nil && a.e2eMgr.IsActive() {
 				plain, derr := a.e2eMgr.Decrypt(msg)
 				if derr != nil {
 					log.Printf("e2e decrypt error on server frame: %v", derr)

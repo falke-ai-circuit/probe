@@ -123,6 +123,22 @@ func TestP3106SessionLibraryHasNoProductionCaller(t *testing.T) {
 		// relay_ws.go is still absent, still for the original reason: the
 		// blind-relay path must not try to decrypt a per-agent key it never held.
 		filepath.Join("internal", "agent", "agent_sec.go"): false,
+		// P31-56 ADDED TWO, and both are the DIRECT-ARRIVAL path, which is the
+		// condition this allowlist protects.
+		//
+		// l3_terminus.go is the server's payload terminus: it derives and holds
+		// the L3 role keys for a direct arrival, so it must be able to do the
+		// arithmetic exactly as agent_sec.go does. agent.go is the agent's
+		// payload writer/reader, on the agent's own outbound socket.
+		//
+		// relay_ws.go and relay_blind.go are STILL absent, and that absence is
+		// the §10.1 rule surviving this unit too: a transiting hop must never
+		// hold a key that opens the payloads it carries. P31-56 is the unit
+		// that makes that structurally true (the relay has no L3 key role at
+		// all — there is no k_c2s_relay), so a future importer of session from
+		// the relayed path is a REGRESSION against this line, not an oversight.
+		filepath.Join("internal", "server", "l3_terminus.go"): false,
+		filepath.Join("internal", "agent", "agent.go"):        false,
 	}
 	var unexpected []string
 	for _, off := range offenders {

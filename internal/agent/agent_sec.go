@@ -159,6 +159,27 @@ type sealedClientSession struct {
 	kdfName    string
 	at         time.Time
 	keys       *session.Keys
+	// l3 holds the payload keys derived from the SAME ECDH secret under the L3
+	// role labels (P31-56). Nil means this session negotiated no payload
+	// sealing, and the shared-token path runs exactly as before.
+	l3 *l3Payload
+}
+
+// l3Payload is one connection's L3 state on the CLIENT: the three role keys, the
+// outbound counter and the inbound ledger.
+//
+// It is a pointer held by the session record so a struct copy cannot fork the
+// counter. It carries no lock of its own: outbound use is already inside
+// a.writeMu (P31-12D §3.3 hazard 1 — allocate-and-seal-and-write is atomic under
+// the one write lock this process has), and the inbound side is touched only by
+// the single read goroutine, so its ledger needs no lock either.
+type l3Payload struct {
+	keys *session.L3RoleKeys
+	// seq is the last seq written. Frames start at 1.
+	seq uint64
+	// in is this connection's inbound ledger, one per direction. It dies with
+	// the session: a counter that outlived its keys would be a replay hole.
+	in *session.L3Ledger
 }
 
 // secClientState is the per-process handshake state: the K2 identity (minted
@@ -200,6 +221,14 @@ func (a *Agent) SecState() string {
 const (
 	agentSecStatePlaintext = "plaintext"
 	agentSecStateSealed    = "sealed"
+
+	// PayloadSealV1 is the CLIENT's spelling of the same closed vocabulary the
+	// server reports in `payload_seal` (P31-12D §7.2). Two packages, one word:
+	// a client-side enum that drifted from the server's would make the field
+	// mean two things, which is exactly what the separate field exists to
+	// prevent. Declared here rather than imported because the agent does not
+	// import internal/server (and must not).
+	PayloadSealV1 = "v1"
 )
 
 // agentSec is the lazy state accessor.
@@ -456,15 +485,79 @@ func (a *Agent) offerSealedHandshake(conn *websocket.Conn) (*sealedClientSession
 	if kerr != nil {
 		return nil, kerr
 	}
+	// P31-56 — the payload keys, same secret and salt, three role labels. This
+	// is the only place the ECDH secret is in scope on the client, so it is the
+	// only place they can be derived.
+	l3keys, kerr := session.DeriveRoleKeys(session.DefaultKDF(), shared, salt, t)
+	if kerr != nil {
+		return nil, kerr
+	}
 
-	log.Printf("[agent-sec] sealed session negotiated with server %s (kdf=%s, T=%s)", ch.ServerID, keys.KDFName(), t.Hex()[:16])
+	log.Printf("[agent-sec] sealed session negotiated with server %s (kdf=%s, T=%s, payload_seal=%s)",
+		ch.ServerID, keys.KDFName(), t.Hex()[:16], PayloadSealV1)
 	return &sealedClientSession{
 		serverID:   ch.ServerID,
 		transcript: t.Hex(),
 		kdfName:    keys.KDFName(),
 		at:         time.Now().UTC(),
 		keys:       keys,
+		l3:         &l3Payload{keys: l3keys, in: session.NewL3Ledger(a.cfg.Name, 0)},
 	}, nil
+}
+
+// openL3Inbound is the client's inbound dispatch: a server-originated frame
+// opens under k_s2c_agent with origin=server, or it is refused. The seq comes
+// from the frame's own cleartext prefix; the AAD binds it, so a frame that lies
+// about its seq cannot also authenticate under it.
+//
+// A replay or a gap returns an *l3LinkFault: the caller closes the link and
+// writes NOTHING diagnostic to the peer.
+func (a *Agent) openL3Inbound(rec *l3Payload, agentID string, channelID uint32, frame []byte) ([]byte, error) {
+	seq, serr := session.L3FrameSeq(frame)
+	if serr != nil {
+		return nil, serr
+	}
+	if cerr := rec.in.Check(session.DirS2C, seq); cerr != nil {
+		if session.ClassifyL3(cerr) == session.L3FailLink {
+			log.Printf("[l3] FAILING LINK channel %d dir %d origin %d expected-next %d observed %d: %v",
+				channelID, session.DirS2C, session.L3OriginServer,
+				rec.in.NextExpected(session.DirS2C), seq, cerr)
+			return nil, &l3LinkFault{err: cerr, agentID: agentID, channelID: channelID,
+				dir: session.DirS2C, origin: session.L3OriginServer, observed: seq}
+		}
+		return nil, cerr
+	}
+	plain, oerr := session.OpenL3(rec.keys.ServerKey(), agentID, channelID, seq,
+		session.DirS2C, session.L3OriginServer, frame)
+	if oerr != nil {
+		return nil, oerr
+	}
+	rec.in.Commit(session.DirS2C, seq)
+	return plain, nil
+}
+
+// l3LinkFault is the client's copy of the server's typed link fault. Two
+// packages, one shape — the alternative is a shared type in a package neither
+// side should import for it.
+type l3LinkFault struct {
+	err       error
+	agentID   string
+	channelID uint32
+	dir       byte
+	origin    byte
+	observed  uint64
+}
+
+func (e *l3LinkFault) Error() string {
+	return fmt.Sprintf("l3 link fault for agent %q channel %d: %v", e.agentID, e.channelID, e.err)
+}
+
+func (e *l3LinkFault) Unwrap() error { return e.err }
+
+// isL3LinkFault reports whether err requires the socket to close.
+func isL3LinkFault(err error) bool {
+	var f *l3LinkFault
+	return errors.As(err, &f)
 }
 
 // fpOfB64 renders a presented base64 key as a fingerprint for the log, or "?".

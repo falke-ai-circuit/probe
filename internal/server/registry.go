@@ -104,6 +104,18 @@ type AgentRecord struct {
 	// because the posture was dual.
 	SecState string `json:"sec_state,omitempty"`
 
+	// P31-56 — what this agent's PAYLOADS are sealed with, in the closed set
+	// "" (nothing negotiated) / "v0" (the shared operator token) / "v1" (the
+	// per-agent L3 keys). A SEPARATE field from sec_state on purpose: sec_state
+	// means "the LINK carried a sealed handshake" (P31-12B B10) and making one
+	// word mean two things is the second lie that field exists to prevent.
+	//
+	// DERIVED on every read from the live L3 record, never persisted, for the
+	// same reason SecState is: a payload posture is a fact about a session, not
+	// about a previous server process, and a restored row must not inherit a
+	// seal it never had.
+	PayloadSeal string `json:"payload_seal,omitempty"`
+
 	// P31-14A — where the pin in force for this agent came from:
 	// "operator" (the D14 act), "enrolled" (adopted from the K2 binding
 	// recorded at enrolment), or "none" (neither). Derived on every read from
