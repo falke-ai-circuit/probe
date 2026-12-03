@@ -45,18 +45,86 @@ import (
 
 // revokedAgentsDocVersion is the schema version of revoked_agents.json.
 // Bumped only when a reader of the previous version could misread the file.
-const revokedAgentsDocVersion = 1
-
-// revokedAgentsDoc is the on-disk document: a versioned deny-list.
 //
-// `revoked` is a sorted ARRAY, not a map like forward_policies.json, because
-// the file is a list of ids and nothing else — there is no per-id value to
-// make a key worth carrying, and a sorted array gives a stable diff when one
-// id is added.
+// P31-43 — 1 -> 2. A v1 document is a bare list of ids: it cannot say who
+// decided, in what order, or what asserted the decision. A v2 document carries
+// that per entry (revokeClaim). The bump is what protects a peer whose code
+// predates the field: its `doc.Version > revokedAgentsDocVersion` guard refuses
+// the file whole rather than loading the ids and believing the set complete.
+const revokedAgentsDocVersion = 2
+
+// revokeOriginUnknown is what a v1 entry is read back as. It is not a guess at
+// the origin — it is the honest rendering of a document that never recorded
+// one, and it is deliberately not the empty string: "" means "a claim was made
+// and it named nobody" (an origin-less frame, P31-42 acceptance 2), which is a
+// different statement from "this file predates provenance".
+const revokeOriginUnknown = "<unknown>"
+
+// revokedAgentsDoc is the on-disk document: a versioned deny-list with
+// per-entry provenance.
+//
+// Membership and attribution are two arrays on purpose (P31-43):
+//
+//   - `revoked` is the sorted id list — unchanged shape, unchanged meaning from
+//     v1. It is what a v1 reader-shaped tool (the acceptance run, an operator's
+//     jq) already knows how to read, and it is written from the same in-memory
+//     map, inside the same lock, as `claims`, so the two cannot disagree in a
+//     file this process wrote.
+//   - `claims` carries, per entry, the id, the deciding ORIGIN, a `seq` and the
+//     `asserted_by` principal the apply path resolved from the arrival
+//     credential. It is the record; `revoked` is its projection.
+//
+// On LOAD the union of the two is the deny set, never the intersection: a claim
+// naming an id the projection does not list still denies that id. Denying more
+// is the safe direction; dropping a revocation because a projection was stale
+// would be the one failure this file exists to prevent.
 type revokedAgentsDoc struct {
-	Version   int      `json:"version"`
-	UpdatedAt string   `json:"updated_at,omitempty"`
-	Revoked   []string `json:"revoked"`
+	Version    int               `json:"version"`
+	UpdatedAt  string            `json:"updated_at,omitempty"`
+	Revoked    []string          `json:"revoked"`
+	Claims     []revokeClaim     `json:"claims,omitempty"`
+	Tombstones []revokeTombstone `json:"tombstones,omitempty"`
+}
+
+// revokeClaim is one persisted denial, with the provenance the flat list could
+// not carry.
+//
+// The three attribution fields do distinct jobs and are not interchangeable:
+//
+//   - Origin is the server that DECIDED. It is a self-declared string on the
+//     peer path (the frame's claim) and this server's own id on the operator
+//     path; nothing here verifies it. revokeOriginUnknown is the migration
+//     default for an entry loaded from a v1 document.
+//   - Seq is a per-origin ordering key. P31-46 allocates it; THIS UNIT PERSISTS
+//     THE FIELD AND ALWAYS WRITES 0, because there is no removal path yet for it
+//     to order. A 0 here is "not allocated", not "first decision".
+//   - AssertedBy is the arrival credential's fingerprint — evidence of which
+//     link presented the frame, never authority. Empty means no credential was
+//     presented (an uplink arrival, or an origin-less frame on a shared token).
+//
+// At is when THIS process wrote the claim. For a v1-loaded entry it is empty:
+// the document stamped the file, not the entry, and inventing a per-entry time
+// from it would put a fabricated fact next to real ones.
+type revokeClaim struct {
+	AgentID    string `json:"agent_id"`
+	Origin     string `json:"origin"`
+	Seq        int    `json:"seq"`
+	AssertedBy string `json:"asserted_by"`
+	At         string `json:"at,omitempty"`
+}
+
+// revokeTombstone is the reserved removal record (P31-47), declared so the v2
+// shape is settled and a later unit adds behaviour rather than a schema bump.
+//
+// Nothing in this unit writes one. On load a non-empty tombstones array is
+// logged and ignored: ignoring a tombstone leaves the superseded add in force —
+// that agent stays denied, which is the fail-closed direction. Honouring one
+// without the removal machinery of P31-47 would be the fail-open direction.
+type revokeTombstone struct {
+	AgentID string `json:"agent_id"`
+	Origin  string `json:"origin"`
+	Seq     int    `json:"seq"`
+	At      string `json:"at,omitempty"`
 }
 
 // revokedAgentsPath resolves the document beside the registry actually in use —
@@ -136,7 +204,33 @@ func (ra *RevokedAgents) loadFrom(path string) error {
 	if doc.Version > revokedAgentsDocVersion {
 		// A newer writer's document may carry revocations this build cannot
 		// name. Refusing beats loading a subset and believing it complete.
+		//
+		// P31-43 keeps this branch EXACTLY as it was: it is the one-way door
+		// that makes the v2 schema safe to write. A v2 build reading a v3 file
+		// takes it, and so does a v1 build reading the v2 file this unit now
+		// writes.
 		return ra.compromiseLocked(fmt.Errorf("revoked agents %s: document version %d, this build reads %d", path, doc.Version, revokedAgentsDocVersion))
+	}
+
+	// P31-43 — MIGRATION, NOT REFUSAL. A version-1 document has no claims, no
+	// origin and no seq; every deployment upgraded from v1 has one. Refusing it
+	// would not be fail-closed, it would be a broken upgrade, so each such id
+	// loads with the honest default: origin <unknown>, seq 0, no asserting
+	// principal, no per-entry time. `doc.Version <= 1` and "a v2 file whose
+	// claims happened not to cover an id" are read the same way, because the
+	// absent claim says the same thing in both: this file never recorded one.
+	//
+	// Claims are read FIRST so an entry that carries provenance is never
+	// overwritten by the projection that lists its id.
+	ra.docVersion = doc.Version
+	for _, c := range doc.Claims {
+		id := strings.TrimSpace(c.AgentID)
+		if id == "" {
+			continue
+		}
+		c.AgentID = id
+		ra.revoked[id] = true
+		ra.provenance[id] = c
 	}
 	for _, id := range doc.Revoked {
 		if id == "" {
@@ -144,7 +238,22 @@ func (ra *RevokedAgents) loadFrom(path string) error {
 		}
 		ra.revoked[id] = true
 	}
-	log.Printf("[revoke] loaded %d persisted revocations from %s", len(ra.revoked), path)
+	// The union, and every id without a claim gets the migration default. The
+	// deny set is the UNION of `revoked` and `claims`, never the intersection:
+	// a claim whose id the projection dropped still denies.
+	for id := range ra.revoked {
+		if _, ok := ra.provenance[id]; !ok {
+			ra.provenance[id] = revokeClaim{AgentID: id, Origin: revokeOriginUnknown}
+		}
+	}
+	if len(doc.Tombstones) > 0 {
+		// P31-47 owns removal. Until it lands a tombstone is IGNORED, which
+		// leaves the add it supersedes in force — the agent stays denied. That
+		// is the safe direction; honouring one without the removal machinery
+		// would be the one direction this file must never take.
+		log.Printf("[revoke] document %s carries %d tombstone(s); removal (P31-47) is not built here — the superseded entries stay in force", path, len(doc.Tombstones))
+	}
+	log.Printf("[revoke] loaded %d persisted revocations from %s (document version %d)", len(ra.revoked), path, doc.Version)
 	return nil
 }
 
@@ -166,9 +275,22 @@ func (ra *RevokedAgents) compromiseLocked(err error) error {
 // A write failure returns the error and leaves the in-memory set untouched: the
 // operator is told the revocation did not take, rather than being told it did
 // and finding the agent back after the next restart.
-func (ra *RevokedAgents) revokeLocked(agentID string) error {
+//
+// P31-43: the document now carries a claim per entry, so the persisted file says
+// WHO decided (origin) and WHAT asserted it (assertedBy) instead of only that
+// the id is denied. `revoked` is still written, from the same map in the same
+// lock, because it is the projection every existing reader knows.
+//
+// seq is written as 0 and is NOT allocated here: P31-46 owns the per-origin
+// monotonic counter, and inventing a number now would give a later removal path
+// an ordering it cannot trust. The field is persisted so the schema is settled;
+// a 0 means "not allocated".
+func (ra *RevokedAgents) revokeLocked(agentID, origin, assertedBy string) error {
 	if ra.revoked == nil {
 		ra.revoked = make(map[string]bool)
+	}
+	if ra.provenance == nil {
+		ra.provenance = make(map[string]revokeClaim)
 	}
 	if ra.loadErr != nil {
 		// Writing here would replace a document whose contents are unknown
@@ -177,6 +299,24 @@ func (ra *RevokedAgents) revokeLocked(agentID string) error {
 		// fixes the file, and nothing is lost in the meantime because all
 		// registrations are already refused.
 		return fmt.Errorf("revocation %s NOT applied: deny-list document is unreadable (%v); repair %s and restart", agentID, ra.loadErr, ra.path)
+	}
+
+	// The claim for this id. An id already in the set keeps the provenance it
+	// was first recorded with: a second apply of the same id is a no-op on the
+	// deny set, and re-stamping it would let a later, weaker claim (an
+	// origin-less sync) overwrite a real one.
+	claim, haveClaim := ra.provenance[agentID]
+	if !ra.revoked[agentID] || !haveClaim {
+		claim = revokeClaim{
+			AgentID:    agentID,
+			Origin:     origin,
+			Seq:        0, // P31-46 allocates; see this function's docstring.
+			AssertedBy: assertedBy,
+			At:         time.Now().UTC().Format(time.RFC3339),
+		}
+	}
+	if strings.TrimSpace(claim.Origin) == "" {
+		claim.Origin = revokeOriginUnknown
 	}
 
 	if ra.path != "" {
@@ -190,10 +330,34 @@ func (ra *RevokedAgents) revokeLocked(agentID string) error {
 			candidate = append(candidate, agentID)
 		}
 		sort.Strings(candidate)
+
+		// Every id in the projection gets a claim in the file, sorted with it,
+		// so `revoked` and `claims` name the same set and a reader never has to
+		// reconcile a claim against a list that forgot it.
+		claims := make([]revokeClaim, 0, len(candidate))
+		for _, id := range candidate {
+			if c, ok := ra.provenance[id]; ok {
+				if id == agentID {
+					c = claim
+				}
+				claims = append(claims, c)
+				continue
+			}
+			if id == agentID {
+				claims = append(claims, claim)
+				continue
+			}
+			// An id with no recorded provenance: it came from a v1 document or
+			// a code path that predates claims. Write the honest default rather
+			// than dropping it from the record.
+			claims = append(claims, revokeClaim{AgentID: id, Origin: revokeOriginUnknown})
+		}
+
 		doc := revokedAgentsDoc{
 			Version:   revokedAgentsDocVersion,
 			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
 			Revoked:   candidate,
+			Claims:    claims,
 		}
 		raw, err := json.MarshalIndent(doc, "", "  ")
 		if err != nil {
@@ -203,12 +367,16 @@ func (ra *RevokedAgents) revokeLocked(agentID string) error {
 			return fmt.Errorf("revocation %s NOT applied: %w", agentID, err)
 		}
 		ra.revoked[agentID] = true
-		log.Printf("[revoke] agent %s revoked and persisted: path=%s count=%d", agentID, ra.path, len(ra.revoked))
+		ra.provenance[agentID] = claim
+		log.Printf("[revoke] agent %s revoked and persisted: path=%s count=%d origin=%q asserted_by=%q",
+			agentID, ra.path, len(ra.revoked), claim.Origin, claim.AssertedBy)
 		return nil
 	}
 
 	ra.revoked[agentID] = true
-	log.Printf("[revoke] agent %s revoked (in memory only: no store dir configured)", agentID)
+	ra.provenance[agentID] = claim
+	log.Printf("[revoke] agent %s revoked (in memory only: no store dir configured) origin=%q asserted_by=%q",
+		agentID, claim.Origin, claim.AssertedBy)
 	return nil
 }
 

@@ -683,7 +683,12 @@ func (s *Server) applyPeerRevocation(name, origin, assertedBy string) bool {
 		log.Printf("[revoke] peer revocation for %q %s already in force — no-op", name, revokeAttribution(origin, assertedBy))
 		return false
 	}
-	if err := s.revokedAgents.Revoke(name); err != nil {
+	// P31-43: the persisted entry carries the provenance this frame arrived
+	// with — origin (the claim) and assertedBy (the arrival credential) — not
+	// the operator default Revoke() writes. Whether the id lands is unchanged:
+	// RevokeAs is Revoke with two extra strings and the same write-before-adopt
+	// rule, which is why the deny half of this function did not move.
+	if err := s.revokedAgents.RevokeAs(name, origin, assertedBy); err != nil {
 		// The peer's revocation did NOT take (an unreadable local document,
 		// or a failed write) and saying otherwise would be a lie about a
 		// security control. The local set is untouched, exactly as a failed

@@ -226,7 +226,7 @@ func (cm *CAManager) SignAgentCert(agentID string) (certPEM, keyPEM, caPEM []byt
 		NotAfter:              now.Add(365 * 24 * time.Hour), // 1 year
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid:  true,
+		BasicConstraintsValid: true,
 		IsCA:                  false,
 	}
 
@@ -316,7 +316,7 @@ func (cm *CAManager) generateCA(persistDir string) error {
 		NotAfter:              now.Add(10 * 365 * 24 * time.Hour), // 10 years
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature | x509.KeyUsageCRLSign,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid:  true,
+		BasicConstraintsValid: true,
 		IsCA:                  true,
 	}
 
@@ -375,29 +375,103 @@ func curveForCA() elliptic.Curve {
 // complete, so IsRevoked answers true for every id and Revoke refuses to write
 // — a corrupt document must never widen access (revoke_persist.go).
 type RevokedAgents struct {
-	mu      sync.RWMutex
-	revoked map[string]bool
-	path    string
-	loadErr error
+	mu         sync.RWMutex
+	revoked    map[string]bool
+	provenance map[string]revokeClaim
+	// origin names who a decision made through Revoke() — the OPERATOR path —
+	// belongs to. It is a function because the server's own id is resolved
+	// after this set is constructed (SetServerIdentity at boot); a string
+	// copied at construction would pin "" forever.
+	origin func() string
+	// docVersion is the version of the document this set was loaded from, for
+	// the log line and for tests that assert the migration read a v1 file.
+	docVersion int
+	path       string
+	loadErr    error
 }
 
 // NewRevokedAgents creates an empty revocation set with persistence disabled;
 // loadRevokedAgents adopts the store path at construction.
 func NewRevokedAgents() *RevokedAgents {
-	return &RevokedAgents{revoked: make(map[string]bool)}
+	return &RevokedAgents{
+		revoked:    make(map[string]bool),
+		provenance: make(map[string]revokeClaim),
+	}
+}
+
+// SetOriginSource declares where an operator-path revocation learns the origin
+// it persists (P31-43). The peer path does not use it: applyPeerRevocation
+// carries the frame's claim and the arrival credential explicitly.
+//
+// Nil is accepted and means the origin is not known yet — the entry then
+// persists revokeOriginUnknown rather than an empty string, which would claim
+// a decision named nobody.
+func (ra *RevokedAgents) SetOriginSource(fn func() string) {
+	ra.mu.Lock()
+	ra.origin = fn
+	ra.mu.Unlock()
 }
 
 // Revoke adds an agent ID to the revocation set and persists the document
 // before adopting it in memory. A write failure returns an error and leaves
 // the set unchanged: a revocation the caller reports as accepted must be one a
 // restart reads back.
+//
+// P31-43: this is the OPERATOR path. The persisted claim's origin is this
+// server's own declared id and its asserted_by is empty — no peer credential
+// asserted it, this process decided it.
 func (ra *RevokedAgents) Revoke(agentID string) error {
 	if agentID == "" {
 		return nil
 	}
 	ra.mu.Lock()
 	defer ra.mu.Unlock()
-	return ra.revokeLocked(agentID)
+	return ra.revokeLocked(agentID, ra.operatorOriginLocked(), "")
+}
+
+// RevokeAs is Revoke for a decision that ARRIVED from a peer: origin is the
+// frame's claim and assertedBy is the arrival credential's fingerprint. Both are
+// persisted (P31-43); neither is verified, and the document does not imply
+// otherwise.
+//
+// Same write-before-adopt rule as Revoke — the two differ only in the
+// provenance they record, which is why applyPeerRevocation can swap one for the
+// other without touching whether an id lands.
+func (ra *RevokedAgents) RevokeAs(agentID, origin, assertedBy string) error {
+	if agentID == "" {
+		return nil
+	}
+	ra.mu.Lock()
+	defer ra.mu.Unlock()
+	return ra.revokeLocked(agentID, origin, assertedBy)
+}
+
+// Provenance returns the recorded claim for an id. ok=false means the id is not
+// in the set; a zero-valued claim with ok=true is not possible, because every
+// loaded id is given the migration default and every written one a real claim.
+//
+// This is the in-memory view. It is NOT the acceptance surface for persistence:
+// the round-trip cell re-reads the file, because an in-memory map that agrees
+// with itself proves nothing about what a restart would find.
+func (ra *RevokedAgents) Provenance(agentID string) (revokeClaim, bool) {
+	ra.mu.RLock()
+	defer ra.mu.RUnlock()
+	c, ok := ra.provenance[agentID]
+	return c, ok
+}
+
+// operatorOriginLocked resolves the origin for an operator-path claim. Caller
+// holds ra.mu. An unresolvable source yields revokeOriginUnknown: a decision
+// whose author is not known is recorded as unknown, never as "" (which reads as
+// "a claim that named nobody").
+func (ra *RevokedAgents) operatorOriginLocked() string {
+	if ra.origin == nil {
+		return revokeOriginUnknown
+	}
+	if id := strings.TrimSpace(ra.origin()); id != "" {
+		return id
+	}
+	return revokeOriginUnknown
 }
 
 // IsRevoked returns true if the agent ID has been revoked.
@@ -616,7 +690,7 @@ func generateUUID() string {
 
 // EnrollRequest is the request body for POST /api/v1/enroll.
 type EnrollRequest struct {
-	Token       string   `json:"token"`
+	Token        string   `json:"token"`
 	Capabilities []string `json:"capabilities,omitempty"`
 	// AgentK2Pub is P31-13's additive half: the agent's K2 PUBLIC key, base64
 	// (or hex), presented for the server to RECORD at enrolment. Optional in
@@ -636,10 +710,10 @@ type EnrollRequest struct {
 // P31-13's K2 half is additive, so a v1.20.5 client decoding this body sees
 // exactly the shape it always saw.
 type EnrollResponse struct {
-	AgentID     string   `json:"agent_id"`
-	Certificate string   `json:"certificate"`
-	PrivateKey  string   `json:"private_key"`
-	ServerCA    string   `json:"server_ca"`
+	AgentID      string   `json:"agent_id"`
+	Certificate  string   `json:"certificate"`
+	PrivateKey   string   `json:"private_key"`
+	ServerCA     string   `json:"server_ca"`
 	Capabilities []string `json:"capabilities,omitempty"`
 	// AgentK2Registered states that this enrolment left a K2 binding on the
 	// server, and AgentK2FP is which key it holds. Omitted when the request
