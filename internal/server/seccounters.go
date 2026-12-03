@@ -41,10 +41,14 @@ import (
 )
 
 // secBlockKeyCount is the number of keys in the served `sec` object: three
-// posture strings, four counter groups (5+4+4+3 = 16 keys), and `since`.
+// posture strings, five counter groups (5+4+4+3+1 = 17 keys), and `since`.
 // Asserted by TestP3114A_NoSecretInSecBlock so a future per-entity addition is a
 // red cell rather than a review comment.
-const secBlockKeyCount = 3 + 5 + 4 + 4 + 3 + 1
+//
+// P31-50 added the fifth group (l1_listener, one key). It is a fixed scalar
+// bucket in a closed vocabulary, not a per-entity field, so the block stays
+// constant size — the property the cell actually guards.
+const secBlockKeyCount = 3 + 5 + 4 + 4 + 3 + 1 + 1
 
 // Pin-origin vocabulary (P31-14A §4.4). `none` is a REPORTED VALUE, not an
 // absence: an agent with neither an operator pin nor an enrolment binding is the
@@ -93,6 +97,13 @@ type secCounters struct {
 	enrollOKNoK2        atomic.Int64
 	enrollRefusedMismatch    atomic.Int64
 	enrollRefusedUnpersisted atomic.Int64
+
+	// P31-50 — the L1 listener's own tally. One bucket: an admission of a
+	// peer that HOLDS A PIN on a link that negotiated nothing. It is a count
+	// of one named fact, not a per-entity key — no peer id, no fingerprint,
+	// no pin value lives here (the shape rule above; the served block stays
+	// constant size, which secBlockKeyCount asserts).
+	l1PinnedUnsealed atomic.Int64
 }
 
 // secL2Handshake is the served view of the L2 refusal tally.
@@ -131,6 +142,20 @@ type secPinCounts struct {
 	None     int64 `json:"none"`
 }
 
+// secL1Listener is the served view of the L1 listener's admission tally.
+//
+// P31-50: `pinned_unsealed_admitted` counts admissions of a peer for which a
+// pin is IN FORCE on a link that negotiated no handshake. It is the number that
+// makes the downgrade auditable instead of a string in a log nobody reads: a
+// non-zero value on a server running allow-plaintext says "pinned peers are
+// arriving unsealed", and a zero on a fleet with pins says they are not.
+//
+// The denominator an operator needs is already on the surface as
+// sec.uplink_sec (which posture was running) — no second field for it.
+type secL1Listener struct {
+	PinnedUnsealedAdmitted int64 `json:"pinned_unsealed_admitted"`
+}
+
 // secStateCounters is the served snapshot AND the wire type. Its JSON shape is
 // P31-14A §3.3 verbatim. Every field is string or int64 by construction.
 type secStateCounters struct {
@@ -141,7 +166,11 @@ type secStateCounters struct {
 	Enrollment  secEnrollment  `json:"enrollment"`
 	Admission   secAdmission   `json:"admission"`
 	Pin         secPinCounts   `json:"pin"`
-	Since       string         `json:"since"`
+	// P31-50: the L1 listener's one-bucket admission tally. Always present
+	// (no omitempty) — a zero must be readable as "no pinned peer arrived
+	// unsealed since `since`", never as "this build does not report it".
+	L1Listener secL1Listener `json:"l1_listener"`
+	Since      string        `json:"since"`
 }
 
 // SecPosture reports the three postures this process is running, from the same
@@ -171,6 +200,13 @@ func (s *Server) noteSealHandshake(kind sealRefusalKind) {
 // still counts — the negotiation did complete, and reporting otherwise would
 // make the tally understate the only thing it is good for.
 func (s *Server) noteNegotiatedSeal() { s.secStats.l2Negotiated.Add(1) }
+
+// noteL1PinnedPlaintextAdmission records P31-50's fact: an admission of a peer
+// that holds a pin, on a link that negotiated nothing. One writer, one call
+// site — l1AdmitListener's plaintext branch, immediately beside the log line
+// that states the same fact in words, so the number and the string cannot
+// disagree about whether it happened.
+func (s *Server) noteL1PinnedPlaintextAdmission() { s.secStats.l1PinnedUnsealed.Add(1) }
 
 // noteEnrollment records one enrolment outcome. Called before writeJSON on the
 // success paths and inside each refusal branch, so a 409 the client saw is a
@@ -222,6 +258,10 @@ func (s *Server) SecCounters() secStateCounters {
 			DeniedRelayed:   s.forwardStats.deniedRelayed.Load(),
 		},
 		Pin:   s.pinCounts(),
+		// P31-50: the one number that makes the silent downgrade countable.
+		L1Listener: secL1Listener{
+			PinnedUnsealedAdmitted: s.secStats.l1PinnedUnsealed.Load(),
+		},
 		Since: startTime.UTC().Format(time.RFC3339),
 	}
 	return out

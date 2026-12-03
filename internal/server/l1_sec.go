@@ -184,6 +184,19 @@ func (s *Server) l1AdmitListener(conn *websocket.Conn, firstData []byte, present
 				fmt.Errorf("%s: this server requires a sealed uplink; the peer opened with no X-PROBE-Sec advertisement", RefusalPeerSecRequired))
 			return l1ListenerResult{}, false
 		}
+		// P31-50 — THE SILENT DOWNGRADE, MADE AUDIBLE. This branch admits a
+		// peer that offered no hello, which IS the v1.20.5 rollback behaviour
+		// P31-49 proved (a90c9c2) and must not be made stricter here. What was
+		// missing is the RECORD: if a pin is in force for this peer, the
+		// admission above never consulted it — there was no presented
+		// fingerprint to compare — and nothing said so. Emit the named signal;
+		// change nothing else. The decision stays exactly where it was.
+		if peerID, pin, pinned := s.l1PlaintextPinnedPeer(firstData); pinned {
+			log.Printf("[l1] %s peer=%s pin=%s — a PINNED peer was admitted on a link that negotiated NOTHING "+
+				"(no hello offered, no key derived, pin not consulted); admission stands (rollback behaviour)",
+				l1DowngradeSignal, peerID, pin)
+			s.noteL1PinnedPlaintextAdmission()
+		}
 		return l1ListenerResult{firstData: firstData, sealed: false}, true
 	}
 
@@ -200,6 +213,61 @@ func (s *Server) l1AdmitListener(conn *websocket.Conn, firstData []byte, present
 		return l1ListenerResult{}, false
 	}
 	return res, true
+}
+
+// l1DowngradeSignal is the NAMED, GREPPABLE name of the P31-50 fact: a peer
+// that holds a pin was admitted on a link that negotiated nothing. It is a log
+// token, not a wire code — nothing carrying this string ever reaches a peer.
+const l1DowngradeSignal = "PEER_ADMITTED_UNSEALED_WHILE_PINNED"
+
+// l1PlaintextPinnedPeer answers, for a peer that arrived with NO hello, which
+// peer id it claims and which pin is in force for it.
+//
+// WHERE THE ID COMES FROM, and why this is not a parse of bytes the
+// registration path needs. firstData IS the relay_register frame — the same
+// bytes the caller hands on to registration untouched. This reads a copy of the
+// payload; it consumes nothing, advances no reader, and mutates no buffer, so
+// the frame the caller continues with is byte-identical (P31-49's cell still
+// passes, and TestP3112_AllowPlaintextIsByteIdentical still passes).
+//
+// The id is resolved with the SAME precedence the registration path uses
+// (peerIdentityOf: metadata.server_id first, then relay_id), because the pin
+// table is keyed by that value — a different precedence here would look up the
+// wrong record and report "no pin" for a peer that has one.
+//
+// If the frame does not parse as a registration, the answer is "no id, no pin":
+// this signal does not invent identity for bytes it cannot read. That case
+// reaches registration's own parse-error refusal, which is a different fact.
+func (s *Server) l1PlaintextPinnedPeer(firstData []byte) (peerID, pin string, pinned bool) {
+	if len(firstData) == 0 {
+		return "", "", false
+	}
+	_, chanID, payload, err := parseRelayFrame(firstData)
+	if err != nil || chanID != 0 {
+		return "", "", false
+	}
+	var reg struct {
+		Type     string `json:"type"`
+		RelayID  string `json:"relay_id"`
+		Metadata *struct {
+			ServerID string `json:"server_id"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(payload, &reg); err != nil || reg.Type != "relay_register" {
+		return "", "", false
+	}
+	id := strings.TrimSpace(reg.RelayID)
+	if reg.Metadata != nil && strings.TrimSpace(reg.Metadata.ServerID) != "" {
+		id = strings.TrimSpace(reg.Metadata.ServerID)
+	}
+	if id == "" {
+		return "", "", false
+	}
+	pin, pinned = s.peerIdentityPin(id)
+	if !pinned {
+		return id, "", false
+	}
+	return id, pin, true
 }
 
 // l1Offer reports whether a first frame is an L1 hello, and parses it.
