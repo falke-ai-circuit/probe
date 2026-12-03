@@ -95,9 +95,13 @@ type revokedAgentsDoc struct {
 //     peer path (the frame's claim) and this server's own id on the operator
 //     path; nothing here verifies it. revokeOriginUnknown is the migration
 //     default for an entry loaded from a v1 document.
-//   - Seq is a per-origin ordering key. P31-46 allocates it; THIS UNIT PERSISTS
-//     THE FIELD AND ALWAYS WRITES 0, because there is no removal path yet for it
-//     to order. A 0 here is "not allocated", not "first decision".
+//   - Seq is a PER-ORIGIN ordering key, and the tie-break a removal will read.
+//     P31-46 allocates it on the path that DECIDES (a local write: the number is
+//     derived from this document, written inside the same atomic write, and only
+//     then put on the wire) and carries it over the wire so a receiver records
+//     the number its peer allocated. A frame that carries none (a pre-P31-46
+//     peer, or a sync chunk, which lists ids and not entries) lands as 0, which
+//     means "not allocated", never "first decision".
 //   - AssertedBy is the arrival credential's fingerprint — evidence of which
 //     link presented the frame, never authority. Empty means no credential was
 //     presented (an uplink arrival, or an origin-less frame on a shared token).
@@ -257,6 +261,52 @@ func (ra *RevokedAgents) loadFrom(path string) error {
 	return nil
 }
 
+// seqDecision says where the seq of a claim comes from. The two paths are not
+// interchangeable and the difference is the whole of P31-46:
+//
+//	seqAllocate — this process DECIDED. The number is derived here, from the
+//	              document's own per-origin maxima, and is written in the same
+//	              atomic write that records the claim. It is on disk before
+//	              anything is marshalled onto a wire.
+//	seqCarried  — the decision ARRIVED from a peer. This process records the
+//	              number the frame claimed, and allocates nothing: a receiver
+//	              that invented its own number would hold a counter unrelated to
+//	              the decider's, which is worse than the honest 0 a pre-P31-46
+//	              frame carries.
+type seqDecision int
+
+const (
+	seqAllocate seqDecision = iota
+	seqCarried
+)
+
+// allocateSeqLocked returns the next seq for one origin: the highest seq already
+// recorded for THAT origin, plus one. Caller holds ra.mu.
+//
+// Per origin, not global: the scan filters on c.Origin, so a claim recorded
+// under another server's origin cannot advance this origin's counter. Two
+// origins in one document each start at 1.
+//
+// Durable by construction, not by a second write: the only thing this reads is
+// ra.provenance, and an entry reaches that map strictly AFTER its document write
+// succeeded (revokeLocked adopts in memory last). So max(provenance) is
+// max(document), and a process that restarts re-derives the counter from the
+// claims it loads — there is no separate counter file to fall out of sync with
+// the record it counts.
+//
+// A failed write does not consume a number: the map is untouched, so the next
+// attempt allocates the same value. That is correct — nothing was sent for the
+// failed attempt, so no frame ever carried it.
+func (ra *RevokedAgents) allocateSeqLocked(origin string) int {
+	max := 0
+	for _, c := range ra.provenance {
+		if c.Origin == origin && c.Seq > max {
+			max = c.Seq
+		}
+	}
+	return max + 1
+}
+
 // compromiseLocked records a load failure and returns it. The set stays
 // unusable in the only direction that matters: IsRevoked answers true for
 // everything while loadErr is set, so the WS refusal at server_ws.go:274
@@ -281,11 +331,20 @@ func (ra *RevokedAgents) compromiseLocked(err error) error {
 // the id is denied. `revoked` is still written, from the same map in the same
 // lock, because it is the projection every existing reader knows.
 //
-// seq is written as 0 and is NOT allocated here: P31-46 owns the per-origin
-// monotonic counter, and inventing a number now would give a later removal path
-// an ordering it cannot trust. The field is persisted so the schema is settled;
-// a 0 means "not allocated".
-func (ra *RevokedAgents) revokeLocked(agentID, origin, assertedBy string) error {
+// P31-46 — WHERE THE SEQ COMES FROM, and why it is here. A claim decided by THIS
+// process (seqAllocate) gets a number derived from the document's per-origin
+// maxima. The allocation happens INSIDE this function, before json.Marshal of
+// the document, and the number is durable the moment writeFileAtomic returns
+// because the very bytes that were fsynced contain it. propagateRevoke marshals
+// the frame only AFTER this call returns nil, so the ordering the unit exists
+// for holds by construction: the claim cannot be on the wire before it is on
+// disk. A crash in that window leaves a claim with a seq and no frame ever sent
+// — a gap in the numbering, which is harmless for a tie-break and the only
+// direction this ordering can fail in.
+//
+// A claim that ARRIVED from a peer (seqCarried) is not allocated here at all:
+// see applyPeerRevocation, which passes the number the frame carried.
+func (ra *RevokedAgents) revokeLocked(agentID, origin, assertedBy string, seq seqDecision, carriedSeq int) error {
 	if ra.revoked == nil {
 		ra.revoked = make(map[string]bool)
 	}
@@ -305,12 +364,28 @@ func (ra *RevokedAgents) revokeLocked(agentID, origin, assertedBy string) error 
 	// was first recorded with: a second apply of the same id is a no-op on the
 	// deny set, and re-stamping it would let a later, weaker claim (an
 	// origin-less sync) overwrite a real one.
+	//
+	// P31-46: the seq is allocated only in the branch that CREATES a claim, and
+	// only for seqAllocate. Re-using an existing claim above is what keeps a
+	// duplicate frame from burning a number — the same reason the number is
+	// allocated inside this lock and not at the call site.
 	claim, haveClaim := ra.provenance[agentID]
 	if !ra.revoked[agentID] || !haveClaim {
+		decided := strings.TrimSpace(origin)
+		if decided == "" {
+			// Normalised BEFORE allocation so an origin-less decision counts
+			// against the one counter it is recorded under, not a second one
+			// keyed on "" that no reader would ever join.
+			decided = revokeOriginUnknown
+		}
+		seqNo := carriedSeq
+		if seq == seqAllocate {
+			seqNo = ra.allocateSeqLocked(decided)
+		}
 		claim = revokeClaim{
 			AgentID:    agentID,
-			Origin:     origin,
-			Seq:        0, // P31-46 allocates; see this function's docstring.
+			Origin:     decided,
+			Seq:        seqNo,
 			AssertedBy: assertedBy,
 			At:         time.Now().UTC().Format(time.RFC3339),
 		}

@@ -420,13 +420,19 @@ func (ra *RevokedAgents) SetOriginSource(fn func() string) {
 // P31-43: this is the OPERATOR path. The persisted claim's origin is this
 // server's own declared id and its asserted_by is empty — no peer credential
 // asserted it, this process decided it.
+//
+// P31-46: this is also a DECIDING path, so it is where a seq is allocated:
+// seqAllocate derives the number from this document's per-origin maxima inside
+// revokeLocked and persists it with the claim. Revoke allocates; RevokeAs
+// carries. The returned claim is what the caller puts on the wire, which is why
+// the number is already on disk by the time it can be marshalled.
 func (ra *RevokedAgents) Revoke(agentID string) error {
 	if agentID == "" {
 		return nil
 	}
 	ra.mu.Lock()
 	defer ra.mu.Unlock()
-	return ra.revokeLocked(agentID, ra.operatorOriginLocked(), "")
+	return ra.revokeLocked(agentID, ra.operatorOriginLocked(), "", seqAllocate, 0)
 }
 
 // RevokeAs is Revoke for a decision that ARRIVED from a peer: origin is the
@@ -434,16 +440,25 @@ func (ra *RevokedAgents) Revoke(agentID string) error {
 // persisted (P31-43); neither is verified, and the document does not imply
 // otherwise.
 //
-// Same write-before-adopt rule as Revoke — the two differ only in the
-// provenance they record, which is why applyPeerRevocation can swap one for the
-// other without touching whether an id lands.
-func (ra *RevokedAgents) RevokeAs(agentID, origin, assertedBy string) error {
+// P31-46 splits the two paths on exactly one axis: RevokeAs does NOT allocate a
+// seq. The number this process records for a peer-supplied id is the number the
+// frame carried (seq), passed through unchanged. Allocating here would give this
+// server a counter that no one else shares, and would make the recorded seq
+// depend on arrival order rather than on the decider's order — the opposite of
+// what a tie-break for removal is for.
+//
+// A frame that carries no seq (a pre-P31-46 peer, or any sync chunk, which lists
+// ids and not entries) lands as 0 = "not allocated". Nothing validates the value:
+// a peer may claim any seq it likes, including one it never allocated and one
+// that collides with its own earlier frames. That is stated in the artefact and
+// it is the same honesty P31-42 applied to asserted_by.
+func (ra *RevokedAgents) RevokeAs(agentID, origin, assertedBy string, seq int) error {
 	if agentID == "" {
 		return nil
 	}
 	ra.mu.Lock()
 	defer ra.mu.Unlock()
-	return ra.revokeLocked(agentID, origin, assertedBy)
+	return ra.revokeLocked(agentID, origin, assertedBy, seqCarried, seq)
 }
 
 // Provenance returns the recorded claim for an id. ok=false means the id is not

@@ -121,7 +121,19 @@ type revocationFrame struct {
 	V       int    `json:"v"`
 	AgentID string `json:"agent_id"`
 	Origin  string `json:"origin,omitempty"`
-	At      string `json:"at,omitempty"`
+	// Seq is the PER-ORIGIN sequence number this claim was decided at (P31-46).
+	//
+	// It is allocated on the DECIDING server, persisted there with the claim, and
+	// only then put on the wire — so the value in this field names a number that
+	// exists in the sender's document. A receiver records it in its own
+	// revokeClaim.Seq and validates nothing about it: a peer may claim any number
+	// it likes (see RevokeAs).
+	//
+	// omitempty so a frame from a build that predates this field is
+	// byte-identical to what it always sent; the receiver reads 0 = "not
+	// allocated" rather than inventing one.
+	Seq int    `json:"seq,omitempty"`
+	At  string `json:"at,omitempty"`
 }
 
 // revocationSyncFrame is the full deny list, chunked. Batch/Batches are for
@@ -298,6 +310,23 @@ func propagatableName(name string) (string, bool) {
 	return "", true
 }
 
+// p3146FrameTap observes a revocation frame at the instant it has been
+// marshalled and has reached nothing yet. It is the seam
+// TestP3146_SeqIsOnDiskBeforeTheFrameIsMarshalled uses to read the FILE at that
+// moment, which is how "durable before marshalled" is observed rather than
+// inferred from the source order. nil in production, exactly like
+// atomicWriteStageHook (atomic_write.go:24) — a fault injector, not a feature.
+var p3146FrameTap func(payload []byte)
+
+// p3146TapFrame hands a marshalled revocation frame to the tap, if one is
+// installed. Declared in production code because the production path calls it:
+// a seam defined only in a _test.go file would not compile into the binary.
+func p3146TapFrame(payload []byte) {
+	if p3146FrameTap != nil {
+		p3146FrameTap(payload)
+	}
+}
+
 // propagateRevoke fans one revocation out to every peer link this server holds.
 // Called by handleV1RevokeAgent AFTER the local write succeeded, so a peer is
 // never told about a revocation this server did not keep.
@@ -311,17 +340,36 @@ func (s *Server) propagateRevoke(agentID string) {
 		log.Printf("[revoke] agent %s revoked locally but NOT propagated: %s (the local deny-list entry stands; it does not cross a link)", agentID, reason)
 		return
 	}
+	// P31-46 — THE SEQ IS READ BACK FROM THE CLAIM, NOT PASSED IN.
+	//
+	// This function is called only after the local write returned nil, and the
+	// write adopted the claim in memory as its last act. Reading the number here
+	// (rather than threading it from the caller) is what makes "on disk before
+	// on the wire" a property of the code shape: there is no in-scope variable
+	// holding a seq that could have been produced before the write succeeded.
+	// An id with no claim is the honest 0 — the frame still carries the
+	// revocation, and a receiver records "not allocated".
+	seqNo := 0
+	if claim, ok := s.revokedAgents.Provenance(agentID); ok {
+		seqNo = claim.Seq
+	}
 	payload, err := json.Marshal(revocationFrame{
 		Type:    frameRevocation,
 		V:       revocationFrameVersion,
 		AgentID: bare,
 		Origin:  s.ownServerID(),
+		Seq:     seqNo,
 		At:      time.Now().UTC().Format(time.RFC3339),
 	})
 	if err != nil {
 		log.Printf("[revoke] agent %s: propagation frame not marshalled: %v", bare, err)
 		return
 	}
+	// P31-46 test seam: the bytes exist and have reached nothing yet. The only
+	// caller is a test that wants to see what the FILE said at the instant this
+	// frame was built — which is how the "durable before marshalled" ordering is
+	// observed instead of read off the source. nil in production.
+	p3146TapFrame(payload)
 	if bare != agentID {
 		log.Printf("[revoke] agent %s revoked as identity %s (registry resolution): propagating the identity", agentID, bare)
 	}
@@ -483,11 +531,16 @@ func (s *Server) handlePeerControl(linkID string, payload []byte) {
 // that owns the socket; it is never derived from ambient state here.
 func (s *Server) handleRevocationFrame(payload []byte, arrived revokeArrival) {
 	var head struct {
-		Type   string `json:"type"`
-		V      int    `json:"v"`
-		Origin string `json:"origin"`
-		ID     string `json:"agent_id"`
+		Type   string   `json:"type"`
+		V      int      `json:"v"`
+		Origin string   `json:"origin"`
+		ID     string   `json:"agent_id"`
 		IDs    []string `json:"agent_ids"`
+		// P31-46: the per-origin number the DECIDING server allocated. Read and
+		// recorded, never validated and never used as a gate — see the apply
+		// call below. Absent on a pre-P31-46 frame and on every sync chunk,
+		// which is why the zero value means "not allocated".
+		Seq int `json:"seq"`
 	}
 	if err := json.Unmarshal(payload, &head); err != nil {
 		log.Printf("[revoke] peer revocation frame unparseable: %v", err)
@@ -523,7 +576,13 @@ func (s *Server) handleRevocationFrame(payload []byte, arrived revokeArrival) {
 	assertedBy := arrived.assertedBy()
 	switch head.Type {
 	case frameRevocation:
-		if s.applyPeerRevocation(head.ID, head.Origin, assertedBy) {
+		// P31-46: head.Seq is the DECIDER's number, handed to the write so the
+		// claim records it. It is NOT an ordering gate and nothing compares it to
+		// the set: an id that is absent still lands regardless of what number the
+		// frame carries, including one LOWER than an id already in force. That is
+		// deliberate — additions commute, so a lower seq must not be a refusal,
+		// or this unit would have changed deny semantics and broken D7.
+		if s.applyPeerRevocation(head.ID, head.Origin, assertedBy, head.Seq) {
 			s.forwardRevocationFrame(payload, arrived)
 		}
 	case frameRevocationSync:
@@ -532,9 +591,16 @@ func (s *Server) handleRevocationFrame(payload []byte, arrived revokeArrival) {
 		// new here — re-sending the chunk per id would multiply the frame by
 		// its own length. A chunk whose ids are all already in force forwards
 		// nothing, which is the convergence case on every reconnect.
+		//
+		// P31-46: a sync carries no per-entry seq (the frame lists ids, not
+		// records), so each id applied here is recorded as 0 = "not allocated".
+		// That is the smaller change and it costs removal nothing: a removal
+		// ordered against a 0 is the same case as one ordered against a claim
+		// loaded from a v1 document, which P31-43 already defines, and the
+		// absence is honest — this frame genuinely does not carry the number.
 		applied := false
 		for _, id := range head.IDs {
-			if s.applyPeerRevocation(id, head.Origin, assertedBy) {
+			if s.applyPeerRevocation(id, head.Origin, assertedBy, 0) {
 				applied = true
 			}
 		}
@@ -655,7 +721,19 @@ func revokeAttribution(origin, assertedBy string) string {
 // Admission, the deny decision, revocationsInForce and every fail-closed
 // branch below are untouched: this changes WHICH value is called the asserting
 // principal, not whether an id lands.
-func (s *Server) applyPeerRevocation(name, origin, assertedBy string) bool {
+// P31-46 — THE SEQ IS RECORDED, NOT GATED. seq is the number the deciding peer
+// allocated (0 when its frame carried none). It is handed to the write so the
+// persisted claim records the decider's ordering, and it is not compared with
+// anything: whether an id lands is decided by `IsAgentRevoked` above, which asks
+// only membership. A frame carrying a LOWER seq than an entry already in force
+// still lands, because additions commute and ordering exists for REMOVAL
+// (P31-47). Adding an ordering check here would change deny semantics.
+//
+// Nothing validates seq either. A peer can claim any number it likes, including
+// one it never allocated or a repeat of its own earlier frame, and this server
+// records the claim as stated. Same honesty P31-42 applied to asserted_by: the
+// field is provenance, not proof.
+func (s *Server) applyPeerRevocation(name, origin, assertedBy string, seq int) bool {
 	name = strings.TrimSpace(name)
 	// A frame naming nobody is malformed, not a no-op: count it as refused so
 	// an operator can see a peer sending junk instead of a silent zero.
@@ -688,7 +766,11 @@ func (s *Server) applyPeerRevocation(name, origin, assertedBy string) bool {
 	// the operator default Revoke() writes. Whether the id lands is unchanged:
 	// RevokeAs is Revoke with two extra strings and the same write-before-adopt
 	// rule, which is why the deny half of this function did not move.
-	if err := s.revokedAgents.RevokeAs(name, origin, assertedBy); err != nil {
+	//
+	// P31-46: and it carries the seq the DECIDER allocated (seq, possibly 0).
+	// This call does not allocate, so the number recorded here is a fact about
+	// the peer's decision, not this server's arrival order.
+	if err := s.revokedAgents.RevokeAs(name, origin, assertedBy, seq); err != nil {
 		// The peer's revocation did NOT take (an unreadable local document,
 		// or a failed write) and saying otherwise would be a lie about a
 		// security control. The local set is untouched, exactly as a failed

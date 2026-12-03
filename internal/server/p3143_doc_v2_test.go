@@ -192,8 +192,8 @@ func TestP3143_RoundTripPersistsProvenance(t *testing.T) {
 
 	// The production apply path, not a direct Revoke: this is the call
 	// handleRevocationFrame makes after resolving the arrival credential.
-	if applied := srv.applyPeerRevocation(victim, origin, assertedBy); !applied {
-		t.Fatalf("applyPeerRevocation(%q, %q, %q) = false; the entry did not land", victim, origin, assertedBy)
+	if applied := srv.applyPeerRevocation(victim, origin, assertedBy, 0); !applied {
+		t.Fatalf("applyPeerRevocation(%q, %q, %q, 0) = false; the entry did not land", victim, origin, assertedBy)
 	}
 
 	doc := p3143ReadDoc(t, dir)
@@ -341,7 +341,7 @@ func TestP3143_DenyBehaviourUnchanged(t *testing.T) {
 
 	// v2 write, through the peer path.
 	const freshBad = "p3143-fresh-bad"
-	if !srv.applyPeerRevocation(freshBad, "p3143-origin", "fp") {
+	if !srv.applyPeerRevocation(freshBad, "p3143-origin", "fp", 0) {
 		t.Fatalf("%s did not land", freshBad)
 	}
 
@@ -409,8 +409,16 @@ func TestP3143_OperatorPathRecordsOwnOrigin(t *testing.T) {
 	if claim.AssertedBy != "" {
 		t.Errorf("operator claim asserted_by = %q, want empty — no peer credential asserted a local decision", claim.AssertedBy)
 	}
-	if claim.Seq != 0 {
-		t.Errorf("operator claim seq = %d, want 0 (P31-46 allocates)", claim.Seq)
+	// P31-46 has landed, so this fence now reads the other way. The assertion
+	// this cell made before ("0 — P31-46 allocates") was written against a
+	// counter that did not exist yet; with the allocator in place the OPERATOR
+	// path is the deciding path and the first decision on an empty document is
+	// seq 1 for this origin. Leaving the 0 here would assert the absence of the
+	// unit that was just built. What this cell still proves is unchanged and is
+	// what it was for: the operator path records THIS server's origin, and the
+	// number it records is allocated for that origin.
+	if claim.Seq != 1 {
+		t.Errorf("operator claim seq = %d, want 1 — the first decision this origin makes on an empty document (P31-46 allocates here)", claim.Seq)
 	}
 	t.Logf("operator claim on disk: {agent_id:%q origin:%q seq:%d asserted_by:%q}",
 		claim.AgentID, claim.Origin, claim.Seq, claim.AssertedBy)
@@ -425,10 +433,10 @@ func TestP3143_SequenceIsNotAllocated(t *testing.T) {
 	srv, cleanup := p3004Server(t, dir)
 	defer cleanup()
 
-	if !srv.applyPeerRevocation("p3143-seq-a", "same-origin", "fp") {
+	if !srv.applyPeerRevocation("p3143-seq-a", "same-origin", "fp", 0) {
 		t.Fatal("first apply did not land")
 	}
-	if !srv.applyPeerRevocation("p3143-seq-b", "same-origin", "fp") {
+	if !srv.applyPeerRevocation("p3143-seq-b", "same-origin", "fp", 0) {
 		t.Fatal("second apply did not land")
 	}
 	doc := p3143ReadDoc(t, dir)
