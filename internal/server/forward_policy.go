@@ -383,7 +383,12 @@ func (s *Server) RetireForwarder() {
 	s.forwardMu.Lock()
 	f := s.forwarder
 	s.forwarder = nil
+	// P31-48: a retirement is a DECISION, so it invalidates any re-dial the
+	// schedule already committed to. The generation bump is what the schedule
+	// checks after its timer fires; the cancel below stops one that is waiting.
+	s.forwardGen++
 	s.forwardMu.Unlock()
+	s.cancelUplinkReconnect()
 	if f != nil {
 		go f.Close()
 	}
@@ -413,7 +418,12 @@ func (s *Server) ReDeclareUpstream(addr, token, serverID string) (int, error) {
 	s.forwardToken = token
 	s.forwardServerID = strings.TrimSpace(serverID)
 	s.forwarder = nil
+	// P31-48: a re-declaration also invalidates a committed re-dial — the
+	// schedule must not dial the target it captured before this new one was
+	// configured.
+	s.forwardGen++
 	s.forwardMu.Unlock()
+	s.cancelUplinkReconnect()
 	if old != nil {
 		go old.Close()
 	}
@@ -567,7 +577,16 @@ func (s *Server) uplinkForward() *UplinkForwarder {
 		// it IS the listener — so unlike ServerID (which may name a peer
 		// record the upstream has yet to list) it does not need a guard.
 		nf.SetOwnerListen(s.ownListenAddr())
-		nf.SetLossCallback(func() { s.setMirrorUpstreamLive(nf.LinkID(), false) })
+		// P31-48: the loss callback now carries the identity of the link that
+		// died AND the declaration generation it was built under, because the
+		// re-dial schedule must be able to tell a DROP from a DELIBERATE drop
+		// (retire, re-declare). The mirror half is unchanged and still runs
+		// first.
+		linkGen := s.forwardGen
+		nf.SetLossCallback(func() {
+			s.setMirrorUpstreamLive(nf.LinkID(), false)
+			s.noteUplinkLoss(nf, linkGen)
+		})
 		// P31-11: this link carries peer control frames in BOTH directions.
 		// Inbound: a revocation or deny-list sync the peer pushes. Outbound:
 		// the deny-list snapshot this server pushes at registration, so a peer

@@ -308,9 +308,35 @@ type Server struct {
 	// record's id is what the upstream lists this box's peer link under —
 	// the only name a link can use that is guaranteed to match a node.
 	forwardServerID string
+	// P31-48: bumped by every DELIBERATE change of the uplink declaration
+	// (a new target, a retire, a re-declaration). The re-dial schedule
+	// captures it and abandons its dial if it moved, which is the only way to
+	// close the window between "the timer decided to dial" and "the operator
+	// retired the link" — checking s.forwarder is not enough, because
+	// RetireForwarder deliberately leaves the TARGET in place.
+	forwardGen int64
 	relayAllowlist  RelayAllowlist
 	mirror          mirrorStore
 	forwardStats    forwardCounters
+
+	// P31-48: the uplink re-dial schedule. Guarded by reconnMu, which is a
+	// LEAF lock — it is never held while calling into the forwarder or into
+	// forwardMu, and forwardMu is never held while taking it. The schedule
+	// has at most one goroutine (uplinkReconnectLoop); cycles counts the live
+	// ones so shutdown is a measurement, not a promise.
+	reconnMu         sync.Mutex
+	reconnBaseDur    time.Duration   // test pin; 0 = uplinkReconnectBase
+	reconnCapDur     time.Duration   // test pin; 0 = uplinkReconnectCap
+	reconnStop       chan struct{}   // created once, closed by stopUplinkReconnect
+	reconnArm        chan struct{}   // wakes the loop; buffered 1
+	reconnCancel     chan struct{}   // cancels the RUNNING schedule only
+	reconnScheduling bool            // a schedule is running now
+	reconnStopped    bool            // server is closing: never arm again
+	reconnPending    bool            // an arming is waiting for the loop
+	reconnPendingGen int64           // declaration generation that arming runs for
+	reconnWG         sync.WaitGroup  // waits for the loop goroutine
+	reconnStats      uplinkReconnectStats
+	reconnDelays     []time.Duration // the delays actually scheduled, ring
 	// P31-14A: the sealing tallies. A VALUE field, not a pointer and not in
 	// secLedger — secLedger is created lazily so `off` allocates nothing, but a
 	// counter that only exists once sealing happened cannot count the refusal
@@ -940,6 +966,10 @@ func (s *Server) Close() error {
 	s.tokenWG.Wait()
 	// Stop the task scheduler background goroutine.
 	s.tasks.Stop()
+	// P31-48: stop the uplink re-dial schedule and WAIT for its goroutine.
+	// Without the wait a schedule that is asleep in its backoff outlives the
+	// server, which is the goroutine that makes a test suite hang.
+	s.stopUplinkReconnect()
 	if s.srv != nil {
 		return s.srv.Close()
 	}
