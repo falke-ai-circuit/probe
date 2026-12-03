@@ -35,14 +35,28 @@ package server
 // MECHANISM, NOT CONCLUSION: the rig below is a real server (E2E active), the
 // real relay (relay.New/Run), a real agent (agent.New, E2E on) and a tee that
 // records the RELAY→SERVER bytes — the exact frame the relay forwards. The
-// decrypt is then done with the real constructor, crypto.NewE2E(token), under
-// the credential the relay was configured with. Nothing here reimplements the
-// cipher.
+// decrypt is then done with the real constructor, crypto.NewE2E(credential),
+// under the credential the live relay holds (relay.Relay.Token). Nothing here
+// reimplements the cipher.
+//
+// P31-52 — CAPTURE AND PROOF ARE SEPARATE. The frame is captured on WIRE SHAPE
+// alone (a non-control channel carrying an opaque payload: parseRelayFrame
+// needs no key), and the property is then asserted from BOTH SIDES:
+//
+//	(a) the credential the RELAY holds fails to open the captured frame;
+//	(b) the DESTINATION-side key holder succeeds in opening it.
+//
+// This cell is red today because (a) holds the same key as (b) and opens the
+// bytes; it goes green the day hop exclusion lands, with no edit to the
+// assertion in between. The previous capture opened each candidate with the
+// fleet key and returned only on success, so the day the property became TRUE
+// the loop found nothing and reported a broken harness instead of a pass.
 
 import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -201,14 +215,37 @@ type p3151Rig struct {
 	ts        *httptest.Server
 	tee       *p3151Tee
 	relayAddr string
+	// rl is the RUNNING relay. Its Token() is the credential the transiting
+	// hop holds in force — the only thing side (a) of row 1 may build a key
+	// from, so the cell measures the hop's real key rather than a constant.
+	rl *relay.Relay
 }
 
 func p3151StartRig(t *testing.T) *p3151Rig {
+	t.Helper()
+	return p3151StartRigWithHopCredential(t, p3151Token)
+}
+
+// p3151StartRigWithHopCredential builds the same chain with ONE difference:
+// the transiting hop authenticates upstream with hopCred, while the agent and
+// the server seal and open with p3151Token. With hopCred == p3151Token this is
+// the SHIPPED posture — one credential everywhere — and that identity is the
+// finding. With a distinct hopCred it is the posture the secure property
+// describes: a hop that can prove WHO it is without holding a key that opens
+// the frames it carries. Giving the fixture that argument is what makes the
+// two-sided proof reproducible from the cell itself, instead of requiring a
+// source mutation of the cell's assertion.
+func p3151StartRigWithHopCredential(t *testing.T, hopCred string) *p3151Rig {
 	t.Helper()
 	srv := NewServer("", p3151Token, t.TempDir()+"/registry.json")
 	srv.mux = http.NewServeMux()
 	srv.mux.HandleFunc("/ws", srv.handleWebSocket)
 	srv.SetE2E(p3151Token, true)
+	if hopCred != p3151Token {
+		// The hop presents a credential of its own, so the server must admit
+		// it — the same path a rotated per-node credential takes.
+		srv.SetExtraTokens([]string{hopCred})
+	}
 	ts := httptest.NewServer(srv.mux)
 	t.Cleanup(func() {
 		ts.Close()
@@ -226,7 +263,7 @@ func p3151StartRig(t *testing.T) *p3151Rig {
 	r := relay.New(relay.Config{
 		UpstreamURL:        "ws://" + tee.ln.Addr().String() + "/ws",
 		ListenAddr:         relayAddr,
-		Token:              p3151Token,
+		Token:              hopCred,
 		RelayID:            p3151RelayID,
 		AllowAnyDownstream: true,
 	})
@@ -258,25 +295,33 @@ func p3151StartRig(t *testing.T) *p3151Rig {
 		return p2104RegistryHas(srv, want)
 	})
 
-	return &p3151Rig{srv: srv, ts: ts, tee: tee, relayAddr: relayAddr}
+	return &p3151Rig{srv: srv, ts: ts, tee: tee, relayAddr: relayAddr, rl: r}
 }
 
-// p3151CapturedSealedForm returns the first relay→server data frame whose
-// payload the FLEET KEY opens as an agent_info envelope — i.e. a sealed agent
-// frame the relay forwarded, found by trying the key rather than by position.
-// A fixture failure (nothing captured) is a Fatalf on purpose: it must never be
-// mistaken for the security assertion below.
+// p3151CapturedSealedForm captures the relay→server frame on WIRE SHAPE and
+// hands back the bytes; it does NOT use the fleet key to decide what to keep.
+//
+// Shape, and nothing else, is the capture predicate: the frame parses as relay
+// framing (parseRelayFrame needs no key), it is on a non-control channel, its
+// payload is non-empty, and it is OPAQUE — it does not parse as a cleartext
+// envelope. That set is what "a sealed frame the relay forwarded" means on the
+// wire, and it is the same set before and after hop exclusion lands. The fleet
+// key is then used only to ask whether ONE candidate is the victim's agent_info
+// — a premise, not the capture, so a capture cannot be manufactured by a key
+// that opens everything.
+//
+// The destination side is the opener for that premise: the server's own
+// decrypt, the same one the arrival path uses. Under hop exclusion that is the
+// endpoint key and it keeps working; the transiting hop's key is the one that
+// stops. If this Fatalfs, the harness is broken — never the security fact.
 func p3151CapturedSealedForm(t *testing.T, rig *p3151Rig) (raw, payload, plain []byte, chanID uint32) {
 	t.Helper()
-	e2e, err := crypto.NewE2E(p3151Token)
-	if err != nil {
-		t.Fatalf("FIXTURE: crypto.NewE2E(token): %v", err)
-	}
-	var lastN int
+	var lastN, shaped, opened int
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		frames := p3151WSFrames(rig.tee.upstream())
 		lastN = len(frames)
+		shaped, opened = 0, 0
 		for _, f := range frames {
 			if len(f) < 6 {
 				continue
@@ -285,10 +330,16 @@ func p3151CapturedSealedForm(t *testing.T, rig *p3151Rig) (raw, payload, plain [
 			if perr != nil || ch == 0 || len(p) == 0 {
 				continue
 			}
-			out, derr := e2e.Decrypt(p)
+			// SHAPE ONLY: a sealed payload is not a cleartext envelope.
+			if readRelayedFrame(p).Cleartext {
+				continue
+			}
+			shaped++
+			out, derr := p3151DestinationOpens(rig, p)
 			if derr != nil {
 				continue
 			}
+			opened++
 			if bytes.Contains(out, []byte("agent_info")) && bytes.Contains(out, []byte(p3151AgentName)) {
 				raw, payload, plain := append([]byte(nil), f...), append([]byte(nil), p...), out
 				// PREMISE CHECKS — folding the "is this a real measurement"
@@ -309,17 +360,41 @@ func p3151CapturedSealedForm(t *testing.T, rig *p3151Rig) (raw, payload, plain [
 				if bytes.Contains(payload, []byte(p3151RelayID)) {
 					t.Fatalf("FIXTURE: the sealed payload carries its link id in cleartext — the row's premise about the wire is wrong")
 				}
-				t.Logf("premise holds: %d sealed bytes, no link/channel binding inside them (channel %d is framing only)",
-					len(payload), ch)
+				t.Logf("premise holds: %d sealed bytes, no link/channel binding inside them (channel %d is framing only)", len(payload), ch)
 				return raw, payload, plain, ch
 			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("FIXTURE: no sealed agent_info frame was captured on the relay→server leg "+
-		"(%d binary frames recorded, %d bytes) — the attack cannot be aimed without one",
-		lastN, len(rig.tee.upstream()))
+		"(%d binary frames recorded, %d opaque non-control candidates, %d of them opened by the destination key, %d bytes)",
+		lastN, shaped, opened, len(rig.tee.upstream()))
 	return nil, nil, nil, 0
+}
+
+// p3151DestinationOpens opens a forwarded payload with the DESTINATION-side key
+// holder — the server, through the very decrypt its arrival path calls. Under
+// the shipped fleet key and under per-hop sealing alike, this is the side that
+// is ENTITLED to the plaintext.
+func p3151DestinationOpens(rig *p3151Rig, payload []byte) ([]byte, error) {
+	plain, active, err := rig.srv.decryptAgentPayload(payload)
+	if !active {
+		return nil, fmt.Errorf("destination side holds no e2e key (posture inactive)")
+	}
+	return plain, err
+}
+
+// p3151RelayKeyOpens is side (a) of the property: the cipher a TRANSITING HOP
+// can build from the credential it holds in force. The credential is read live
+// off the running relay (Relay.Token), so a rotation or a per-node credential
+// would be what this returns — not a test constant.
+func p3151RelayKeyOpens(t *testing.T, rig *p3151Rig, payload []byte) ([]byte, error) {
+	t.Helper()
+	e2e, err := crypto.NewE2E(rig.rl.Token())
+	if err != nil {
+		t.Fatalf("FIXTURE: crypto.NewE2E(relay credential): %v", err)
+	}
+	return e2e.Decrypt(payload)
 }
 
 // p3151SealUnder seals the SAME agent_info envelope the victim sends, under an
@@ -337,26 +412,53 @@ func p3151SealUnder(t *testing.T, key string) ([]byte, error) {
 }
 
 // TestP3151_RelayCannotDecryptPayloadItForwards is the row-1 cell. It asserts
-// the SECURE property:
+// the SECURE property, two-sided, in ONE assertion:
 //
-//	a relay process holding the operator token CANNOT recover the plaintext of
-//	a sealed agent payload it forwards.
+//	(a) the credential the RELAY holds in force does NOT open the captured frame;
+//	(b) the DESTINATION-side key holder DOES open it.
 //
-// At 5626b06 the property is false and this cell FAILS, naming the plaintext.
+// At this head (a) is false — both sides derive sha256(token) — so the cell is
+// RED and names the plaintext the hop recovered. After per-hop sealing with the
+// transiting hop excluded, (a) becomes true while (b) stays true, and the SAME
+// assertion goes green. Nothing between those two states is edited here: the
+// capture is shape-only, so hop exclusion does not blind it the way a
+// key-driven capture did.
 func TestP3151_RelayCannotDecryptPayloadItForwards(t *testing.T) {
 	rig := p3151StartRig(t)
 
 	raw, payload, plain, chanID := p3151CapturedSealedForm(t, rig)
-	fp := sha256.Sum256([]byte(p3151Token))
+	fp := sha256.Sum256([]byte(rig.rl.Token()))
 	t.Logf("captured relay→server frame: channel %d, sealed payload %d bytes, frame %d bytes",
 		chanID, len(payload), len(raw))
-	t.Logf("the credential the relay holds is the fleet token; key = sha256(token) = %s",
+	t.Logf("the credential the relay holds in force; key = sha256(credential) = %s",
 		hex.EncodeToString(fp[:8]))
 
-	if bytes.Contains(plain, []byte(p3151AgentName)) {
+	// (b) SIDE B — the destination opens its own agent's frame. If this ever
+	// stops being true the frame is no longer the thing row 1 attacks, so it
+	// is a FIXTURE failure, not a pass.
+	if !bytes.Contains(plain, []byte(`"agent_info"`)) || !bytes.Contains(plain, []byte(p3151AgentName)) {
+		t.Fatalf("FIXTURE: the destination key did not open the captured frame into the victim's agent_info envelope:\n%s", string(plain))
+	}
+	t.Logf("side (b) holds: the destination-side key holder opens the %d captured bytes", len(payload))
+
+	// (a) SIDE A — the transiting hop tries the same bytes with the credential
+	// it actually holds. This is the security assertion.
+	hopPlain, hopErr := p3151RelayKeyOpens(t, rig, payload)
+	if hopErr != nil {
+		// Hop exclusion holds: the relay's key no longer opens a forwarded
+		// frame, while the destination still does. The property is TRUE.
+		t.Logf("secure property holds: the relay's credential FAILED to open a frame it forwards (%v) "+
+			"while the destination-side key holder succeeded — one assertion, red before hop exclusion, green after",
+			hopErr)
+		return
+	}
+	if bytes.Contains(hopPlain, []byte(p3151AgentName)) {
 		t.Errorf("ROW 1 BREACH — the relay DECRYPTED a payload it forwards: the credential it must hold "+
 			"(the operator token) derives the same AES-GCM key as the agent, and e2e.go seals with nil AAD, "+
 			"so nothing excludes the hop. Recovered %d bytes of plaintext:\n%s",
-			len(plain), string(plain))
+			len(hopPlain), string(hopPlain))
+		return
 	}
+	t.Fatalf("FIXTURE: the relay's key opened a forwarded frame but not into the victim's agent_info — "+
+		"the capture is aimed at the wrong bytes:\n%s", string(hopPlain))
 }
