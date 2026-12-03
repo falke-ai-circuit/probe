@@ -84,6 +84,13 @@ type relaySession struct {
 	// with (never the credential), and when the session started. Both are
 	// display/identity fields — the session id is what tells an operator
 	// whether a relay re-formed or is a different node.
+	//
+	// P31-42: tokenFP is ALSO the principal a revocation frame arriving on
+	// this link is attributed to (revokeArrival.assertedBy). It comes from
+	// bindRelayIdentity, which reads the Bearer credential the socket
+	// presented — so it is evidence of possession, not a claim. It is written
+	// once here and never rewritten: the read loop that applies frames holds
+	// it read-only, which is why it needs no lock of its own.
 	tokenFP   string
 	startedAt string
 	// P30-01: what this peer last advertised about its own directly

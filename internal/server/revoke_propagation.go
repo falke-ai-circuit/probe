@@ -216,6 +216,35 @@ func (a revokeArrival) isUplink(linkID string) bool {
 	return a.session == nil && a.linkID != "" && a.linkID == linkID
 }
 
+// assertedBy is the principal this link can be held to: the fingerprint of the
+// credential its socket was ADMITTED with, never anything the frame says.
+//
+// P31-42 — THE SOURCE. session.tokenFP is written once, at registration, from
+// the RelayIdentity bindRelayIdentity returned (relay_ws.go:417 ←
+// relay_identity.go:202), and bindRelayIdentity reads the credential the socket
+// presented in its Bearer header — not the registration body, which P31-21 (F5)
+// removed from the identity path. So this value is evidence of possession of a
+// credential, and the frame's `origin` is only a claim about it.
+//
+// What it is NOT, stated here rather than discovered later: with the default
+// deployment's shared fleet token, bindRelayIdentity records scope "shared" and
+// verified=false for every peer (relay_identity.go:222), so every link presents
+// the SAME fingerprint. That makes this value a fleet-wide principal, not a
+// per-peer one — it cannot tell two peers apart. It is still strictly stronger
+// than a self-declared string: a link that did not hold the credential could not
+// present it. Per-peer uniqueness is a later unit's problem.
+//
+// Empty in two honest cases: an uplink arrival (the socket is one WE dialled, so
+// no peer credential was presented to us and there is nothing to fingerprint),
+// and a server running with authentication disabled (no credential in force).
+// Neither case invents a principal to fill the gap.
+func (a revokeArrival) assertedBy() string {
+	if a.session == nil {
+		return ""
+	}
+	return a.session.tokenFP
+}
+
 // ownServerID is the name this server declares to peers. Frames carry it so a
 // receiver can drop its own echo — which happens on a link where both ends
 // consider the other a peer.
@@ -483,9 +512,18 @@ func (s *Server) handleRevocationFrame(payload []byte, arrived revokeArrival) {
 		return
 	}
 
+	// P31-42: the asserting principal is the ARRIVAL CREDENTIAL, resolved once
+	// here from the link the frame came off (revokeArrival.assertedBy), not the
+	// self-declared head.Origin. Both are passed: origin is kept as the claim
+	// the frame makes, assertedBy is what the link actually presented, and the
+	// attribution lines record the two side by side. On an uplink arrival
+	// assertedBy is "" — no peer credential was presented to us on a socket we
+	// dialled — and the frame is attributed exactly as before, never to an
+	// invented principal.
+	assertedBy := arrived.assertedBy()
 	switch head.Type {
 	case frameRevocation:
-		if s.applyPeerRevocation(head.ID, head.Origin) {
+		if s.applyPeerRevocation(head.ID, head.Origin, assertedBy) {
 			s.forwardRevocationFrame(payload, arrived)
 		}
 	case frameRevocationSync:
@@ -496,7 +534,7 @@ func (s *Server) handleRevocationFrame(payload []byte, arrived revokeArrival) {
 		// nothing, which is the convergence case on every reconnect.
 		applied := false
 		for _, id := range head.IDs {
-			if s.applyPeerRevocation(id, head.Origin) {
+			if s.applyPeerRevocation(id, head.Origin, assertedBy) {
 				applied = true
 			}
 		}
@@ -574,19 +612,62 @@ func (s *Server) forwardRevocationFrame(payload []byte, arrived revokeArrival) {
 // The deny question itself needs no code here: once the id is in
 // s.revokedAgents, denyDecision (revoke_enforcement.go:113) answers for it on
 // both transports, because it consults exactly this set.
-func (s *Server) applyPeerRevocation(name, origin string) bool {
+// revokeAttribution renders the two principals one frame carries, in one
+// spelling, for every log line that records an apply or a refusal.
+//
+// P31-42 — TWO VALUES, ONE AUTHORITY. origin is what the FRAME claims; it is
+// a self-declared string a peer writes at will (propagateRevoke fills it from
+// ownServerID, but nothing checks it). assertedBy is what the LINK presented:
+// the fingerprint of the credential the arrival socket was admitted with.
+// Where the two disagree, assertedBy is authoritative for "who asserted this".
+//
+// Neither is presented as verified. With a shared fleet token, every peer's
+// scope is "shared" and verified is false (relay_identity.go:222), so
+// assertedBy names the FLEET, not the node. An empty assertedBy is honest too:
+// an uplink arrival presented no credential to us, and an auth-disabled server
+// has none in force.
+func revokeAttribution(origin, assertedBy string) string {
+	return fmt.Sprintf(`(origin %q) asserted_by=%q`, origin, assertedBy)
+}
+
+// applyPeerRevocation writes one peer-supplied id into the local deny set and
+// tears down any live session it names — the two halves a local revocation has
+// (enrollment.go:747 and :759), reached by the same functions.
+//
+// IDEMPOTENT: an id already in the set is reported as a no-op with no error and
+// no second write. That is what makes a retried frame, a duplicate sync chunk
+// and a replayed link-establishment sync all safe — and it is the property the
+// "same revocation twice leaves one entry" acceptance rests on.
+//
+// The deny question itself needs no code here: once the id is in
+// s.revokedAgents, denyDecision (revoke_enforcement.go:113) answers for it on
+// both transports, because it consults exactly this set.
+//
+// P31-42 — WHAT CHANGED AND WHAT DID NOT. origin (the frame's claim) is kept
+// and still logged; assertedBy (the arrival credential's fingerprint) is the
+// principal this apply is attributed to and is passed by the CALLER from the
+// arrival session, never re-derived from ambient server state here. The deny
+// set itself is unchanged: it is a set of NAMES (map[string]bool), so it has
+// no field to hold attribution and this unit does not add one — widening the
+// document is the doc-v2 unit's job (P31-43). The record of who asserted an
+// entry is therefore the log line, which now carries both values.
+//
+// Admission, the deny decision, revocationsInForce and every fail-closed
+// branch below are untouched: this changes WHICH value is called the asserting
+// principal, not whether an id lands.
+func (s *Server) applyPeerRevocation(name, origin, assertedBy string) bool {
 	name = strings.TrimSpace(name)
 	// A frame naming nobody is malformed, not a no-op: count it as refused so
 	// an operator can see a peer sending junk instead of a silent zero.
 	if name == "" {
-		log.Printf("[revoke] peer revocation REFUSED (origin %q): frame carries no agent_id", origin)
+		log.Printf("[revoke] peer revocation REFUSED %s: frame carries no agent_id", revokeAttribution(origin, assertedBy))
 		s.revocationProp.mu.Lock()
 		s.revocationProp.refused++
 		s.revocationProp.mu.Unlock()
 		return false
 	}
 	if reason, ok := propagatableName(name); !ok {
-		log.Printf("[revoke] peer revocation REFUSED (origin %q, id %q): %s", origin, name, reason)
+		log.Printf("[revoke] peer revocation REFUSED %s (id %q): %s", revokeAttribution(origin, assertedBy), name, reason)
 		s.revocationProp.mu.Lock()
 		s.revocationProp.refused++
 		s.revocationProp.mu.Unlock()
@@ -599,7 +680,7 @@ func (s *Server) applyPeerRevocation(name, origin string) bool {
 		// Already denied here: a local revocation, an earlier copy of this
 		// frame, or a compromised document (which denies everything). No
 		// write, no error, no second teardown.
-		log.Printf("[revoke] peer revocation for %q (origin %q) already in force — no-op", name, origin)
+		log.Printf("[revoke] peer revocation for %q %s already in force — no-op", name, revokeAttribution(origin, assertedBy))
 		return false
 	}
 	if err := s.revokedAgents.Revoke(name); err != nil {
@@ -607,7 +688,7 @@ func (s *Server) applyPeerRevocation(name, origin string) bool {
 		// or a failed write) and saying otherwise would be a lie about a
 		// security control. The local set is untouched, exactly as a failed
 		// operator revocation leaves it.
-		log.Printf("[revoke] peer revocation for %q (origin %q) NOT applied: %v", name, origin, err)
+		log.Printf("[revoke] peer revocation for %q %s NOT applied: %v", name, revokeAttribution(origin, assertedBy), err)
 		s.revocationProp.mu.Lock()
 		s.revocationProp.refused++
 		s.revocationProp.mu.Unlock()
@@ -616,11 +697,15 @@ func (s *Server) applyPeerRevocation(name, origin string) bool {
 	// The live half, by the same call the operator path makes: a peer
 	// revocation terminates the session now, not at the next reconnect.
 	if dropped := s.closeSessionsFor(name); dropped > 0 {
-		log.Printf("[revoke] peer revocation %q (origin %q): %d live session(s) terminated", name, origin, dropped)
+		log.Printf("[revoke] peer revocation %q %s: %d live session(s) terminated", name, revokeAttribution(origin, assertedBy), dropped)
 	}
 	s.revocationProp.mu.Lock()
 	s.revocationProp.applied++
 	s.revocationProp.mu.Unlock()
-	log.Printf("[revoke] peer revocation applied: agent %s (origin %q) — deny-list entry written through the same set a local revocation uses", name, origin)
+	// The applied line keeps `(origin "<value>")` first and contiguous: P31-45's
+	// cell reads the attributed origin back out of exactly this position
+	// (p3145OriginOf), so the shape is a contract with a landed unit, not a
+	// formatting preference. asserted_by is appended, never substituted.
+	log.Printf("[revoke] peer revocation applied: agent %s %s — deny-list entry written through the same set a local revocation uses", name, revokeAttribution(origin, assertedBy))
 	return true
 }
