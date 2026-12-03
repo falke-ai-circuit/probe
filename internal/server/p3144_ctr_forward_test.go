@@ -252,15 +252,42 @@ func TestP3144_CycleQuiescesWithOneApplyPerNode(t *testing.T) {
 		t.Fatalf("origin A: want applied=0 (local write) sent=1, got %+v", ta)
 	}
 
-	// The bound, measured. |names| x |edges| = 1 x 3 = 3.
+	// The bound, measured, and stated in the terms that are TRUE of this path.
+	//
+	// Forwarded counts RE-ORIGINATIONS of received frames: B 1 + C 1 + A 0 = 2.
+	// The WIRE volume includes the origin's own fan-out (A writes to both its
+	// links), so the frames actually written are 4: A->B, A->C, B->C, C->B.
+	// Both directions of an edge in a 3-cycle carry a copy, which is why the
+	// literal |names| x |edges| = 3 is EXCEEDED by the wire count while the
+	// structural bound — |names| x sum(deg) = |names| x 2|E| = 6 — holds.
+	//
+	// The safety property is not the tightness of that constant; it is that the
+	// process QUIESCES (asserted above) because each node transitions once. The
+	// receives are pinned exactly below so the wire volume cannot drift silently.
 	const bound = 3
 	totalForwarded := ta.Forwarded + tb.Forwarded + tc.Forwarded
 	if totalForwarded > bound {
-		t.Fatalf("total forwarded %d exceeds |names| x |edges| = %d: the loop rule is not bounding the storm (%+v %+v %+v)",
+		t.Fatalf("total re-originations %d exceeds |names| x |edges| = %d (%+v %+v %+v)",
 			totalForwarded, bound, ta, tb, tc)
 	}
 	if totalForwarded == 0 {
 		t.Fatal("nothing was re-originated at all: the cycle converged without the forwarding path (counters cannot tell this from a direct write)")
+	}
+
+	// Wire volume, reconstructed from what each node RECEIVED. This is the
+	// arithmetic the counters must be able to support: A originates and
+	// receives nothing (both neighbours forward away from it), while B and C
+	// each receive the frame twice — once from the origin, once from the other
+	// relay. 4 receives == 4 writes (2 from A + 1 from B + 1 from C).
+	if ta.Received != 0 {
+		t.Fatalf("origin A received %d frames, want 0 (nothing forwards back to the origin's arrival edge): %+v", ta.Received, ta)
+	}
+	if tb.Received != 2 || tc.Received != 2 {
+		t.Fatalf("want B and C to receive the frame exactly twice each (once from the origin, once around the cycle), got B=%d C=%d (%+v %+v)", tb.Received, tc.Received, tb, tc)
+	}
+	// And every second copy no-oped: one apply each, no refusals.
+	if ta.Refused+tb.Refused+tc.Refused != 0 {
+		t.Fatalf("a duplicate on the cycle was refused as an error instead of no-oping: A=%+v B=%+v C=%+v", ta, tb, tc)
 	}
 
 	for _, n := range nodes {
