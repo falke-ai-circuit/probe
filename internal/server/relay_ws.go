@@ -176,7 +176,16 @@ type virtualConn struct {
 	// terminate?) is answered from a value the client cannot re-spell after the
 	// fact. Re-deriving it from agentID is possible — that is what
 	// canonicalAgentID does — but only the recorded copy is proof.
+	//
+	// P31-23A: on a BLIND channel this is "" by construction — the hop never
+	// read a name, so it records none. blind=true names that state explicitly
+	// so the data loop never tries to decrypt a frame it is carrying.
 	bareName string
+	// P31-23A: blind marks a channel this hop carries without reading. Its
+	// frames leave through sink; no local key is ever consulted for it, and it
+	// holds no agent facts. False for a channel this hop terminates, which is
+	// still served through the legacy fleet-key leg.
+	blind bool
 	// P21-04: sink carries this channel's inbound frames further up the
 	// uplink when the policy re-forwards a relayed client. nil means the
 	// client is served here.
@@ -546,57 +555,193 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 			continue
 		}
 
-		// P23-14 (c) DECRYPT-BEFORE-PARSE: a relayed agent's channel payload
-		// is sealed with the same key the direct path decrypts with
-		// (server_ws.go). Without this, an E2E-active agent behind a relay
-		// never registers ("envelope parse error: invalid character ':'") and
-		// the channel closes agent-less. One shared helper, not a second copy
-		// of the decrypt logic.
-		// P28-09 (site c): the PRE-DECRYPT bytes are what a re-forwarded
-		// channel must carry upstream — the same sealed-frame invariant the
-		// direct arrival path restores. The decrypted copy is for local
-		// parsing only; handing it to forwardArrival re-sent a plaintext
-		// registration one hop further out, where an E2E-active upstream
-		// dropped it exactly as OVH dropped radxa's.
+		// P31-23A — BLIND HOP: this server consults NO key for a relayed
+		// channel and derives NO identity from the bytes inside it.
+		//
+		// What was here until this unit: decryptAgentPayload(payload) — the
+		// fleet-global E2E key — then a plaintext Envelope parse and an
+		// AgentInfo parse, and every consumer below was fed from that ONE
+		// decode. That worked only while one key opened the entire fleet. With
+		// per-agent sessions the hop holds nothing that opens the channel, so
+		// the decode cannot be supplied; and an id read out of the relayed
+		// payload is a name the RELAY chose, not an identity it cannot mint
+		// (P31-01 §E4, P31-03 §6.1).
+		//
+		// So the read is now structural, and it is the only read:
+		//
+		//	readRelayedFrame  parses CLEARTEXT JSON — parsing is not decrypting,
+		//	                  and the shipped posture (e2e off) is cleartext, so
+		//	                  every refusal and every consumer below keeps the
+		//	                  inputs it had;
+		//	!Cleartext        the bytes are sealed and this hop has no key. They
+		//	                  are forwarded as OPAQUE bytes or refused by name —
+		//	                  never parsed, never guessed at.
+		//
+		// The pre-decode bytes were already what a re-forwarded channel carried
+		// (payloadRaw, P28-09 site c); what changes is that they are now the
+		// ONLY bytes this hop has for a sealed channel.
 		payloadRaw := payload
-		plain, active, derr := s.decryptAgentPayload(payload)
-		if derr != nil {
-			if vc.agentID == "" {
-				// P28-09 (phase 4): a channel's FIRST frame failing the AEAD
-				// check is a posture/key mismatch, not an idle link. Answer the
-				// channel by name so the forwarder tears its local twin down
-				// (R5) instead of two sides logging a silent drop — the
-				// operator today sees active_agents 0 with no cause. Later
-				// frames stay drop-and-continue: the channel already has an
-				// identity, and one bad frame is not a registration failure.
-				s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
-					Code:    "E2E_KEY_REQUIRED",
-					AgentID: fmt.Sprintf("relay/%s/ch%d", session.relayID, chanID),
-					Reason:  fmt.Sprintf("first frame on relay %s channel %d failed to decrypt under an active E2E posture: %v", session.relayID, chanID, derr),
-				})
-				log.Printf("[server] relay %s channel %d: first frame refused (E2E_KEY_REQUIRED): %v", reg.RelayID, chanID, derr)
-				continue
-			}
-			log.Printf("[server] relay %s channel %d: e2e decrypt error: %v", reg.RelayID, chanID, derr)
+		frame := readRelayedFrame(payload)
+
+		// P31-23A — the posture rule the decrypt used to provide for free. With
+		// the E2E posture ACTIVE, a frame that is readable as cleartext is the
+		// silent downgrade the direct path already refuses (P23-14 b): before
+		// this unit the decrypt of a plaintext frame failed and produced this
+		// exact answer. Removing the decrypt must not remove the rule with it.
+		if frame.Cleartext && s.e2eMgr != nil && s.e2eMgr.IsActive() {
+			s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
+				Code:    "E2E_KEY_REQUIRED",
+				AgentID: blindChannelPrincipal(session.relayID, chanID),
+				Reason: fmt.Sprintf("relay %s channel %d: plaintext frame on an E2E-active server — refusing the silent downgrade (E2E_KEY_REQUIRED)",
+					session.relayID, chanID),
+			})
+			log.Printf("[server] relay %s channel %d REFUSED: E2E_KEY_REQUIRED (plaintext frame, posture active)", session.relayID, chanID)
 			continue
-		}
-		if active {
-			payload = plain
 		}
 
-		// Parse payload as protocol.Envelope
-		var env protocol.Envelope
-		if err := json.Unmarshal(payload, &env); err != nil {
-			log.Printf("[server] relay %s channel %d: envelope parse error: %v", reg.RelayID, chanID, err)
-			continue
+		if !frame.Cleartext && vc.agentID == "" {
+			// ADMISSION POINT 1 — the deny question's new home. A channel the
+			// hop cannot name cannot be cleared against a name-keyed deny
+			// list, so while one is in force the answer is the same one
+			// denyDecision gives an un-nameable peer: DENIED. This runs BEFORE
+			// either disposition below, so nothing the F3 closure refuses can
+			// be carried or terminated here; the path can only refuse more.
+			if s.revocationsInForce() {
+				s.refuseRelayChannel(session, chanID, blindAdmissionRefusal(session.relayID, chanID))
+				log.Printf("[server] relayed channel relay/%s/ch%d REFUSED: %s (sealed and a deny list is in force — an un-nameable arrival cannot be cleared)",
+					session.relayID, chanID, RefusalAgentRevoked)
+				continue
+			}
+
+			principal := blindChannelPrincipal(session.relayID, chanID)
+
+			// DISPOSITION, decided WITHOUT the payload: does this hop CARRY the
+			// channel or is it the ENDPOINT for it? That is the whole
+			// difference between a hop that must stay blind and an endpoint
+			// that is entitled to open its own agent's frame. The policy is the
+			// operator's declaration of which role this server plays for the
+			// channel; whether an uplink actually answers is decided by
+			// forwardArrival below (nil link ⇒ refused, never served blind).
+			carry := s.forwardPolicyFor(principal) == PolicyRelayAll
+			if !carry {
+				// ---- ENDPOINT: this server terminates the channel ----------
+				// The legacy fleet-key decrypt survives HERE and ONLY here, and
+				// the distinction is not cosmetic: an endpoint opening the
+				// frame of an agent it serves is not a hop peeking at traffic it
+				// is merely carrying. It is also the last fleet-global use on
+				// the relayed path — per-agent sessions replace it with the
+				// sealed L2 handshake at this terminus (P31-24).
+				plain, active, derr := s.decryptAgentPayload(payload)
+				if derr != nil || !active {
+					// No key here at all: a channel this server cannot read and
+					// will not carry is refused by name, never served blind.
+					reason := "no key material for this channel"
+					if derr != nil {
+						reason = derr.Error()
+					}
+					s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
+						Code:    "E2E_KEY_REQUIRED",
+						AgentID: principal,
+						Reason: fmt.Sprintf("relay %s channel %d carries a sealed payload and this endpoint holds no key for it (%s): "+
+							"a channel that can be neither read nor carried is refused, never served blind",
+							session.relayID, chanID, reason),
+					})
+					log.Printf("[server] relay %s channel %d REFUSED: E2E_KEY_REQUIRED (sealed, endpoint holds no key)", session.relayID, chanID)
+					continue
+				}
+				frame = readRelayedFrame(plain)
+				if !frame.Cleartext {
+					s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
+						Code:    "E2E_KEY_REQUIRED",
+						AgentID: principal,
+						Reason:  fmt.Sprintf("relay %s channel %d: decrypted frame is not an envelope", session.relayID, chanID),
+					})
+					continue
+				}
+				log.Printf("[server] relay %s channel %d: sealed payload opened at this ENDPOINT (legacy fleet key; no forwarding on this channel)", session.relayID, chanID)
+				// Fall through: the cleartext admission below runs on the
+				// plaintext, with every refusal and consumer it always had.
+			} else {
+				// ---- CARRY: this hop forwards the channel and stays blind ----
+				// Same admission accounting as the named path: a blind channel
+				// is still a client this link admitted.
+				if !s.admitInbound(principal, true) {
+					log.Printf("[server] relayed channel %s: rate/concurrency limit refused (link %s)", principal, session.relayID)
+					continue
+				}
+
+				link, ferr := s.forwardArrival(principal, session.chain, func(p []byte) {
+					_ = vc.WriteMessage(websocket.TextMessage, p)
+				}, payloadRaw)
+				if ferr != nil {
+					s.refuseRelayChannel(session, chanID, ferr)
+					log.Printf("[server] relayed channel %s refused: %v", principal, ferr)
+					continue
+				}
+				if link == nil {
+					s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
+						Code:    "E2E_KEY_REQUIRED",
+						AgentID: principal,
+						Reason: fmt.Sprintf("relay %s channel %d carries a sealed payload: this hop holds no key for it and no live uplink carries it",
+							session.relayID, chanID),
+					})
+					log.Printf("[server] relay %s channel %d REFUSED: E2E_KEY_REQUIRED (sealed, no live uplink)", session.relayID, chanID)
+					continue
+				}
+
+				// P31-23A acceptance 5 — what the hop holds for a blind channel:
+				// the principal (link id + channel number, both server-side
+				// facts), the sink that carries its bytes upstream, and NOTHING
+				// about the agent. No name, no version/os/arch/mode/caps, no mint
+				// registry record — a record here would mint a name-keyed
+				// identity from bytes this hop cannot read.
+				session.channelsMu.Lock()
+				vc.agentID = principal
+				vc.bareName = ""
+				vc.blind = true
+				session.channelsMu.Unlock()
+				vc.sink = func(p []byte) { _ = link.Send(p) }
+				vc.onClose = link.Close
+				s.setRelayRoute(principal, "", session.relayID, chanID, vc)
+				s.noteRelayedAgent(session, principal)
+				log.Printf("[server] relay %s channel %d admitted BLIND as %s (sealed payload forwarded as %d opaque bytes via %s; no local identity held)",
+					session.relayID, chanID, principal, len(payloadRaw), link.Via)
+				continue
+			}
+		} else if !frame.Cleartext {
+			// A live channel carrying bytes this hop cannot read.
+			if vc.blind {
+				// A CARRIED channel: its frames left through vc.sink above.
+				// Reaching here means no sink is installed, so there is
+				// nothing this hop can do with them — say so.
+				log.Printf("[server] relay %s channel %d: sealed frame on a carried channel with no sink — dropped", session.relayID, chanID)
+				continue
+			}
+			// An ENDPOINT channel (admitted through the terminate path). The
+			// endpoint is the party that serves the agent, so it decrypts its
+			// own agent's frames exactly as before this unit — the legacy
+			// fleet-key leg that per-agent sessions replace at this terminus
+			// (P31-24). The CARRY path never reaches this code, and a failed
+			// decrypt is still a drop with a cause, never a pass-through.
+			plain, active, derr := s.decryptAgentPayload(payload)
+			if derr != nil || !active {
+				log.Printf("[server] relay %s channel %d: undecryptable frame at the endpoint — dropped (%v)", session.relayID, chanID, derr)
+				continue
+			}
+			frame = readRelayedFrame(plain)
+			if !frame.Cleartext {
+				log.Printf("[server] relay %s channel %d: decrypted frame is not an envelope — dropped", session.relayID, chanID)
+				continue
+			}
 		}
+
+		env := frame.Env
 
 		// If this is a new channel with no agentID yet, the first message
 		// should be the agent's registration (AgentInfo in Result).
 		if vc.agentID == "" {
-			var info protocol.AgentInfo
-			if env.Result != nil {
-				if err := json.Unmarshal(env.Result, &info); err == nil {
+			if frame.Named {
+				info := frame.Info
 					// P31-32: the advertised name must be a NAME before it can
 					// be an identity. A relayed client that spells "relay/" or
 					// any '/' into it is composing an id the server alone
@@ -793,7 +938,6 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					s.logRouteClaim(session, chanID, vc, agentID)
 					continue
 				}
-			}
 			// Not an agent info message — skip
 			log.Printf("[server] relay %s channel %d: expected agent info, got type=%s", reg.RelayID, chanID, env.Type)
 			continue
@@ -1226,15 +1370,41 @@ func parseRelayFrame(data []byte) (byte, uint32, []byte, error) {
 
 // processAgentMessage handles a protocol.Envelope from a relayed agent.
 // This is the same logic as handleMessages but works for relayed agents.
+//
+// P31-23A — THE SECOND ADMISSION SITE, re-homed. This function used to derive
+// identity from the envelope: `agentID = info.Name`, then Register under it.
+// Two things were wrong with that once the hop stopped decrypting:
+//
+//  1. the id was read out of the PAYLOAD, so it was whatever the relay put
+//     there — a name the relay can mint, registered under an id the deny list
+//     is never asked about;
+//  2. it minted a fresh `relay-agent-<ms>` id for a nameless envelope, so the
+//     same bytes could produce an unbounded set of ids.
+//
+// The id now comes from the caller, which is the CHANNEL PRINCIPAL this server
+// assigned at admission (relay_ws.go). A cleartext agent_info arriving here is
+// metadata FOR that principal, never a new identity: it may only refine the row
+// the channel already owns, and it is deny-checked before it does.
 func (s *Server) processAgentMessage(agentID string, env protocol.Envelope) {
 	// If this is the first message from a relayed agent (AgentInfo),
 	// register it like a direct connection.
 	if env.Type == "agent_info" || (env.Result != nil && agentID == "") {
 		var info protocol.AgentInfo
 		if err := json.Unmarshal(env.Result, &info); err == nil {
-			agentID = info.Name
 			if agentID == "" {
-				agentID = fmt.Sprintf("relay-agent-%d", time.Now().UnixMilli())
+				// No channel principal: there is nothing to attach this
+				// envelope to, and inventing one here is exactly the
+				// mint-from-payload defect this unit removes. Refuse.
+				log.Printf("[server] relayed agent_info with no channel principal — not registered (an id is assigned at admission, never read out of a payload)")
+				return
+			}
+			// P31-23A acceptance 3: the deny question is asked AGAIN here,
+			// on the id the server assigned, before any row is written. A
+			// channel can be revoked between admission and this frame; a
+			// revocation that lands in that window must still deny.
+			if s.denyDecision(agentID, info.Name) {
+				log.Printf("[server] relayed agent %s REFUSED at agent_info: revoked", agentID)
+				return
 			}
 			s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities)
 			s.sessions.CreateSession(agentID)
