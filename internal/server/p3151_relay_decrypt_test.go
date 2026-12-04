@@ -243,18 +243,20 @@ const (
 	// p3151Negotiate — the agent offers a sealed session (AgentSec dual, a
 	// minter, the server's K1 pinned, its own K2 pinned server-side). This is
 	// what row 1 needs: an L3 record on the relayed channel, and a payload
-	// frame sealed under keys the transiting hop never derived.
-	//
-	// E2E is OFF on this posture, and that is a MEASURED constraint of this
-	// head rather than a preference: the shipped agent's handshake reader
-	// (internal/agent/agent_sec.go, offerSealedHandshake) parses the
-	// server's frames RAW, and a relayed channel's challenge is written
-	// through writeSealed — fleet-sealed whenever the E2E posture is active
-	// (P31-62 §6.2). With E2E on the client cannot read its own challenge,
-	// treats the endpoint as not answering, and falls back to a plaintext
-	// dial: the rig would be back on the floor while looking wired.
-	// P31-64's cell 1 records the same constraint.
+	// frame sealed under keys the transiting hop never derived. E2E is OFF
+	// here: row 1's claim is about hop exclusion, and the fleet posture is
+	// orthogonal to it. The E2E-ACTIVE negotiation is p3151NegotiateE2E
+	// (P31-67), which used to be impossible because the client could not open
+	// its fleet-sealed challenge.
 	p3151Negotiate p3151Posture = iota
+
+	// p3151NegotiateE2E — the same negotiating agent on an E2E-ACTIVE server
+	// and an E2E-enabled client. Both sides now open what the other writes:
+	// the relayed transport fleet-seals every handshake frame (P31-64), and
+	// the client's handshake reader accepts the fleet key INSIDE the handshake
+	// window only (P31-67). This is the configuration P31-66 §6 measured as
+	// unable to complete at aaff70d.
+	p3151NegotiateE2E
 
 	// p3151V0Floor — the pre-P31-10 client: no offer, no AgentSec, E2E on.
 	// The registration crosses the hop fleet-sealed and the hop's operator
@@ -292,13 +294,13 @@ func p3151StartRigWithPosture(t *testing.T, hopCred string, posture p3151Posture
 	srv := NewServer("", p3151Token, t.TempDir()+"/registry.json")
 	srv.mux = http.NewServeMux()
 	srv.mux.HandleFunc("/ws", srv.handleWebSocket)
-	if posture == p3151Negotiate {
-		// No E2E: see p3151Negotiate's note — the client cannot read a
-		// fleet-sealed challenge at this head.
+	if posture != p3151V0Floor {
 		if err := srv.SetAgentSec(AgentSecDual); err != nil {
 			t.Fatalf("SetAgentSec(dual): %v", err)
 		}
-	} else {
+	}
+	if posture != p3151Negotiate {
+		// V0 floor: E2E only. NegotiateE2E: E2E AND the sealed handshake.
 		srv.SetE2E(p3151Token, true)
 	}
 	if hopCred != p3151Token {
@@ -344,11 +346,11 @@ func p3151StartRigWithPosture(t *testing.T, hopCred string, posture p3151Posture
 		Token:      p3151Token,
 		Name:       p3151AgentName,
 		StateDir:   t.TempDir(),
-		E2EEnabled: posture == p3151V0Floor,
+		E2EEnabled: posture != p3151Negotiate,
 		BackoffMin: 50 * time.Millisecond,
 		BackoffMax: 200 * time.Millisecond,
 	}
-	if posture == p3151Negotiate {
+	if posture != p3151V0Floor {
 		// The server's K1 is what the agent pins; loading it here is the same
 		// call the handshake makes, so the test pins the key the server signs
 		// with.
@@ -361,7 +363,7 @@ func p3151StartRigWithPosture(t *testing.T, hopCred string, posture p3151Posture
 		cfg.AgentSecMinter = p3151Minter
 	}
 	a := agent.New(cfg)
-	if posture == p3151Negotiate {
+	if posture != p3151V0Floor {
 		k2, err := a.K2Identity()
 		if err != nil {
 			t.Fatalf("agent K2: %v", err)
@@ -379,7 +381,7 @@ func p3151StartRigWithPosture(t *testing.T, hopCred string, posture p3151Posture
 	})
 
 	rig := &p3151Rig{srv: srv, ts: ts, tee: tee, relayAddr: relayAddr, rl: r, a: a, composed: composed}
-	if posture == p3151Negotiate {
+	if posture != p3151V0Floor {
 		p3151AssertNegotiated(t, rig)
 	}
 	return rig

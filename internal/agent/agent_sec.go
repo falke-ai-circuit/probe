@@ -353,9 +353,13 @@ func (a *Agent) offerSealedHandshake(conn *websocket.Conn) (*sealedClientSession
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(secOfferWait))
-	_, data, err := conn.ReadMessage()
+	_, raw, err := conn.ReadMessage()
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
+		return nil, errSealedNoAnswer
+	}
+	data, challengeSealed, oerr := a.openHandshakeFrame(raw)
+	if oerr != nil {
 		return nil, errSealedNoAnswer
 	}
 	var frame protocol.Envelope
@@ -404,25 +408,45 @@ func (a *Agent) offerSealedHandshake(conn *websocket.Conn) (*sealedClientSession
 	if err != nil {
 		return nil, fmt.Errorf("sign transcript: %w", err)
 	}
-	finish, _ := json.Marshal(protocol.Envelope{
+	finishEnv := protocol.Envelope{
 		Type: secFrameFinish,
 		Result: json.RawMessage(mustMarshal(map[string]interface{}{
 			"type":  secFrameFinish,
 			"sig_a": base64.StdEncoding.EncodeToString(sig),
 		})),
-	})
-	if err := conn.WriteMessage(websocket.TextMessage, finish); err != nil {
-		return nil, fmt.Errorf("write %s: %w", secFrameFinish, err)
+	}
+	if challengeSealed {
+		// The challenge arrived FLEET-SEALED (a relayed channel under an ACTIVE
+		// E2E posture writes every handshake frame through writeSealed), so the
+		// peer's reader opens the finish the same way. No L3 record exists yet,
+		// so writeMessage takes its fleet-key branch; on the direct path, whose
+		// challenge is cleartext JSON, the write below stays raw exactly as it
+		// was.
+		if err := a.writeMessage(conn, finishEnv); err != nil {
+			return nil, fmt.Errorf("write %s: %w", secFrameFinish, err)
+		}
+	} else {
+		finish, merr := json.Marshal(finishEnv)
+		if merr != nil {
+			return nil, fmt.Errorf("marshal %s: %w", secFrameFinish, merr)
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, finish); err != nil {
+			return nil, fmt.Errorf("write %s: %w", secFrameFinish, err)
+		}
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(secOfferWait))
-	_, data, err = conn.ReadMessage()
+	_, raw, err = conn.ReadMessage()
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		return nil, errSealedNoAnswer
 	}
+	ackBytes, _, aerr := a.openHandshakeFrame(raw)
+	if aerr != nil {
+		return nil, fmt.Errorf("%w: sec_sealed is not decodable", session.ErrTranscriptField)
+	}
 	var ack protocol.Envelope
-	if uerr := json.Unmarshal(data, &ack); uerr != nil {
+	if uerr := json.Unmarshal(ackBytes, &ack); uerr != nil {
 		return nil, fmt.Errorf("%w: sec_sealed is not decodable", session.ErrTranscriptField)
 	}
 	if ack.Type == "error" && ack.Error != nil {
@@ -572,6 +596,46 @@ func fpOfB64(b64 string) string {
 // errSealedNoAnswer means the peer said nothing usable to the offer. It is the
 // old-server case: no challenge, no refusal, no frame within secOfferWait.
 var errSealedNoAnswer = errors.New("agent-sec: the peer did not answer the sealed offer")
+
+// openHandshakeFrame opens ONE frame read during the sealed handshake window.
+//
+// The DIRECT path's exchange writes cleartext JSON (server: directSecIO), so the
+// raw parse is the ordinary case and stays first, unchanged. A RELAYED channel
+// is different: P31-64's transport writes every handshake frame through
+// writeSealed, which is fleet-sealed whenever the E2E posture is active. Before
+// P31-67 the client handed that ciphertext to json.Unmarshal, called a
+// correctly-answered offer unanswered, and dialled plaintext — which an
+// E2E-active server then refused with E2E_KEY_REQUIRED. Both sides were right;
+// only the reader was blind.
+//
+// THE WINDOW IS THE HANDSHAKE AND NOTHING ELSE. No L3 record exists yet — the
+// handshake is what creates it — so the fleet key is the only key that can
+// exist here. Once liveL3() returns a record this function refuses: a frame on
+// an L3 session is opened under L3 or refused, never retried under the fleet
+// key (P31-65's rule). That retry is the silent downgrade the whole chain
+// exists to make structurally impossible.
+//
+// A frame that is neither JSON nor a fleet-sealed envelope is errSealedNoAnswer
+// — the SAME answer this call site gave before the change, so a genuinely
+// plaintext peer and a broken frame remain one posture decision, and a failed
+// fleet-key open can never become an admission.
+func (a *Agent) openHandshakeFrame(data []byte) ([]byte, bool, error) {
+	var probe protocol.Envelope
+	if json.Unmarshal(data, &probe) == nil {
+		return data, false, nil
+	}
+	if rec, _, _ := a.liveL3(); rec != nil {
+		return nil, false, errSealedNoAnswer
+	}
+	if a.e2eMgr == nil || !a.e2eMgr.IsActive() {
+		return nil, false, errSealedNoAnswer
+	}
+	plain, derr := a.e2eMgr.Decrypt(data)
+	if derr != nil {
+		return nil, false, errSealedNoAnswer
+	}
+	return plain, true, nil
+}
 
 // openSealed runs the offer for one dial and applies the posture to the result.
 //

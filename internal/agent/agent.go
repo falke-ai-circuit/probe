@@ -419,6 +419,28 @@ func (a *Agent) liveL3() (*l3Payload, string, uint32) {
 	return a.sec.live.l3, a.cfg.Name, 0
 }
 
+// openInboundFrame is the client's ONE inbound dispatch, called once per frame
+// by the read loop AFTER the handshake. It is the mirror of the server's
+// arrival reader (server_ws.go): a live L3 record wins, an L3 frame that does
+// not authenticate is returned as an error and REFUSED by the caller, and the
+// fleet key is used ONLY when this connection negotiated no payload session.
+//
+// The L3 branch has no fleet-key retry, and P31-67's
+// TestP3167_NoFleetFallbackAfterRecord is the cell that keeps it that way: a
+// fleet-sealed frame on a session with a live record is not a second chance, it
+// is the silent downgrade (a hop that holds the fleet token injecting into a
+// per-agent session). The fleet-key handshake window is
+// openHandshakeFrame's, and it closes the moment a record exists.
+func (a *Agent) openInboundFrame(msg []byte) ([]byte, error) {
+	if rec, agentID, channelID := a.liveL3(); rec != nil {
+		return a.openL3Inbound(rec, agentID, channelID, msg)
+	}
+	if a.e2eMgr != nil && a.e2eMgr.IsActive() {
+		return a.e2eMgr.Decrypt(msg)
+	}
+	return msg, nil
+}
+
 // New creates a new agent.
 func New(cfg Config) *Agent {
 	// A canary's identity belongs to the installation, not to the artifact it
@@ -761,24 +783,19 @@ func (a *Agent) handleConnection(conn *websocket.Conn) {
 			// A seq reuse or gap FAILS THE LINK: close and stop reading. The
 			// peer is an injector or the pair is desynced, and continuing
 			// leaves the ledger permanently wrong.
-			if rec, agentID, channelID := a.liveL3(); rec != nil {
-				plain, oerr := a.openL3Inbound(rec, agentID, channelID, msg)
-				if oerr != nil {
-					if isL3LinkFault(oerr) {
-						log.Printf("[l3] failing the link: %v", oerr)
-						readErr <- oerr
-						return
-					}
+			if plain, oerr := a.openInboundFrame(msg); oerr != nil {
+				if isL3LinkFault(oerr) {
+					log.Printf("[l3] failing the link: %v", oerr)
+					readErr <- oerr
+					return
+				}
+				if rec, _, _ := a.liveL3(); rec != nil {
 					log.Printf("[l3] dropping server frame that did not authenticate: %v", oerr)
-					continue
+				} else {
+					log.Printf("e2e decrypt error on server frame: %v", oerr)
 				}
-				msg = plain
-			} else if a.e2eMgr != nil && a.e2eMgr.IsActive() {
-				plain, derr := a.e2eMgr.Decrypt(msg)
-				if derr != nil {
-					log.Printf("e2e decrypt error on server frame: %v", derr)
-					continue
-				}
+				continue
+			} else {
 				msg = plain
 			}
 			// P28-03: decode through the tolerant reader. A refusal written by
