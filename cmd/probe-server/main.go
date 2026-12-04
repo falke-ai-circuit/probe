@@ -58,6 +58,13 @@ func main() {
 	// downgrading it. Default is off: the release that first ships a mechanism
 	// is not the release that turns it on (the rule P31-23 states below).
 	agentSec := flag.String("agent-sec", "", "sealed L2 agent handshake posture: off (default) | dual. off = no handshake is offered or read, byte-identical to the pre-P31-10 path; dual = negotiate when the peer offers sec_hello, fall back to today's plaintext path when it does not (default: PROBE_AGENT_SEC env, else off)")
+	// P31-56 — the L3 payload-seal FLOOR. Registered here since the mechanism
+	// landed; WIRED in P31-58 (until then the setter below had no caller, so
+	// `--agent-sec=dual` negotiated nothing and the row read v0 under a flag
+	// that said dual — the exact silent downgrade this posture exists to end).
+	// Default is the design's DefaultPayloadSeal, named rather than inlined so
+	// the shipped value is asserted by a cell instead of inferred from a literal.
+	payloadSeal := flag.String("payload-seal", server.DefaultPayloadSeal, "L3 payload-seal FLOOR posture: off | dual (default) | require. Never selects a cipher — the cipher follows whether a sealed session record exists. off = enforce no floor; dual = a peer that offers v1 gets v1 and one that offers nothing is admitted as v0 with the row saying so; require = a peer that does not reach v1 is REFUSED before registration with a named code (default: dual)")
 	// P31-23: the design's own flag name and vocabulary (P31-03 §10, P31-07
 	// row: --route-verify=off|enforce), with `warn` added as the dual rung.
 	// Default is off and MUST stay off in the release that introduces the
@@ -89,6 +96,11 @@ func main() {
 	// both server entrypoints enforce the same line.
 	ttlWasSet := false
 	flag.Visit(func(f *flag.Flag) { if f.Name == "token-ttl" { ttlWasSet = true } })
+	// P31-58: --payload-seal carries a NON-EMPTY default (dual, the design's
+	// DefaultPayloadSeal), so an empty-string sentinel cannot tell "operator
+	// typed nothing" from "operator typed dual". Visit is the only honest read.
+	payloadSealSet := false
+	flag.Visit(func(f *flag.Flag) { if f.Name == "payload-seal" { payloadSealSet = true } })
 	if err := server.ValidateTokenTTL(ttlWasSet, *tokenTTL, *allowZeroTTL); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n\n", err)
 		flag.Usage()
@@ -162,6 +174,15 @@ func main() {
 	if *agentSec == "" {
 		*agentSec = os.Getenv("PROBE_AGENT_SEC")
 	}
+	// P31-56: the posture defaults to dual, so the env var can only ever
+	// OVERRIDE a non-empty default. PROBE_PAYLOAD_SEAL is therefore read only
+	// when the operator did not pass the flag at all, which is why the
+	// defaulting is by flag.Visit rather than by an empty-string sentinel.
+	if !payloadSealSet {
+		if env := os.Getenv("PROBE_PAYLOAD_SEAL"); env != "" {
+			*payloadSeal = env
+		}
+	}
 	if *advertisedAddr == "" {
 		*advertisedAddr = os.Getenv("PROBE_ADVERTISED_ADDR")
 	}
@@ -230,6 +251,24 @@ func main() {
 	// P31-12: one validation rule for both entrypoints; an unknown posture is a
 	// boot error, never a silent fallback to plaintext.
 	if err := srv.SetUplinkSec(*uplinkSec); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n\n", err)
+		flag.Usage()
+		os.Exit(1)
+	}
+	// P31-58 B1: the L2 handshake and the L3 floor are POSTURES, and a posture
+	// that is parsed but never installed is the silent downgrade P31-57 measured
+	// — `--agent-sec=dual` on the command line, sec_hello offered, no answer,
+	// session plaintext, row reading v0 while the flag says dual. Both setters
+	// are called HERE, beside their sibling, and both refuse by name at boot:
+	// an unknown posture must not become a different posture with no complaint.
+	if err := srv.SetAgentSec(*agentSec); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n\n", err)
+		flag.Usage()
+		os.Exit(1)
+	}
+	// SetPayloadSeal has no empty-string rung: the default IS a posture (dual),
+	// so passing it explicitly on every boot is correct and idempotent.
+	if err := srv.SetPayloadSeal(*payloadSeal); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n\n", err)
 		flag.Usage()
 		os.Exit(1)

@@ -28,9 +28,12 @@ package server
 //	TestP3105_GATE_SecCapsSurface          version floor + capability-fallback semantics
 //	TestP3105_GATE_RelayDeclarationUnread   the relay's own version is decoded, never read
 //	TestP3105_GATE_NotYetArmed             nothing this milestone calls "dark" is armed
+//	TestP3105_GATE_PostureFlagIsInstalled   every registered posture flag has its setter call
 //
 //	command: make test   (this package: go test ./internal/server -run TestP3105 -v)
-//	measured at: 6715a44
+//	measured at: 6715a44 (K29/K30/Part B cells); the posture-pairing cell was added
+//	             by P31-58 at 6ac2a9d after B1 showed a registered-but-inert flag
+//	             passing every presence assertion in this file.
 //
 // Naming is by unit+cells, not by P-number alone, so a failure names the
 // claim that stopped being true.
@@ -878,5 +881,183 @@ func TestP3105_GATE_NotYetArmed(t *testing.T) {
 		t.Logf("NOTE: builder_api.go no longer embeds s.token verbatim — verify the fleet-token row " +
 			"of the P31-05 table before relying on it")
 	}
-	t.Logf("gates verified DARK at 6715a44: no sec flags (a), no crypto/hkdf in internal/server|agent (b)")
+	// The trailing line used to hardcode the measurement commit, which made it
+	// read "gates verified DARK at 6715a44" on a tree whose HEAD was 6ac2a9d —
+	// B2. A census that stamps a constant is reporting a citation, not a
+	// measurement. It now stamps the HEAD it actually read.
+	t.Logf("gates verified DARK at %s: no sec flags (a), no crypto/hkdf in internal/server|agent (b)",
+		p3105ObservedHead(t, root))
 }
+
+// ---------------------------------------------------------------------------
+// B1/B2 — a registered posture flag must be INSTALLED, not merely parsed
+// ---------------------------------------------------------------------------
+
+// p3105ObservedHead returns the short HEAD of the tree under test, or a marker
+// when it is not a checkout. Kept beside the cells that stamp it so no cell has
+// to inline a commit id: a constant is a citation and drifts silently (B2).
+func p3105ObservedHead(t *testing.T, root string) string {
+	t.Helper()
+	out, err := exec.Command("git", "-C", root, "rev-parse", "--short", "HEAD").Output()
+	if err != nil {
+		return "HEAD-unreadable"
+	}
+	if h := strings.TrimSpace(string(out)); h != "" {
+		return h
+	}
+	return "HEAD-unreadable"
+}
+
+// p3105PostureFlags is the census of posture flags this milestone ships, with
+// the setter each one MUST be installed by. The pairing is the whole point.
+//
+// WHY THIS CELL EXISTS (P31-58, defect B1)
+//
+// Every gate in this file asserted the flag's TEXTUAL PRESENCE, and a
+// registered-but-inert flag satisfies that perfectly. At 6ac2a9d that is exactly
+// what the tree held: `--agent-sec` was registered in cmd/probe-server/main.go:60,
+// read from PROBE_AGENT_SEC at :162, and never handed to the server — so
+// `--agent-sec=dual` on the command line negotiated nothing, the agent's
+// sec_hello went unanswered, the session fell back to plaintext, and the operator
+// row read sec_state=plaintext, payload_seal=v0 under a flag that says dual. An
+// operator running that flag believed they were sealed. B1 survived two units
+// because "is the flag registered" and "is the posture installed" are different
+// questions and only the first was asked.
+//
+// The check is TEXTUAL on purpose — this package cannot import cmd/* — so it
+// looks for the setter CALL (`srv.SetAgentSec(`), which is the form both
+// entrypoints use. That is a weaker statement than "the call is reached on every
+// boot", and the A4 contrast below records how the omission was caught anyway:
+// the neighbouring L1 posture calls its setter in the same block, so the absence
+// of the sibling call is visible in the diff. The behavioural half — that RUN B
+// reports sec_state=sealed and payload_seal=v1 — is P31-57 §3's driver, not this
+// cell's job. This cell's job is to make the class of defect fail fast.
+var p3105PostureFlags = []struct {
+	Flag    string
+	Setter  string
+	Owner   string
+	Default string // the registration's default, asserted so a silent arming fails
+}{
+	{"agent-sec", "SetAgentSec", "P31-10", `""`},
+	{"uplink-sec", "SetUplinkSec", "P31-12", `""`},
+	{"route-verify", "SetRouteVerify", "P31-23", `""`},
+	{"payload-seal", "SetPayloadSeal", "P31-56", "server.DefaultPayloadSeal"},
+}
+
+// p3105Entrypoints are the files that construct a Server and serve it. Both must
+// offer a posture for it to be reachable from the shipped binaries; one without
+// the other is a fleet that silently cannot seal.
+func p3105Entrypoints() []string {
+	return []string{
+		filepath.Join("cmd", "probe-server", "main.go"),
+		filepath.Join("cmd", "probe", "serve.go"),
+	}
+}
+
+// TestP3105_GATE_PostureFlagIsInstalled fails when a posture flag is registered
+// in an entrypoint that contains no corresponding setter call. It is the gate
+// that would have caught B1 the day it landed.
+func TestP3105_GATE_PostureFlagIsInstalled(t *testing.T) {
+	root := p3105RepoRoot(t)
+	head := p3105ObservedHead(t, root)
+	t.Logf("census at %s (observed HEAD, not a recorded constant — B2)", head)
+
+	for _, rel := range p3105Entrypoints() {
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v — an entrypoint this census requires is missing", rel, err)
+		}
+		body := string(b)
+
+		for _, pf := range p3105PostureFlags {
+			// Registration: `flag.String("x"` or `fs.String("x"`.
+			registered := strings.Contains(body, `flag.String("`+pf.Flag+`"`) ||
+				strings.Contains(body, `fs.String("`+pf.Flag+`"`)
+			if !registered {
+				// Absence is legal — a posture may be scoped to one entrypoint —
+				// but it must be ABSENT CONSISTENTLY: if one entrypoint registers
+				// it, this one has to as well, or that binary silently cannot
+				// reach the posture. Same rule (a4) applies to --uplink-sec.
+				continue
+			}
+			// B1's shape: registered, and the setter that installs it is never
+			// called in this file. A flag the operator can type and the server
+			// never reads is worse than no flag: it reports a posture it did not
+			// install.
+			if !strings.Contains(body, "."+pf.Setter+"(") {
+				t.Fatalf("B1 SHAPE: %s registers --%s (%s) but never calls .%s( — the posture is "+
+					"parsed and then dropped, so the flag says one thing and the wire does another. "+
+					"Call the setter beside the neighbouring posture block and fail loud on error",
+					rel, pf.Flag, pf.Owner, pf.Setter)
+			}
+			// A bool cannot express a posture rung, and a default that is a
+			// posture ARMS the mechanism — asserted here so the pairing cell is
+			// also the arming cell (the (a3)/(a4) rule, generalised).
+			if strings.Contains(body, `flag.Bool("`+pf.Flag+`"`) || strings.Contains(body, `fs.Bool("`+pf.Flag+`"`) {
+				t.Fatalf("%s registers --%s as a BOOL — a posture flag cannot express its rungs", rel, pf.Flag)
+			}
+			defaulted := strings.Contains(body, `"`+pf.Flag+`", `+pf.Default)
+			if !defaulted {
+				t.Fatalf("%s registers --%s without the expected default %s (%s ships it) — "+
+					"a registration whose default drifted arms or disarms the mechanism silently",
+					rel, pf.Flag, pf.Default, pf.Owner)
+			}
+			t.Logf("%s: --%s registered (default %s) AND installed via .%s( — %s paired",
+				rel, pf.Flag, pf.Default, pf.Setter, pf.Owner)
+		}
+	}
+
+	// The reverse direction: a sec-posture-looking registration this table does
+	// not know about is a flag nobody has paired, which is how B1 would return
+	// under a new name. The census is by REGISTRATION SHAPE, so prose and
+	// comments cannot trip it — the reason (a) skips test files.
+	known := map[string]bool{}
+	for _, pf := range p3105PostureFlags {
+		known[pf.Flag] = true
+	}
+	var unpaired []string
+	for _, dir := range []string{"cmd"} {
+		_ = filepath.Walk(filepath.Join(root, dir), func(p string, info os.FileInfo, err error) error {
+			if err != nil || info.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+				return nil
+			}
+			b, rerr := os.ReadFile(p)
+			if rerr != nil {
+				return nil
+			}
+			for _, ln := range strings.Split(string(b), "\n") {
+				trimmed := strings.TrimSpace(ln)
+				if !strings.Contains(trimmed, `flag.String("`) && !strings.Contains(trimmed, `fs.String("`) {
+					continue
+				}
+				// Extract the NAME first and match the needles against the name
+				// only. Matching them against the whole line read the HELP TEXT
+				// too: `upstream-ca` tripped "verify" from a TLS-verification
+				// sentence in its own help string, which is a census failing on
+				// its documentation — the exact defect mode (a)'s comment warns
+				// about, one layer down.
+				name := trimmed[strings.Index(trimmed, `String("`)+len(`String("`):]
+				if i := strings.Index(name, `"`); i > 0 {
+					name = name[:i]
+				}
+				if name == "" || known[name] {
+					continue
+				}
+				for _, needle := range []string{"-sec", "seal", "verify"} {
+					if !strings.Contains(name, needle) {
+						continue
+					}
+					rel, _ := filepath.Rel(root, p)
+					unpaired = append(unpaired, rel+":"+name)
+					break
+				}
+			}
+			return nil
+		})
+	}
+	if len(unpaired) > 0 {
+		t.Fatalf("posture-shaped flag(s) registered with no setter pairing in p3105PostureFlags: %v — "+
+			"add the flag and its setter here so the flag cannot ship inert (the B1 failure mode)", unpaired)
+	}
+}
+

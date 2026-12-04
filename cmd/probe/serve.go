@@ -51,6 +51,16 @@ func runServe(args []string) {
 	// weaker rung; an unknown value is a boot error, never a fallback.
 	uplinkSec := fs.String("uplink-sec", "", "L1 (server-to-server) sealing posture: allow-plaintext (default) | require. allow-plaintext = dial exactly as v1.20.5 (no X-PROBE-Sec marker, no handshake frame) and still ANSWER a peer that offers sec-2; require = advertise sec-2 and fail closed when the peer does not answer, refusing PEER_SEC_REQUIRED rather than proceeding plaintext (default: PROBE_UPLINK_SEC env, else allow-plaintext)")
 	routeVerify := fs.String("route-verify", "", "relay route-claim verification posture: off (default) | warn | enforce. off = record the claim, compare nothing; warn = compare, record the named code, still admit; enforce = refuse a mismatching channel with AGENT_ROUTE_ID_MISMATCH (default: PROBE_ROUTE_VERIFY env, else off)")
+	// P31-58: this subcommand serves the same Server as probe-server, so it owns
+	// the same two posture flags. Before this unit the setters had NO caller in
+	// either entrypoint, which is why `--agent-sec=dual` on the shipped binary
+	// negotiated nothing and the operator row read payload_seal=v0 under a flag
+	// that said dual. Registering here (rather than passing a literal to the
+	// setters) keeps the two entrypoints on ONE vocabulary, the rule the
+	// --uplink-sec and --route-verify registrations above already follow.
+	agentSec := fs.String("agent-sec", "", "sealed L2 agent handshake posture: off (default) | dual. off = no handshake is offered or read, byte-identical to the pre-P31-10 path; dual = negotiate when the peer offers sec_hello, fall back to today's plaintext path when it does not (default: PROBE_AGENT_SEC env, else off)")
+	// Default is the design's DefaultPayloadSeal, named rather than inlined.
+	payloadSeal := fs.String("payload-seal", server.DefaultPayloadSeal, "L3 payload-seal FLOOR posture: off | dual (default) | require. Never selects a cipher — the cipher follows whether a sealed session record exists. off = enforce no floor; dual = a peer that offers v1 gets v1 and one that offers nothing is admitted as v0 with the row saying so; require = a peer that does not reach v1 is REFUSED before registration with a named code (default: dual)")
 	advertisedAddr := fs.String("advertised-addr", "", "address peers should dial for this server, pushed in peer_hello (default: PROBE_ADVERTISED_ADDR env, else host name + listen port)")
 	// P21-07: the installed relay allowlist. Omitted = allow all; given but
 	// empty = deny all; given with entries = admit exactly those ids/fps.
@@ -59,6 +69,14 @@ func runServe(args []string) {
 	vtAPIKey := fs.String("vt-api-key", "", "VirusTotal API key for auto-scan after build and manual scan API (default: PROBE_VT_API_KEY env)")
 	showVersion := fs.Bool("version", false, "Print version and exit")
 	fs.Parse(args)
+
+	// P31-58: --payload-seal carries a NON-EMPTY default (dual, the design's
+	// DefaultPayloadSeal), so the empty-string fallback the other flags use
+	// cannot tell "operator typed nothing" from "operator typed dual". Visit is
+	// the only honest read, and it must happen HERE — before the env fallbacks
+	// below consult it.
+	payloadSealSet := false
+	fs.Visit(func(f *flag.Flag) { if f.Name == "payload-seal" { payloadSealSet = true } })
 
 	if *showVersion {
 		fmt.Printf("PROBE Server %s\n", appVersion)
@@ -137,6 +155,17 @@ func runServe(args []string) {
 	if *uplinkSec == "" {
 		*uplinkSec = os.Getenv("PROBE_UPLINK_SEC")
 	}
+	if *agentSec == "" {
+		*agentSec = os.Getenv("PROBE_AGENT_SEC")
+	}
+	// P31-58: --payload-seal defaults to a NON-EMPTY posture (dual), so the
+	// empty-string fallback the flags above use cannot distinguish "unset" from
+	// "set to dual". Visit is the honest read, same as probe-server.
+	if !payloadSealSet {
+		if env := os.Getenv("PROBE_PAYLOAD_SEAL"); env != "" {
+			*payloadSeal = env
+		}
+	}
 	if *advertisedAddr == "" {
 		*advertisedAddr = os.Getenv("PROBE_ADVERTISED_ADDR")
 	}
@@ -208,6 +237,19 @@ func runServe(args []string) {
 	// an unknown posture is a boot error, not a silent fallback to plaintext.
 	if err := srv.SetUplinkSec(*uplinkSec); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	// P31-58 B1: same two calls, same order, same fail-loud policy as
+	// cmd/probe-server. A parsed-but-uninstalled posture is a silent downgrade:
+	// the flag says dual, the wire stays plaintext, and the operator row is the
+	// only place the truth appears. Installing it here is what makes L3 reachable
+	// from this binary at all.
+	if err := srv.SetAgentSec(*agentSec); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n\n", err)
+		os.Exit(1)
+	}
+	if err := srv.SetPayloadSeal(*payloadSeal); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n\n", err)
 		os.Exit(1)
 	}
 	srv.SetUplinkRelayStatus(*relayStatus)
