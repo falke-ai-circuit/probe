@@ -275,6 +275,35 @@ func (s *Server) dropL3Session(agentID string) bool {
 	return true
 }
 
+// dropL3SessionOwnedBy is dropL3Session under the P28-14 ownership rule: it
+// forgets agentID's record only when that record's NEGOTIATING TRANSPORT is
+// `owner`.
+//
+// The transport is the record's own identity token — P31-71 recorded it at
+// install time for exactly this kind of question ("is this record backed by the
+// arrival asking about it?") — so a teardown can tell its OWN keys from a live
+// replacement's without inventing a second map or a second lock.
+//
+// P31-78 needed this because a channel that completed an exchange and never
+// registered has no conns entry to be "owned" by: the P28-14 test used at the
+// conns/connWriteMu maps cannot answer for it. Testing and deleting in ONE
+// critical section is the property the conns-side `owned` capture gets from
+// s.mu, and a check-then-drop a few lines apart would be a window in which a
+// replacement installs a record this teardown then deletes.
+func (s *Server) dropL3SessionOwnedBy(agentID string, owner Conn) bool {
+	if s.sec == nil || agentID == "" || owner == nil {
+		return false
+	}
+	s.sec.mu.Lock()
+	defer s.sec.mu.Unlock()
+	rec, ok := s.sec.l3[agentID]
+	if !ok || rec.transport == nil || rec.transport != owner {
+		return false
+	}
+	delete(s.sec.l3, agentID)
+	return true
+}
+
 // AgentPayloadSeal reports what THIS agent's payloads are sealed with, in the
 // closed vocabulary. It mirrors AgentSecState's liveness rule exactly: a record
 // whose transport is gone is not a live posture, so a stale entry never

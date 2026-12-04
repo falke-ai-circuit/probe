@@ -795,6 +795,54 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					// A frame that did not authenticate is not a frame.
 					log.Printf("[server] relay %s channel %d: L3 frame did not authenticate — dropped, never parsed (%v)",
 						session.relayID, chanID, derr)
+					// P31-78 (fix 3, P31-77's Q5) — AN UNOPENABLE REGISTRATION
+					// LOSES THE CHANNEL, AND THE RECORD WITH IT.
+					//
+					// This is the third door into the lockout, and the only one
+					// that emits nothing at all. A registration sealed under the
+					// right keys but a DIFFERENT AAD never opens; with no name to
+					// compare, the binding arm cannot fire, so no refusal is
+					// written and — before this unit — the record the exchange
+					// installed stayed behind. Measured at d903ab8 (identically
+					// at 47689cc): framesOnChan=0, codes=[], record installed,
+					// and every later handshake for that name on this link was
+					// answered RELAY_CHANNEL_ALREADY_SEALED for the process life.
+					// A peer did not even need the name split; garbage after a
+					// valid exchange was enough.
+					//
+					// DECISION: DROP, and release the channel with it. The keys
+					// are NOT deliberately kept. A record whose only possible
+					// consumer is a registration frame that cannot be read is not
+					// a session — it is a reservation on the name, and the name
+					// outlives the reservation.
+					//
+					// WHY THE INJECTION OBJECTION DOES NOT MOVE THIS. A frame
+					// that fails to open at this site could in principle be
+					// forged by the relay rather than sent by the peer, and
+					// dropping the record would then cost an honest peer its
+					// handshake. The relay holds that power already and without
+					// any forgery: it can send channel_close (see the teardown
+					// site above, which now drops the same record), it can stop
+					// forwarding, it can open a second channel under the same
+					// name. What the relay cannot do is escape the seq ledger —
+					// the ledger is not committed by a frame that fails to open
+					// (decryptAgentPayloadL3 checks WITHOUT committing), so a
+					// forged frame burns nothing and the honest registration at
+					// seq 1 still opens on a channel whose record survives. The
+					// cost of the alternative is unbounded (one name, one link,
+					// for the life of the process, per forged frame); the cost
+					// of this one is one re-handshake.
+					//
+					// NOTHING DIAGNOSTIC GOES TO THE PEER: P31-61's rule for an
+					// unauthenticated frame, and the peer that receives a refusal
+					// for a frame it did not send learns nothing useful.
+					if filed := vc.composedID(); vc.agentID == "" && filed != "" {
+						if s.dropL3SessionOwnedBy(filed, vc) {
+							s.dropSealedSession(filed)
+							log.Printf("[server] relay %s channel %d: unopenable pre-registration frame — dropped the record it can never admit (%q)", session.relayID, chanID, filed)
+						}
+						s.releaseRefusedRelayChannel(session, chanID)
+					}
 					continue
 				case relayedOpenNoKey:
 					// No key here at all: a channel this server cannot read and
@@ -987,7 +1035,16 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					// behind here would lock the proven name out of this link
 					// permanently. "Refused" must mean no keys, not orphaned keys.
 					if proven := vc.boundName(); proven != "" && proven != info.Name {
-						filed := relayedL3ID(session.relayID, proven)
+						// P31-78 (fix 4) — ONE DERIVATION. This used to compose
+						// relayedL3ID(session.relayID, proven) a THIRD time, a
+						// second spelling of the key the exchange already
+						// installed. vc.composedID() IS that key: relay_sec.go
+						// runRelayedHandshake writes secComposed and secBound in
+						// one critical section, so a non-empty proven name
+						// implies a non-empty composed id. Composing it again
+						// here was the duplicate-question class this unit exists
+						// to end, reintroduced in miniature.
+						filed := vc.composedID()
 						s.dropL3Session(filed)
 						s.dropSealedSession(filed)
 						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
@@ -1026,6 +1083,20 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					if filed := vc.composedID(); filed != "" && filed != agentID {
 						log.Printf("[server] relay %s channel %d: BINDING INVARIANT BROKEN — record filed under %q but this admission composes %q",
 							session.relayID, chanID, filed, agentID)
+						// P31-78 (fix 1) — DROP BEFORE REFUSING, exactly as the
+						// binding arm does 35 lines above. This arm is the
+						// BACKSTOP: it only fires when the front comparison was
+						// disarmed or a future edit reintroduced a second
+						// derivation, and its own failure mode used to be the
+						// defect it backstops — a refusal that left the record
+						// installed, so the proven name was locked out of this
+						// link with RELAY_CHANNEL_ALREADY_SEALED for the life of
+						// the process. Measured: P31-77's mutant M3 (front arm
+						// off, assertion retained) left record(X)=true and the
+						// lockout. A safety net whose failure mode is the hole it
+						// covers is not a net; "refused" must mean no keys.
+						s.dropL3Session(filed)
+						s.dropSealedSession(filed)
 						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 							Code:    RefusalAgentSecPinMismatch,
 							AgentID: filed,
@@ -1373,6 +1444,37 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 		if vc != nil {
 			vc.abort()
 		}
+		// P31-78 (fix 2, P31-77's Q2) — A CHANNEL THAT NEGOTIATED AND NEVER
+		// REGISTERED STILL OWNS KEYS.
+		//
+		// The L3 drop used to live inside `vc.agentID != ""` below, and this is the
+		// one teardown case that gate does not cover: a channel that completed the
+		// sealed exchange has a composed id (`relay/<link>/<name>`, the record key)
+		// but no agentID, because agentID is written by REGISTRATION. So the close
+		// deleted the channel map entry, aborted the exchange, and left the record
+		// installed — and recordRelayedL3Session refuses a collision for the life of
+		// the process, so the proven name was then answered
+		// RELAY_CHANNEL_ALREADY_SEALED on every reconnect to this link, forever.
+		// Measured at d903ab8 (and identically at 47689cc): recordGone=false,
+		// reconnect refused. A peer locks a name out of a link by simply closing its
+		// channel after the exchange.
+		//
+		// P28-14 DISCIPLINE IS KEPT, WITH THE RECORD'S OWN TOKEN. There is no conns
+		// entry to be "owned" here — nothing registered — so the ownership question
+		// is asked of the record itself: dropL3SessionOwnedBy compares the record's
+		// negotiating transport (P31-71's field) against THIS virtualConn, under the
+		// ledger's mutex, in one critical section. A live replacement's record is
+		// left alone. The sealed label is dropped only when the L3 drop proved the
+		// record was ours, because the two are installed by the same handshake and
+		// an unowned drop here would strip a live channel's label.
+		if vc != nil && vc.agentID == "" {
+			if filed := vc.composedID(); filed != "" {
+				if s.dropL3SessionOwnedBy(filed, vc) {
+					s.dropSealedSession(filed)
+					log.Printf("[server] relay %s: channel %d closed before registration — dropped its composed record %q", session.relayID, ctrl.ChannelID, filed)
+				}
+			}
+		}
 		if vc != nil && vc.agentID != "" {
 			// P28-14: drop only the entries this virtual connection owns. A
 			// live direct socket — or a newer relay session displaced into the
@@ -1420,8 +1522,20 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 			// the split those were two different strings, so the record survived
 			// channel close (P31-75 R2d) and the proof name was then refused
 			// RELAY_CHANNEL_ALREADY_SEALED on every reconnect for the life of
-			// the process. A channel that completed an exchange therefore drops
-			// its composed key, which is the filed spelling by construction.
+			// the process.
+			//
+			// P31-78 — SCOPED, because the previous sentence ("a channel that
+			// completed an exchange therefore drops its composed key") was FALSE
+			// as written at d903ab8 and cost two prior reads their PASS: this
+			// block is inside the agentID gate (a REGISTERED channel, i.e. one
+			// that ADMITTED), and a channel that negotiated without registering
+			// skipped it entirely. The unregistered case is closed by the two
+			// sites above (channel_close, and the unopenable-registration drop),
+			// and the link-loss case by cleanupRelaySession — each gated on the
+			// RECORD's own ownership token (dropL3SessionOwnedBy). The sentence
+			// is therefore now true by construction and scoped to what this
+			// block actually covers:
+			// A CHANNEL THAT ADMITTED DROPS ITS COMPOSED KEY HERE.
 			//
 			// THE INVARIANT IS ASSERTED, NOT ASSUMED: on a negotiated channel
 			// the filed key and the admitted id are one string (the registration
@@ -1556,8 +1670,22 @@ func (s *Server) cleanupRelaySession(session *relaySession) {
 		// has no agentID, so it never reaches `sweep` — but its goroutine and the
 		// keys it holds must still die with the link. abort() is idempotent and
 		// takes only the channel's own lock.
+		//
+		// P31-78 (fix 2's twin): `sweep` is the agentID-gated list, and a channel
+		// that completed an exchange and never registered is not in it. Its
+		// composed record would outlive the link exactly as it outlived a
+		// channel_close before this unit — and the relay id is client-supplied,
+		// so the same link can come back and be refused its own name by a record
+		// nothing serves. The record is dropped here, under the record's own
+		// ownership token, because no conns entry exists to license it.
 		if vc != nil {
 			vc.abort()
+			if vc.agentID == "" {
+				if filed := vc.composedID(); filed != "" && s.dropL3SessionOwnedBy(filed, vc) {
+					s.dropSealedSession(filed)
+					log.Printf("[server] relay %s: link lost with channel %d unregistered — dropped its composed record %q", session.relayID, chanID, filed)
+				}
+			}
 		}
 		if vc.agentID != "" {
 			sweep = append(sweep, vc)
