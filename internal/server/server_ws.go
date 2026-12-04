@@ -454,9 +454,9 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// admitting it and logging the fact is how a posture becomes a suggestion.
 	// The refusal is named and closes the socket, and no registry row is
 	// created, so "refused" and "admitted at v0" cannot look the same.
-	if ferr := s.payloadSealFloorRefusal(agentID); ferr != nil {
-		log.Printf("[agent-sec] payload seal REFUSED: %s offered v0 under posture %s",
-			agentID, s.PayloadSealPosture())
+	if ferr := s.payloadSealFloorRefusal(agentID, conn); ferr != nil {
+		log.Printf("[agent-sec] payload seal REFUSED: %s under posture %s — %v",
+			agentID, s.PayloadSealPosture(), ferr)
 		writeForwardRefusal(conn, nil, RefusalAgentSecPinMismatch, ferr)
 		conn.Close()
 		return

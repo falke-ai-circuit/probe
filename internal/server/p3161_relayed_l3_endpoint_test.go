@@ -41,7 +41,7 @@ func TestP3161_RelayedEndpointDispatchAsksL3First(t *testing.T) {
 	srv := NewServer("", "test-token", t.TempDir()+"/registry.json")
 	srv.SetE2E("test-token", true)
 	keys := p3156Keys(t)
-	srv.recordL3Session(principal, keys, chanID, "")
+	srv.recordL3Session(principal, keys, chanID, "", nil)
 
 	// (1) THE AGENT'S OWN FRAME OPENS. Sealed exactly as internal/agent does:
 	// k_c2s, origin=agent, the channel the AAD binds.
@@ -128,7 +128,7 @@ func TestP3161_RelayedEndpointRecordUnderEitherChannelName(t *testing.T) {
 	srv := NewServer("", "test-token", t.TempDir()+"/registry.json")
 	srv.SetE2E("test-token", true)
 	keys := p3156Keys(t)
-	srv.recordL3Session(composed, keys, chanID, "")
+	srv.recordL3Session(composed, keys, chanID, "", nil)
 
 	sealed, err := session.SealL3(keys.AgentKey(), composed, chanID, 1,
 		session.DirC2S, session.L3OriginAgent, p3161AgentInfo("p3161-victim"))

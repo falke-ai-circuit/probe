@@ -84,12 +84,18 @@ func (c *p3156Conn) writeCount() int {
 }
 
 // p3156Server builds a server with an L3 record installed for agentID.
+//
+// P31-71: the record is installed WITH the conn that owns it — the liveness
+// half of the floor now asks whether the asking transport is the one that
+// negotiated the record, so a fixture that installs keys "somewhere" no longer
+// models a live peer. The conn returned here is the transport the floor must be
+// asked with.
 func p3156Server(t *testing.T, agentID string) (*Server, *p3156Conn, *session.L3RoleKeys) {
 	t.Helper()
 	srv := NewServer("", "test-token", t.TempDir()+"/registry.json")
 	keys := p3156Keys(t)
-	srv.recordL3Session(agentID, keys, 0, "")
 	conn := &p3156Conn{}
+	srv.recordL3Session(agentID, keys, 0, "", conn)
 	srv.mu.Lock()
 	srv.conns[agentID] = conn
 	srv.mu.Unlock()
@@ -213,8 +219,9 @@ func TestP3156_A3_ReplayFailsLinkAndWritesNothingToPeer(t *testing.T) {
 func TestP3156_A4_RequireRefusesSilentDowngrade(t *testing.T) {
 	const agentID = "agent-v0"
 	bare := NewServer("", "test-token", t.TempDir()+"/registry.json")
+	bareConn := &p3156Conn{}
 	bare.mu.Lock()
-	bare.conns[agentID] = &p3156Conn{}
+	bare.conns[agentID] = bareConn
 	bare.mu.Unlock()
 
 	// dual (the default): a v0 peer is admitted — nil refusal — and the row
@@ -226,7 +233,7 @@ func TestP3156_A4_RequireRefusesSilentDowngrade(t *testing.T) {
 	if err := bare.SetPayloadSeal("dual"); err != nil {
 		t.Fatalf("set dual: %v", err)
 	}
-	if ferr := bare.payloadSealFloorRefusal(agentID); ferr != nil {
+	if ferr := bare.payloadSealFloorRefusal(agentID, bareConn); ferr != nil {
 		t.Fatalf("dual refused a v0 peer: %v", ferr)
 	}
 	if got := bare.AgentPayloadSeal(agentID); got != PayloadSealNone {
@@ -244,7 +251,7 @@ func TestP3156_A4_RequireRefusesSilentDowngrade(t *testing.T) {
 	if err := bare.SetPayloadSeal("require"); err != nil {
 		t.Fatalf("set require: %v", err)
 	}
-	ferr := bare.payloadSealFloorRefusal(agentID)
+	ferr := bare.payloadSealFloorRefusal(agentID, bareConn)
 	if ferr == nil {
 		t.Fatal("require admitted a v0 peer — the downgrade was not refused")
 	}
@@ -252,11 +259,11 @@ func TestP3156_A4_RequireRefusesSilentDowngrade(t *testing.T) {
 
 	// A v1 peer passes the same gate, so the refusal is about the posture and
 	// not about the peer id.
-	srv, _, _ := p3156Server(t, agentID)
+	srv, v1Conn, _ := p3156Server(t, agentID)
 	if err := srv.SetPayloadSeal("require"); err != nil {
 		t.Fatalf("set require on v1 server: %v", err)
 	}
-	if ferr := srv.payloadSealFloorRefusal(agentID); ferr != nil {
+	if ferr := srv.payloadSealFloorRefusal(agentID, v1Conn); ferr != nil {
 		t.Fatalf("require refused a v1 peer: %v", ferr)
 	}
 	if got := srv.AgentPayloadSeal(agentID); got != PayloadSealV1 {

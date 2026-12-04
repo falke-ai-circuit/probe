@@ -352,7 +352,7 @@ func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFr
 	return s.negotiateSealedHandshakeOver(directSecIO{conn: conn}, hello, envelopeAgent, secHandshakeRecords{
 		sealedKey: hello.AgentID,
 		recordL3: func(h secHelloFrame, keys *session.L3RoleKeys) error {
-			s.recordL3Session(h.AgentID, keys, 0, "")
+			s.recordL3Session(h.AgentID, keys, 0, "", conn)
 			return nil
 		},
 	})

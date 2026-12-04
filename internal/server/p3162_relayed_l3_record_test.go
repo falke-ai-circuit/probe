@@ -66,7 +66,7 @@ func TestP3162_RecordCarriesBothIds(t *testing.T) {
 
 	srv := NewServer("", "test-token", t.TempDir()+"/registry.json")
 	keys := p3156Keys(t)
-	srv.recordL3Session(composed, keys, 0, bare)
+	srv.recordL3Session(composed, keys, 0, bare, nil)
 
 	rec := srv.l3Session(composed)
 	if rec == nil {
@@ -148,7 +148,7 @@ func TestP3162_RecordKeyedByComposedIdAtHandshake(t *testing.T) {
 	hello := p3162Hello(bare)
 
 	// (a) link A: the record lands under the composed id, before registration.
-	composedA, err := srv.recordRelayedL3Session("p3162-link-a", hello, p3156Keys(t))
+	composedA, err := srv.recordRelayedL3Session("p3162-link-a", hello, p3156Keys(t), nil)
 	if err != nil {
 		t.Fatalf("record link A: %v", err)
 	}
@@ -180,7 +180,7 @@ func TestP3162_RecordKeyedByComposedIdAtHandshake(t *testing.T) {
 
 	// (b) link B, same bare name, different keys: a SECOND principal.
 	keysB := p3156Keys(t)
-	composedB, err := srv.recordRelayedL3Session("p3162-link-b", hello, keysB)
+	composedB, err := srv.recordRelayedL3Session("p3162-link-b", hello, keysB, nil)
 	if err != nil {
 		t.Fatalf("record link B: %v — two links carrying one name are two principals and must not collide", err)
 	}
@@ -203,7 +203,7 @@ func TestP3162_RecordKeyedByComposedIdAtHandshake(t *testing.T) {
 	// (c) a SECOND channel on link A claiming the same name is refused by code,
 	// and link A's live record keeps its keys and its ledger.
 	secondKeys := p3156Keys(t)
-	_, cerr := srv.recordRelayedL3Session("p3162-link-a", hello, secondKeys)
+	_, cerr := srv.recordRelayedL3Session("p3162-link-a", hello, secondKeys, nil)
 	if cerr == nil {
 		t.Fatal("a second channel claiming an already-recorded composed id was installed — it would reset the first channel's keys and ledger under a live session")
 	}
@@ -261,7 +261,7 @@ func TestP3162_RelayedAADChannelIsZero(t *testing.T) {
 
 	// (1) THE DESIGN: the record carries 0, so the agent's frame opens.
 	good := NewServer("", "test-token", t.TempDir()+"/registry.json")
-	goodId, gerr := good.recordRelayedL3Session(link, p3162Hello(bare), keys)
+	goodId, gerr := good.recordRelayedL3Session(link, p3162Hello(bare), keys, nil)
 	if gerr != nil {
 		t.Fatalf("record through the relayed writer: %v", gerr)
 	}
@@ -276,7 +276,7 @@ func TestP3162_RelayedAADChannelIsZero(t *testing.T) {
 	// channel number refuses that very frame. If this half ever passes, the
 	// written channel id is coming from the wire and the binding is advisory.
 	bad := NewServer("", "test-token", t.TempDir()+"/registry.json")
-	bad.recordL3Session(composed, keys, chanNo, bare)
+	bad.recordL3Session(composed, keys, chanNo, bare, nil)
 	if _, _, derr := bad.decryptAgentPayloadL3(composed, agentFrame); derr == nil {
 		t.Fatalf("a record with channelID=%d opened the agent's channelID=0 frame — the relayed AAD's channel field is being taken from the channel instead of fixed at 0 (M6)", chanNo)
 	} else if isL3LinkFault(derr) {

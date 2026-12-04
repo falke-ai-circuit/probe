@@ -105,16 +105,36 @@ func (s *Server) payloadSealRequiresV1() bool {
 // that did not reach v1 is refused BEFORE it is registered. It returns nil when
 // the peer may proceed.
 //
-// The two causes are deliberately distinct in the REASON (an operator needs to
-// know whether the peer offered nothing or offered and failed) but share one
-// wire code, which is the existing E6 vocabulary — the peer does not get to
-// learn which of its problems was the blocking one.
-func (s *Server) payloadSealFloorRefusal(agentID string) error {
+// transport is the connection this arrival is being admitted on. P31-71: the
+// floor asks whether the id has a LIVE payload session, not whether a record
+// exists — the two questions differ whenever a record outlives its
+// channel (P31-68 B4b), and a presence-only gate lets such a record admit a
+// peer that holds nothing. l3SessionLiveFor is the one predicate both call
+// sites read; this function only decides which refusal to build.
+//
+// The three causes are deliberately distinct in the REASON (an operator needs
+// to know whether the peer offered nothing, offered and failed, or was shadowed
+// by a record no transport serves) but share one wire code, which is the
+// existing E6 vocabulary — the peer does not get to learn which of its problems
+// was the blocking one.
+func (s *Server) payloadSealFloorRefusal(agentID string, transport Conn) error {
 	if !s.payloadSealRequiresV1() {
 		return nil
 	}
-	if rec := s.l3Session(agentID); rec != nil {
+	if s.l3SessionLiveFor(agentID, transport) != nil {
 		return nil
+	}
+	// A record that exists but is not backed by this arrival's transport is the
+	// stale-record arm. It is a DIFFERENT operator fact from "never
+	// negotiated": one is an attack shape, the other is a teardown that leaked
+	// (or B4b's missing dropL3), and the log has to be able to tell them apart.
+	if rec := s.l3Session(agentID); rec != nil {
+		return &ForwardRefusalError{
+			Code:    RefusalAgentSecPinMismatch,
+			AgentID: agentID,
+			Reason: fmt.Sprintf("payload seal posture is %s: agent %s HOLDS a STALE L3 record — a session exists for this id but no live transport backs it (the record's negotiating connection is gone; it is not this arrival), so admitting this peer would seal its payloads with the shared operator token — refused before registration",
+				PayloadSealRequire, agentID),
+		}
 	}
 	return &ForwardRefusalError{
 		Code:    RefusalAgentSecPinMismatch,

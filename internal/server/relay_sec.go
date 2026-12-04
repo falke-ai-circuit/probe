@@ -83,12 +83,12 @@ func relayedL3ID(relayID, bareName string) string {
 // adversary chooses, not a binding. What binds the frame is the KEY: one
 // channel runs one handshake, so channel A's frames cannot open under channel
 // B's record, and the exactly-next ledger covers replay inside a channel.
-func (s *Server) recordRelayedL3Session(relayID string, hello secHelloFrame, keys *session.L3RoleKeys) (string, error) {
+func (s *Server) recordRelayedL3Session(relayID string, hello secHelloFrame, keys *session.L3RoleKeys, transport Conn) (string, error) {
 	if relayID == "" || hello.AgentID == "" || keys == nil {
 		return "", fmt.Errorf("relayed L3 record for link %q agent %q: incomplete handshake facts", relayID, hello.AgentID)
 	}
 	composed := relayedL3ID(relayID, hello.AgentID)
-	if !s.recordL3SessionIfAbsent(composed, keys, 0, hello.AgentID) {
+	if !s.recordL3SessionIfAbsent(composed, keys, 0, hello.AgentID, transport) {
 		return composed, &ForwardRefusalError{
 			Code:    RefusalRelayChannelAlreadySealed,
 			AgentID: composed,
@@ -450,7 +450,7 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 	recs := secHandshakeRecords{
 		sealedKey: composed,
 		recordL3: func(hf secHelloFrame, keys *session.L3RoleKeys) error {
-			_, err := s.recordRelayedL3Session(sess.relayID, hf, keys)
+			_, err := s.recordRelayedL3Session(sess.relayID, hf, keys, vc)
 			return err
 		},
 		dropL3: func() { s.dropL3Session(composed) },

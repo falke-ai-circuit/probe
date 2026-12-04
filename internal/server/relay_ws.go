@@ -956,9 +956,15 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					// so asking with it would refuse every relayed peer; the channel
 					// principal relay/<link>/ch<n> is a key no handshake ever writes,
 					// so asking with it would bind nothing.
-					if ferr := s.payloadSealFloorRefusal(agentID); ferr != nil {
-						log.Printf("[agent-sec] payload seal REFUSED: relayed agent %s offered v0 under posture %s (link %s channel %d)",
-							agentID, s.PayloadSealPosture(), session.relayID, chanID)
+					// P31-71: the transport asking is the CHANNEL (vc), the same
+					// handle the handshake recorded on the record — so the floor
+					// asks presence AND liveness with the one predicate both
+					// admission paths read. Passing anything else here (the
+					// composed id, the bare name, the session) would answer a
+					// different question and refuse the peer that just negotiated.
+					if ferr := s.payloadSealFloorRefusal(agentID, vc); ferr != nil {
+						log.Printf("[agent-sec] payload seal REFUSED: relayed agent %s under posture %s (link %s channel %d) — %v",
+							agentID, s.PayloadSealPosture(), session.relayID, chanID, ferr)
 						s.refuseRelayChannel(session, chanID, ferr)
 						continue
 					}

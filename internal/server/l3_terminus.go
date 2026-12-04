@@ -101,12 +101,34 @@ type sealedL3Session struct {
 	// direction. outSeq is the last seq handed out; frames start at 1.
 	outMu  sync.Mutex
 	outSeq uint64
+	// transport is the ONE thing that makes this record MORE than a map entry:
+	// the connection that negotiated it. P31-71 — the floor asks whether an id
+	// has a LIVE payload session, and "present in s.sec.l3" answers a different
+	// question. The two admission paths ask it with the transport they are about
+	// to admit, and a record installed by a transport that is gone (a failed
+	// sec_sealed write leaves one: P31-68 B4b) can never match a NEW arrival's
+	// handle — so a stale record stops satisfying the floor without anyone
+	// having to drop it. Ownership is recorded ONCE, at install, and read
+	// through l3SessionLiveFor; there is no second map that could disagree with
+	// this one, because the fact lives on the record itself.
+	//
+	// nil means "installed without a transport" (fixtures, and any future
+	// non-transport writer): such a record is never live for an arrival, which
+	// is the fail-closed reading of "nobody has shown me the socket".
+	transport Conn
 }
 
 // recordL3Session installs an agent's L3 session. Called ONLY from the
 // handshake, inside this package — the keys are unexported on the record and
 // there is no exported setter, which is §4.2 mechanism 4: no config loader or
 // API path can populate a crypto field.
+//
+// transport is the connection the handshake ran on. P31-71: it is recorded WITH
+// the keys, in the same critical section, so a record is never momentarily
+// unowned and there is no second structure that could disagree about which
+// transport a session belongs to. The floor reads it through
+// l3SessionLiveFor. nil is only for fixtures and for a future writer with no
+// transport to name; such a record is never live for an arriving peer.
 //
 // agentID is the ADDRESSABLE id (the map key, the ledger's audit name and the
 // registry id). aadID is the id the AAD must carry, which differs on a relayed
@@ -115,7 +137,7 @@ type sealedL3Session struct {
 // exactly right for the direct path — that is why the four pre-P31-62 call
 // sites pass "" and change no behaviour (Go has no default arguments, so the
 // argument is written out; the MEANING is unchanged).
-func (s *Server) recordL3Session(agentID string, keys *session.L3RoleKeys, channelID uint32, aadID string) {
+func (s *Server) recordL3Session(agentID string, keys *session.L3RoleKeys, channelID uint32, aadID string, transport Conn) {
 	if agentID == "" || keys == nil {
 		return
 	}
@@ -136,6 +158,7 @@ func (s *Server) recordL3Session(agentID string, keys *session.L3RoleKeys, chann
 		keys:      keys,
 		ledger:    session.NewL3Ledger(agentID, channelID),
 		channelID: channelID,
+		transport: transport,
 	}
 }
 
@@ -158,7 +181,7 @@ func (s *Server) recordL3Session(agentID string, keys *session.L3RoleKeys, chann
 // One function with an absence policy, not two writers: the map, the ledger
 // constructor and the aadID defaulting stay in one place, so the two paths
 // cannot drift on what a record IS while differing on whether it may replace.
-func (s *Server) recordL3SessionIfAbsent(agentID string, keys *session.L3RoleKeys, channelID uint32, aadID string) bool {
+func (s *Server) recordL3SessionIfAbsent(agentID string, keys *session.L3RoleKeys, channelID uint32, aadID string, transport Conn) bool {
 	if agentID == "" || keys == nil {
 		return false
 	}
@@ -182,12 +205,19 @@ func (s *Server) recordL3SessionIfAbsent(agentID string, keys *session.L3RoleKey
 		keys:      keys,
 		ledger:    session.NewL3Ledger(agentID, channelID),
 		channelID: channelID,
+		transport: transport,
 	}
 	return true
 }
 
-// l3Session returns the live L3 record for agentID, or nil. Read under the
-// ledger's existing mutex — no new lock, no lock-order question.
+// l3Session returns the record for agentID, or nil. Read under the ledger's
+// existing mutex — no new lock, no lock-order question.
+//
+// PRESENCE, NOT LIVENESS. This is the record's existence question and it is the
+// right one for every CRYPTO reader (which key opens this frame). It is NOT the
+// question a floor may ask: a record can outlive the transport that negotiated
+// it (P31-68 B4b), so an admission gate that reads this function admits a peer
+// holding nothing. The gate reads l3SessionLiveFor instead — P31-71.
 func (s *Server) l3Session(agentID string) *sealedL3Session {
 	if s.sec == nil {
 		return nil
@@ -195,6 +225,37 @@ func (s *Server) l3Session(agentID string) *sealedL3Session {
 	s.sec.mu.RLock()
 	defer s.sec.mu.RUnlock()
 	return s.sec.l3[agentID]
+}
+
+// l3SessionLiveFor is THE liveness predicate: it returns agentID's record only
+// when that record was installed by the transport now asking about it.
+//
+// This is the second half of "does this id have a live payload session". The
+// first half is presence, which l3Session answers; presence alone is a posture
+// bypass, because a record whose transport is gone (the failed-sec_sealed arm
+// leaves one — P31-68 B4b, fixed separately by P31-72) would admit a peer that
+// holds no keys at all.
+//
+// WHY TRANSPORT IDENTITY AND NOT `s.conns`. The conns entry is written at
+// REGISTRATION, and the floor runs BEFORE registration on both paths
+// (server_ws.go:457, relay_ws.go:959) — so a conns-based test refuses every
+// honest peer the moment the fix ships, and the control cell says so. Identity
+// of the negotiating transport is available at exactly the moment the record is
+// installed (the handshake is holding it), so it is recorded there, once
+// (recordL3Session / recordL3SessionIfAbsent), and read here. There is no
+// parallel map: the fact lives on the record.
+//
+// A record with a nil transport (fixtures, or a writer with no socket to name)
+// is never live for an arrival: "nobody showed me the socket" fails closed.
+func (s *Server) l3SessionLiveFor(agentID string, transport Conn) *sealedL3Session {
+	rec := s.l3Session(agentID)
+	if rec == nil || transport == nil || rec.transport == nil {
+		return nil
+	}
+	if rec.transport != transport {
+		return nil
+	}
+	return rec
 }
 
 // dropL3Session forgets an agent's L3 keys and its ledger. Teardown and
