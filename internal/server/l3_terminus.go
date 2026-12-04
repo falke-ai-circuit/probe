@@ -62,7 +62,23 @@ const (
 // rather than growing it: the P31-10 cells read sealedSession's exact shape,
 // and a session with L3 keys is a strictly larger claim than one without.
 type sealedL3Session struct {
+	// agentID is the record's MAP KEY and the id every operator surface can
+	// look up: the bare name on a direct channel, relay/<link>/<name> on a
+	// relayed one. It is also the id the ledger's replay audit names.
 	agentID string
+	// aadID is the agent_id the AAD MUST carry — a DIFFERENT value from
+	// agentID on a relayed channel (P31-62 §2.2). The agent builds its own
+	// AAD from cfg.Name (internal/agent/agent.go:419 hardcodes it) and cannot
+	// know the composed id this server assigns to its channel, so the record
+	// has to carry both: the addressable id for the registry, the ledger and
+	// the log, and the bare id for L3AAD/SealL3/OpenL3.
+	//
+	// One field for both is the failure this pair exists to prevent: the
+	// server would build L3AAD("relay/<link>/<name>", …) while the agent
+	// built L3AAD("<name>", …), every relayed frame would fail its GCM tag,
+	// and the symptom would be "L3 does not work on relays" with no refusal
+	// that names the cause. Empty is never stored: it defaults to agentID.
+	aadID string
 	at      time.Time
 	kdfName string
 	keys    *session.L3RoleKeys
@@ -71,10 +87,15 @@ type sealedL3Session struct {
 	// keys would be a replay hole, and keys without a counter cannot detect
 	// one.
 	ledger *session.L3Ledger
-	// channelID is the id this session's frames are bound to. On the direct
-	// path it is 0 (there is one socket and no multiplexing); on a relayed
-	// channel it is the channel number. It is recorded rather than passed at
-	// each call site so the AAD cannot be built from a frame's claim.
+	// channelID is the id this session's frames are bound to in the AAD. It is
+	// 0 on the direct path (one socket, no multiplexing) AND 0 on a relayed
+	// channel (P31-62 §2.3 / M6): the agent cannot learn its relay channel
+	// number, and a number supplied by the relay would be adversary-chosen,
+	// which is not a binding. What binds a relayed frame is the KEY — one
+	// channel runs one handshake, so channel A's frames cannot open under
+	// channel B's record, and the exactly-next ledger covers replay inside a
+	// channel. Recorded rather than passed at each call site so the AAD cannot
+	// be built from a frame's claim.
 	channelID uint32
 	// outMu serialises allocate-seq → seal → write for the server→agent
 	// direction. outSeq is the last seq handed out; frames start at 1.
@@ -86,9 +107,20 @@ type sealedL3Session struct {
 // handshake, inside this package — the keys are unexported on the record and
 // there is no exported setter, which is §4.2 mechanism 4: no config loader or
 // API path can populate a crypto field.
-func (s *Server) recordL3Session(agentID string, keys *session.L3RoleKeys, channelID uint32) {
+//
+// agentID is the ADDRESSABLE id (the map key, the ledger's audit name and the
+// registry id). aadID is the id the AAD must carry, which differs on a relayed
+// channel: the agent seals with its bare cfg.Name and this server addresses the
+// channel as relay/<link>/<name>. An empty aadID DEFAULTS to agentID, which is
+// exactly right for the direct path — that is why the four pre-P31-62 call
+// sites pass "" and change no behaviour (Go has no default arguments, so the
+// argument is written out; the MEANING is unchanged).
+func (s *Server) recordL3Session(agentID string, keys *session.L3RoleKeys, channelID uint32, aadID string) {
 	if agentID == "" || keys == nil {
 		return
+	}
+	if aadID == "" {
+		aadID = agentID
 	}
 	led := s.secLedgerOf()
 	led.mu.Lock()
@@ -98,12 +130,60 @@ func (s *Server) recordL3Session(agentID string, keys *session.L3RoleKeys, chann
 	}
 	led.l3[agentID] = &sealedL3Session{
 		agentID:   agentID,
+		aadID:     aadID,
 		at:        time.Now().UTC(),
 		kdfName:   keys.KDFName(),
 		keys:      keys,
 		ledger:    session.NewL3Ledger(agentID, channelID),
 		channelID: channelID,
 	}
+}
+
+// recordL3SessionIfAbsent is recordL3Session with the overwrite REMOVED: it
+// installs the record only when the key is free and reports whether it did.
+//
+// The two callers want different semantics, and that difference is the design
+// rather than an accident (P31-62 §2.5):
+//
+//   - the DIRECT path (agent_sec.go:509) overwrites, because a reconnecting
+//     direct agent re-handshakes on a fresh socket and its old keys and ledger
+//     MUST be replaced — a surviving ledger would refuse the first honest frame
+//     of the new session as a replay;
+//   - the RELAYED path refuses a collision, because two channels claiming one
+//     composed id on one link are two sessions for one principal, and the
+//     second install would reset the first channel's keys and ledger while that
+//     channel is still live — its next frame would fail its tag and read as a
+//     forgery.
+//
+// One function with an absence policy, not two writers: the map, the ledger
+// constructor and the aadID defaulting stay in one place, so the two paths
+// cannot drift on what a record IS while differing on whether it may replace.
+func (s *Server) recordL3SessionIfAbsent(agentID string, keys *session.L3RoleKeys, channelID uint32, aadID string) bool {
+	if agentID == "" || keys == nil {
+		return false
+	}
+	if aadID == "" {
+		aadID = agentID
+	}
+	led := s.secLedgerOf()
+	led.mu.Lock()
+	defer led.mu.Unlock()
+	if led.l3 == nil {
+		led.l3 = make(map[string]*sealedL3Session)
+	}
+	if _, exists := led.l3[agentID]; exists {
+		return false
+	}
+	led.l3[agentID] = &sealedL3Session{
+		agentID:   agentID,
+		aadID:     aadID,
+		at:        time.Now().UTC(),
+		kdfName:   keys.KDFName(),
+		keys:      keys,
+		ledger:    session.NewL3Ledger(agentID, channelID),
+		channelID: channelID,
+	}
+	return true
 }
 
 // l3Session returns the live L3 record for agentID, or nil. Read under the
@@ -205,7 +285,7 @@ func (s *Server) decryptAgentPayloadL3(agentID string, data []byte) (plain []byt
 		// This does not weaken replay protection: a replayed frame IS authentic
 		// (it opened once), so it still fails the link. It only stops a party
 		// with no key from taking the link down.
-		if _, probe := session.OpenL3(rec.keys.AgentKey(), agentID, rec.channelID, seq,
+		if _, probe := session.OpenL3(rec.keys.AgentKey(), rec.aadID, rec.channelID, seq,
 			session.DirC2S, session.L3OriginAgent, data); probe != nil {
 			l3Refusals.refused(l3RefusalClass, agentID)
 			return nil, true, probe
@@ -225,7 +305,7 @@ func (s *Server) decryptAgentPayloadL3(agentID string, data []byte) (plain []byt
 		return nil, true, cerr
 	}
 
-	body, oerr := session.OpenL3(rec.keys.AgentKey(), agentID, rec.channelID, seq, session.DirC2S, session.L3OriginAgent, data)
+	body, oerr := session.OpenL3(rec.keys.AgentKey(), rec.aadID, rec.channelID, seq, session.DirC2S, session.L3OriginAgent, data)
 	if oerr != nil {
 		// NO FALLBACK. One attempt, one answer. A frame sealed under the
 		// shared token while a v1 record exists lands here and is dropped.
@@ -285,7 +365,7 @@ func (s *Server) sealAgentFrameL3(agentID string, env protocol.Envelope, seq uin
 	if err != nil {
 		return websocket.BinaryMessage, nil, err
 	}
-	sealed, err := session.SealL3(rec.keys.ServerKey(), agentID, rec.channelID, seq,
+	sealed, err := session.SealL3(rec.keys.ServerKey(), rec.aadID, rec.channelID, seq,
 		session.DirS2C, session.L3OriginServer, plain)
 	if err != nil {
 		return websocket.BinaryMessage, nil, err
@@ -335,7 +415,7 @@ func (s *Server) sendAgentFrame(agentID string, conn Conn, env protocol.Envelope
 	rec.outMu.Lock()
 	defer rec.outMu.Unlock()
 	rec.outSeq++
-	sealed, err := session.SealL3(rec.keys.ServerKey(), agentID, rec.channelID, rec.outSeq,
+	sealed, err := session.SealL3(rec.keys.ServerKey(), rec.aadID, rec.channelID, rec.outSeq,
 		session.DirS2C, session.L3OriginServer, plain)
 	if err != nil {
 		return err

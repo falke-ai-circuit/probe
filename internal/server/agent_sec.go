@@ -506,7 +506,13 @@ func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFr
 	// P31-56: the payload session, recorded on the same completed handshake and
 	// dropped by every failure path below — a record that outlived a refused
 	// ack would seal payloads the peer never negotiated keys for.
-	s.recordL3Session(hello.AgentID, l3keys, 0)
+	//
+	// P31-62: aadID is "" here BECAUSE this is the direct path — the agent and
+	// the server both know the id as cfg.Name / hello.AgentID, so the empty
+	// argument defaults to agentID and the AAD is built from the same string the
+	// agent built it from. On a relayed channel the two differ and the record
+	// carries both; see relay_sec.go.
+	s.recordL3Session(hello.AgentID, l3keys, 0, "")
 
 	// P31-14A step 3: a COMPLETED negotiation is counted here — after the
 	// record is written and BEFORE the ack, so a peer that drops mid-ack still

@@ -30,12 +30,18 @@ func p3161AgentInfo(name string) []byte {
 
 func TestP3161_RelayedEndpointDispatchAsksL3First(t *testing.T) {
 	const principal = "relay/p3161-r1/ch7"
-	const chanID = uint32(7)
+	// P31-62 §2.3 / M6: the AAD's channel_id is 0 on a relayed session — the
+	// agent cannot learn its relay channel number, and a number the relay
+	// supplies is a value the adversary chooses, not a binding. What binds the
+	// frame is the KEY (one channel, one handshake) plus the exactly-next
+	// ledger. This cell asserts the DISPATCH's name resolution, not the AAD's
+	// channel field, so re-pointing the value changes none of its assertions.
+	const chanID = uint32(0)
 
 	srv := NewServer("", "test-token", t.TempDir()+"/registry.json")
 	srv.SetE2E("test-token", true)
 	keys := p3156Keys(t)
-	srv.recordL3Session(principal, keys, chanID)
+	srv.recordL3Session(principal, keys, chanID, "")
 
 	// (1) THE AGENT'S OWN FRAME OPENS. Sealed exactly as internal/agent does:
 	// k_c2s, origin=agent, the channel the AAD binds.
@@ -115,12 +121,14 @@ func TestP3161_RelayedEndpointDispatchAsksL3First(t *testing.T) {
 func TestP3161_RelayedEndpointRecordUnderEitherChannelName(t *testing.T) {
 	const principal = "relay/p3161-r2/ch4"
 	const composed = "relay/p3161-r2/p3161-victim"
-	const chanID = uint32(4)
+	// P31-62 §2.3 / M6: 0, for the same reason as the cell above. The
+	// assertions here (verdict, opened name, fleet-token drop) are untouched.
+	const chanID = uint32(0)
 
 	srv := NewServer("", "test-token", t.TempDir()+"/registry.json")
 	srv.SetE2E("test-token", true)
 	keys := p3156Keys(t)
-	srv.recordL3Session(composed, keys, chanID)
+	srv.recordL3Session(composed, keys, chanID, "")
 
 	sealed, err := session.SealL3(keys.AgentKey(), composed, chanID, 1,
 		session.DirC2S, session.L3OriginAgent, p3161AgentInfo("p3161-victim"))

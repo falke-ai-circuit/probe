@@ -88,7 +88,7 @@ func p3156Server(t *testing.T, agentID string) (*Server, *p3156Conn, *session.L3
 	t.Helper()
 	srv := NewServer("", "test-token", t.TempDir()+"/registry.json")
 	keys := p3156Keys(t)
-	srv.recordL3Session(agentID, keys, 0)
+	srv.recordL3Session(agentID, keys, 0, "")
 	conn := &p3156Conn{}
 	srv.mu.Lock()
 	srv.conns[agentID] = conn

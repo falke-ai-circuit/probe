@@ -139,6 +139,21 @@ func TestP3106SessionLibraryHasNoProductionCaller(t *testing.T) {
 		// the relayed path is a REGRESSION against this line, not an oversight.
 		filepath.Join("internal", "server", "l3_terminus.go"): false,
 		filepath.Join("internal", "agent", "agent.go"):        false,
+		// P31-62 (this unit) ADDED ONE, and it is the ENDPOINT side of a
+		// relayed channel — not a transiting hop.
+		//
+		// relay_sec.go composes a relayed channel's L3 record key and installs
+		// the role keys the channel's own handshake derived, so it needs the
+		// *session.L3RoleKeys type. The §10.1 hazard is untouched and the
+		// distinction is the same one that admitted l3_terminus.go: this file
+		// runs where the channel TERMINATES and therefore holds the session it
+		// terminates. relay_ws.go and relay_blind.go are STILL absent — the
+		// hop that CARRIES a channel still holds no key that opens it, which is
+		// the property P31-23A measured and TestP3151 asserts.
+		//
+		// Stated as a rule for the next reader: a file that reads a payload it
+		// forwards must never appear here. A file that terminates one may.
+		filepath.Join("internal", "server", "relay_sec.go"): false,
 	}
 	var unexpected []string
 	for _, off := range offenders {
