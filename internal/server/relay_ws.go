@@ -206,6 +206,30 @@ type virtualConn struct {
 	// nil = no claim (the pre-P31-22 wire, or a channel with no readable
 	// agent name to claim).
 	routeClaim *recordedRouteClaim
+
+	// P31-64 — THE HANDSHAKE'S TRANSPORT STATE (P31-62 §6.3).
+	//
+	// secPhase is the channel's state in the pre-registration exchange:
+	// "" (no exchange), handshaking (the offer was read, the answer is being
+	// built), sealed-pending-registration (the finish verified and the L3
+	// record is installed; the registration has not arrived yet). sec is the
+	// one live exchange's read slot.
+	//
+	// Guarded by secMu, NOT by channelsMu: agentID is a fact about identity
+	// (written under channelsMu because topology readers walk it), while the
+	// phase is written by the handshake's own goroutine and read by the
+	// session read loop. Sharing one lock between them would put a
+	// topology-wide reader lock in the handshake's path.
+	secMu    sync.Mutex
+	secPhase string
+	sec      *secHandshake
+	// secComposed is the L3 record key this channel's handshake installed —
+	// relay/<link>/<name>. The endpoint dispatch asks for it BEFORE the
+	// registration frame has named the agent, which is exactly why §2.1
+	// composes the key at handshake time instead of renaming at registration.
+	// Written once, on the handshake goroutine, before the phase becomes
+	// sealed-pending-registration; read-only afterwards.
+	secComposed string
 }
 
 // WriteJSON writes a JSON value as a framed message on the relay's
@@ -606,6 +630,24 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 			continue
 		}
 
+		// P31-64 — THE HANDSHAKE TRANSPORT'S DISPATCH (P31-62 §6.3).
+		//
+		// It runs BEFORE the blind-admission refusal below, and that ordering is
+		// deliberate and load-bearing: a sealed hello arrives on an unnamed
+		// channel, and while a deny list is in force the blind branch refuses
+		// every un-nameable arrival — which is every sealed handshake on an F3
+		// server. A hello is a HANDSHAKE frame, not an arrival with an identity
+		// to clear; the deny question is asked where it belongs, at the
+		// registration frame, against the name that registration declares.
+		//
+		// While the channel is handshaking this branch also keeps its frames out
+		// of the L3 dispatch entirely: they are fleet-sealed, they precede the
+		// record, and offering one to the arrival dispatch is what builds a
+		// registry row out of a signature frame.
+		if s.dispatchRelayedHandshake(session, vc, payload, frame) {
+			continue
+		}
+
 		if !frame.Cleartext && vc.agentID == "" {
 			// ADMISSION POINT 1 — the deny question's new home. A channel the
 			// hop cannot name cannot be cleared against a name-keyed deny
@@ -637,7 +679,13 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 				// unauthenticated L3 frame is dropped and never parsed, a seq
 				// fault fails the CHANNEL, and the fleet-key open survives
 				// only as the v0 floor for a peer that negotiated nothing.
-				f, verdict, derr := s.openRelayedEndpointFrame(payload, principal)
+				// P31-64: the composed id is asked FIRST when this channel completed
+			// a handshake. It is the key the exchange installed, and the frame
+			// that carries the registration is sealed under it — the principal
+			// (relay/<link>/ch<n>) can never own that record, so asking only the
+			// principal would fall back to the fleet token and refuse the very
+			// registration the exchange just negotiated.
+			f, verdict, derr := s.openRelayedEndpointFrame(payload, vc.composedID(), principal)
 				switch verdict {
 				case relayedOpenFault:
 					// The ledger is unrecoverable: every later honest frame
@@ -881,6 +929,10 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					vc.agentID = agentID
 					vc.bareName = bare
 					session.channelsMu.Unlock()
+					// P31-64: the exchange is over the moment the channel is
+					// addressable. A phase that outlived its admission would make
+					// the next frame look like a handshake frame.
+					vc.clearPhase()
 
 					// P31-09: the registry now holds the id this server just
 					// built for this agent, so a revocation written against the
@@ -1108,6 +1160,12 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 			delete(session.channels, ctrl.ChannelID)
 		}
 		session.channelsMu.Unlock()
+		// P31-64: a channel that dies mid-exchange takes its handshake with it.
+		// The exchange's reader must be released from EVERY teardown site, or the
+		// goroutine outlives the channel holding the keys it derived.
+		if vc != nil {
+			vc.abort()
+		}
 		if vc != nil && vc.agentID != "" {
 			// P28-14: drop only the entries this virtual connection owns. A
 			// live direct socket — or a newer relay session displaced into the
@@ -1197,6 +1255,9 @@ func (s *Server) releaseRefusedRelayChannel(session *relaySession, channelID uin
 		// twice, or one already closed). Nothing was allocated.
 		return
 	}
+	// P31-64: a refused channel's exchange is aborted here — the second of the
+	// three teardown sites. Nothing is written to a peer whose channel is gone.
+	vc.abort()
 
 	owned := false
 	if vc.agentID != "" {
@@ -1237,6 +1298,13 @@ func (s *Server) cleanupRelaySession(session *relaySession) {
 	session.channelsMu.Lock()
 	sweep := make([]*virtualConn, 0, len(session.channels))
 	for chanID, vc := range session.channels {
+		// P31-64: the third teardown site. A channel that is still handshaking
+		// has no agentID, so it never reaches `sweep` — but its goroutine and the
+		// keys it holds must still die with the link. abort() is idempotent and
+		// takes only the channel's own lock.
+		if vc != nil {
+			vc.abort()
+		}
 		if vc.agentID != "" {
 			sweep = append(sweep, vc)
 		}

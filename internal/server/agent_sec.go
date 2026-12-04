@@ -349,6 +349,26 @@ func sealedOffer(env protocol.Envelope) (secHelloFrame, bool) {
 // registration — a sealed session is still an ordinary registration, it merely
 // carried a transcript first.
 func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFrame, envelopeAgent string) (*sealedSession, error) {
+	return s.negotiateSealedHandshakeOver(directSecIO{conn: conn}, hello, envelopeAgent, secHandshakeRecords{
+		sealedKey: hello.AgentID,
+		recordL3: func(h secHelloFrame, keys *session.L3RoleKeys) error {
+			s.recordL3Session(h.AgentID, keys, 0, "")
+			return nil
+		},
+	})
+}
+
+// negotiateSealedHandshakeOver is the exchange itself, over any transport that
+// can write one envelope and read one. P31-64 extracted it from the direct
+// path's body so a relayed channel runs the SAME exchange: the pin gate, the
+// transcript, the derivation and the K1 signature are one implementation, and
+// a second copy would be the place the two halves drift apart.
+//
+// The only thing the caller decides is WHERE the completed session is recorded
+// (secHandshakeRecords): the direct path keys it by the peer's own name, a
+// relayed channel by the composed id relay/<link>/<name>, because that is the
+// id its frame dispatch will be asked about.
+func (s *Server) negotiateSealedHandshakeOver(io secHandshakeIO, hello secHelloFrame, envelopeAgent string, recs secHandshakeRecords) (*sealedSession, error) {
 	ephA, err := secValue("eph_a", hello.EphA)
 	if err != nil {
 		return nil, err
@@ -384,7 +404,7 @@ func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFr
 	}
 
 	serverID := s.peerIdentitySnapshot().ID
-	challenge, _ := json.Marshal(protocol.Envelope{
+	challenge := protocol.Envelope{
 		Type: secFrameChallenge,
 		Result: json.RawMessage(mustMarshalRaw(map[string]interface{}{
 			"type":      secFrameChallenge,
@@ -393,18 +413,16 @@ func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFr
 			"eph_s":     base64.StdEncoding.EncodeToString(ephS),
 			"snonce":    base64.StdEncoding.EncodeToString(snonce),
 		})),
-	})
-	if err := conn.WriteMessage(websocket.TextMessage, challenge); err != nil {
+	}
+	if err := io.writeEnvelope(challenge); err != nil {
 		return nil, fmt.Errorf("write sec_challenge: %w", err)
 	}
 
 	// §4.1 step 3: one frame, one signature, under a deadline.
-	_ = conn.SetReadDeadline(time.Now().Add(secHandshakeTimeout))
-	_, data, err := conn.ReadMessage()
+	data, err := io.readEnvelope()
 	if err != nil {
 		return nil, fmt.Errorf("read sec_finish: %w", err)
 	}
-	_ = conn.SetReadDeadline(time.Time{})
 	var finishEnv protocol.Envelope
 	if err := json.Unmarshal(data, &finishEnv); err != nil || finishEnv.Type != secFrameFinish || finishEnv.Result == nil {
 		return nil, fmt.Errorf("%w: expected one %s frame", session.ErrTranscriptUnbuilt, secFrameFinish)
@@ -498,9 +516,9 @@ func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFr
 		return nil, err
 	}
 
-	rec := &sealedSession{agentID: hello.AgentID, kdfName: keys.KDFName(), at: time.Now().UTC(), keys: keys}
+	rec := &sealedSession{agentID: recs.sealedKey, kdfName: keys.KDFName(), at: time.Now().UTC(), keys: keys}
 	led.mu.Lock()
-	led.sealed[hello.AgentID] = rec
+	led.sealed[recs.sealedKey] = rec
 	led.mu.Unlock()
 
 	// P31-56: the payload session, recorded on the same completed handshake and
@@ -512,7 +530,15 @@ func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFr
 	// argument defaults to agentID and the AAD is built from the same string the
 	// agent built it from. On a relayed channel the two differ and the record
 	// carries both; see relay_sec.go.
-	s.recordL3Session(hello.AgentID, l3keys, 0, "")
+	//
+	// P31-64: the WRITER is the caller's (recs.recordL3), because a relayed
+	// channel records under the composed id and must REFUSE a collision instead
+	// of overwriting the live record it would reset. A refusal here is fatal to
+	// this exchange: the session record is dropped and the caller answers by name.
+	if err := recs.recordL3(hello, l3keys); err != nil {
+		s.dropSealedSession(recs.sealedKey)
+		return nil, err
+	}
 
 	// P31-14A step 3: a COMPLETED negotiation is counted here — after the
 	// record is written and BEFORE the ack, so a peer that drops mid-ack still
@@ -527,15 +553,17 @@ func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFr
 	// session this flag promises.
 	k1, err := s.serverK1Identity()
 	if err != nil {
-		s.dropSealedSession(hello.AgentID)
+		s.dropSealedSession(recs.sealedKey)
+		recs.dropL3AfterFailure()
 		return nil, fmt.Errorf("server identity for sec_sealed: %w", err)
 	}
 	sigS, err := k1.Sign(t)
 	if err != nil {
-		s.dropSealedSession(hello.AgentID)
+		s.dropSealedSession(recs.sealedKey)
+		recs.dropL3AfterFailure()
 		return nil, fmt.Errorf("sign transcript with K1: %w", err)
 	}
-	ack, _ := json.Marshal(protocol.Envelope{
+	ack := protocol.Envelope{
 		Type: secFrameSealed,
 		Result: json.RawMessage(mustMarshalRaw(map[string]interface{}{
 			"type":       secFrameSealed,
@@ -547,9 +575,10 @@ func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFr
 			"kdf":        keys.KDFName(),
 			"sec_state":  AgentSecStateSealed,
 		})),
-	})
-	if err := conn.WriteMessage(websocket.TextMessage, ack); err != nil {
-		s.dropSealedSession(hello.AgentID)
+	}
+	if err := io.writeEnvelope(ack); err != nil {
+		s.dropSealedSession(recs.sealedKey)
+		recs.dropL3AfterFailure()
 		return nil, fmt.Errorf("write sec_sealed: %w", err)
 	}
 

@@ -30,9 +30,16 @@ package server
 // the naming decision applied to a completed exchange, nothing more.
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
+	"sync"
+	"time"
 
+	"github.com/falke-ai-circuit/probe/internal/protocol"
 	"github.com/falke-ai-circuit/probe/internal/session"
+	"github.com/gorilla/websocket"
 )
 
 // RefusalRelayChannelAlreadySealed is the answer a SECOND handshake for an
@@ -90,4 +97,405 @@ func (s *Server) recordRelayedL3Session(relayID string, hello secHelloFrame, key
 		}
 	}
 	return composed, nil
+}
+
+// ---------------------------------------------------------------------------
+// P31-62 §9 STEP 3 — THE TRANSPORT.
+//
+// The record (P31-63) is a contract with no way to be produced. This half is
+// the exchange that produces it on a live relayed channel: the two verbs a
+// virtualConn does not have (a fleet-sealed write, a one-slot read), the
+// channel's place in the pre-registration sequence (secPhase), and the
+// goroutine the read loop must never become.
+//
+// The exchange itself is NOT re-implemented here: negotiateSealedHandshakeOver
+// is the direct path's own body, parameterised by secHandshakeIO. One pin gate,
+// one transcript, one derivation. What differs is only where the bytes go and
+// where the completed record is written.
+// ---------------------------------------------------------------------------
+
+const (
+	// secPhaseHandshaking: an offer was read on this channel and the answer is
+	// being built. Frames arriving now belong to the exchange, never to the
+	// arrival dispatch.
+	secPhaseHandshaking = "handshaking"
+	// secPhaseSealedPendingRegistration: the finish verified and the L3 record
+	// is installed; the registration frame has not arrived yet. Cleared when
+	// admission completes.
+	secPhaseSealedPendingRegistration = "sealed-pending-registration"
+)
+
+var (
+	// errRelayHandshakeAborted is the read slot's answer when the channel the
+	// exchange belongs to is gone. It is NOT a refusal: nothing is written to
+	// the peer, because the peer it would address no longer has a channel.
+	errRelayHandshakeAborted = errors.New("relayed handshake aborted: the channel it belonged to was torn down")
+	// errRelayHandshakeQuiet is the read slot's answer when the peer offered and
+	// then said nothing. secHandshakeTimeout bounds it, the same 10s the direct
+	// path arms on its socket.
+	errRelayHandshakeQuiet = errors.New("relayed handshake timed out waiting for sec_finish")
+)
+
+// secHandshake is ONE exchange attempt on a channel: a one-slot delivery
+// channel and a teardown signal. One per offer; never reused.
+//
+// The slot is depth 1 and delivery is NON-BLOCKING, the same discipline
+// internal/relay/mux.go:302-309 uses for a channel's upstream buffer: a
+// blocking send here runs on the SESSION READ LOOP, so a peer that floods the
+// channel while the exchange is mid-flight would stall every other channel on
+// the link instead of losing its own frame.
+type secHandshake struct {
+	finish chan []byte
+	done   chan struct{}
+	once   sync.Once
+}
+
+func newSecHandshake() *secHandshake {
+	return &secHandshake{finish: make(chan []byte, 1), done: make(chan struct{})}
+}
+
+// deliver hands one handshake frame to the exchange. False means the slot was
+// full and the frame was DROPPED — reported by the caller, never blocked on.
+func (h *secHandshake) deliver(p []byte) bool {
+	select {
+	case h.finish <- p:
+		return true
+	default:
+		return false
+	}
+}
+
+// stop releases the exchange's reader. Idempotent: every teardown site may call
+// it, and the handshake's own exit may too.
+func (h *secHandshake) stop() { h.once.Do(func() { close(h.done) }) }
+
+// pending reports whether the exchange is still waiting for a frame.
+func (h *secHandshake) pending() bool {
+	select {
+	case <-h.done:
+		return false
+	default:
+		return true
+	}
+}
+
+// secHandshakeIO is the transport the sealed exchange rides. Two verbs, because
+// those are exactly the two the relayed channel cannot supply from its socket:
+// the DIRECT path writes a plaintext TextMessage (its agent reads raw) and
+// reads with a socket deadline; a relayed channel writes FLEET-SEALED bytes
+// (its agent decrypts everything inbound, P31-62 §6.2) and reads from the
+// session read loop's slot.
+type secHandshakeIO interface {
+	// writeEnvelope writes one handshake envelope to the peer.
+	writeEnvelope(env protocol.Envelope) error
+	// readEnvelope returns the peer's next handshake frame, already opened.
+	readEnvelope() ([]byte, error)
+}
+
+// secHandshakeRecords names where a completed exchange is installed and how it
+// is undone when the exchange cannot be finished.
+type secHandshakeRecords struct {
+	// sealedKey is the id the L2 session record is keyed by.
+	sealedKey string
+	// recordL3 installs the payload keys. A non-nil error is fatal to the
+	// exchange and is returned to the caller as the refusal reason.
+	recordL3 func(hello secHelloFrame, keys *session.L3RoleKeys) error
+	// dropL3, when set, removes what recordL3 installed. The relayed path sets
+	// it: a record whose ack never reached the peer is keys without a
+	// negotiated transport. The direct path leaves it nil, which is exactly
+	// today's behaviour (M9 remains P31-62 Step 6's deliverable).
+	dropL3 func()
+}
+
+func (r secHandshakeRecords) dropL3AfterFailure() {
+	if r.dropL3 != nil {
+		r.dropL3()
+	}
+}
+
+// directSecIO is the direct arrival's transport: the bytes the shipped direct
+// agent reads, written exactly as before this unit (plaintext TextMessage), and
+// one socket read under the handshake deadline.
+type directSecIO struct{ conn *websocket.Conn }
+
+func (d directSecIO) writeEnvelope(env protocol.Envelope) error {
+	data, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	return d.conn.WriteMessage(websocket.TextMessage, data)
+}
+
+func (d directSecIO) readEnvelope() ([]byte, error) {
+	_ = d.conn.SetReadDeadline(time.Now().Add(secHandshakeTimeout))
+	_, data, err := d.conn.ReadMessage()
+	_ = d.conn.SetReadDeadline(time.Time{})
+	return data, err
+}
+
+// writeSealed is the ONE sealed write for a relayed channel: marshal, seal under
+// the fleet posture, write on the channel. No call site seals by hand.
+//
+// Fleet-sealed and not L3-sealed on purpose: the handshake's frames precede the
+// record, and the agent's read loop opens every inbound frame under the fleet
+// key until sec_sealed gives it the L3 keys (P31-62 §6.2).
+func (s *Server) writeSealed(vc *virtualConn, v any) error {
+	env, ok := v.(protocol.Envelope)
+	if !ok {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Errorf("marshal sealed frame: %w", err)
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return fmt.Errorf("sealed frame is not an envelope: %w", err)
+		}
+	}
+	msgType, payload, err := s.encryptAgentFrame(env)
+	if err != nil {
+		return err
+	}
+	return vc.WriteMessage(msgType, payload)
+}
+
+// relayedSecIO is a relayed channel's transport.
+type relayedSecIO struct {
+	s  *Server
+	vc *virtualConn
+	h  *secHandshake
+}
+
+func (r relayedSecIO) writeEnvelope(env protocol.Envelope) error {
+	return r.s.writeSealed(r.vc, env)
+}
+
+// readEnvelope blocks the HANDSHAKE GOROUTINE (never the read loop) on the
+// one-slot channel, and gives up on the aborted channel or the timeout.
+func (r relayedSecIO) readEnvelope() ([]byte, error) {
+	timer := time.NewTimer(secHandshakeTimeout)
+	defer timer.Stop()
+	select {
+	case p := <-r.h.finish:
+		return p, nil
+	case <-r.h.done:
+		return nil, errRelayHandshakeAborted
+	case <-timer.C:
+		return nil, errRelayHandshakeQuiet
+	}
+}
+
+// deliverFinish hands one payload to this channel's live exchange. It is the
+// read loop's verb, so it is non-blocking and reports the drop.
+func (vc *virtualConn) deliverFinish(p []byte) bool {
+	vc.secMu.Lock()
+	h := vc.sec
+	vc.secMu.Unlock()
+	if h == nil {
+		return false
+	}
+	return h.deliver(p)
+}
+
+// abort is the teardown verb for a channel's exchange: the reader is released
+// and the phase is cleared, so nothing that outlives the channel keeps a
+// goroutine — or the key material it is holding — alive.
+func (vc *virtualConn) abort() {
+	vc.secMu.Lock()
+	h := vc.sec
+	vc.sec = nil
+	vc.secPhase = ""
+	vc.secMu.Unlock()
+	if h != nil {
+		h.stop()
+	}
+}
+
+// phase reports the channel's state in the pre-registration exchange.
+func (vc *virtualConn) phase() string {
+	vc.secMu.Lock()
+	defer vc.secMu.Unlock()
+	return vc.secPhase
+}
+
+// clearPhase returns the channel to the ordinary path (admission completed).
+func (vc *virtualConn) clearPhase() {
+	vc.secMu.Lock()
+	vc.secPhase = ""
+	vc.secMu.Unlock()
+}
+
+// composedID is the L3 record key this channel's handshake installed.
+func (vc *virtualConn) composedID() string {
+	vc.secMu.Lock()
+	defer vc.secMu.Unlock()
+	return vc.secComposed
+}
+
+// isSecHandshakeFrame reports whether a frame type belongs to the sealed
+// exchange rather than to the agent's application protocol. Such a frame is
+// NEVER an arrival: admitting one mints an identity out of a signature
+// (P31-62 §6.3), which is the phantom this unit's negative control pins.
+func isSecHandshakeFrame(t string) bool {
+	switch t {
+	case secFrameHello, secFrameChallenge, secFrameFinish, secFrameSealed:
+		return true
+	}
+	return false
+}
+
+// openHandshakeFrame opens a frame that belongs to an exchange. It is the FLEET
+// key ONLY: an L3 record cannot exist yet (it is written after the finish
+// verifies), and asking the L3 dispatch here would let a record from another
+// channel decide what this one's handshake frame is.
+func (s *Server) openHandshakeFrame(payload []byte) ([]byte, error) {
+	plain, _, err := s.decryptAgentPayload(payload)
+	if err != nil {
+		return nil, err
+	}
+	return plain, nil
+}
+
+// handshakeEnvelope reads a payload far enough to answer "is this a handshake
+// frame, and which one" — under the fleet key when it is sealed, as-is when it
+// is cleartext (an E2E-inactive server's channel is plaintext, and the exchange
+// runs there too).
+func (s *Server) handshakeEnvelope(payload []byte, frame relayedFrame) (protocol.Envelope, bool) {
+	if frame.Cleartext {
+		return frame.Env, true
+	}
+	plain, active, err := s.decryptAgentPayload(payload)
+	if err != nil || !active {
+		return protocol.Envelope{}, false
+	}
+	var env protocol.Envelope
+	if err := json.Unmarshal(plain, &env); err != nil {
+		return protocol.Envelope{}, false
+	}
+	return env, true
+}
+
+// dispatchRelayedHandshake is §6.3's step 1 plus its pre-deny ordering, in one
+// place. It reports whether the frame was CONSUMED, so the read loop can
+// `continue` without re-deriving the decision.
+//
+//	handshaking            -> open with the fleet key, deliver to the read slot;
+//	                          never to the arrival dispatch.
+//	"" and an offer        -> start the exchange. This is placed BEFORE the
+//	                          blind-admission refusal: a hello is a handshake
+//	                          frame, not an arrival with an identity to clear,
+//	                          and refusing it while a deny list is in force is
+//	                          how every sealed handshake on an F3 server dies.
+//	"" and any other sec_* -> DROP. A signature frame is not a registration;
+//	                          admitting it builds a registry row for an agent
+//	                          that does not exist.
+func (s *Server) dispatchRelayedHandshake(sess *relaySession, vc *virtualConn, payload []byte, frame relayedFrame) bool {
+	phase := vc.phase()
+	if phase == secPhaseSealedPendingRegistration {
+		// The registration is the next frame and it is an ARRIVAL. Unchanged
+		// order from here.
+		return false
+	}
+	if phase == secPhaseHandshaking {
+		plain, err := s.openHandshakeFrame(payload)
+		if err != nil {
+			log.Printf("[relay %s channel %d] handshake frame did not open under the fleet key — dropped: %v",
+				sess.relayID, vc.channelID, err)
+			return true
+		}
+		if !vc.deliverFinish(plain) {
+			log.Printf("[relay %s channel %d] handshake read slot full — frame dropped (one offer, one finish)",
+				sess.relayID, vc.channelID)
+		}
+		return true
+	}
+	if vc.agentID != "" || !s.agentSecAdmitsSealing() {
+		return false
+	}
+	env, ok := s.handshakeEnvelope(payload, frame)
+	if !ok {
+		return false
+	}
+	if hello, offered := sealedOffer(env); offered {
+		s.beginRelayedHandshake(sess, vc, hello)
+		return true
+	}
+	if isSecHandshakeFrame(env.Type) {
+		log.Printf("[relay %s channel %d] %s arrived with no exchange in progress — dropped, never admitted (a handshake frame is not a registration)",
+			sess.relayID, vc.channelID, env.Type)
+		return true
+	}
+	return false
+}
+
+// beginRelayedHandshake installs the channel's phase and starts the exchange.
+// Called on the read loop, so it must not block: the offer's bytes are already
+// consumed and the goroutine owns everything after this point.
+func (s *Server) beginRelayedHandshake(sess *relaySession, vc *virtualConn, hello secHelloFrame) {
+	h := newSecHandshake()
+	vc.secMu.Lock()
+	vc.secPhase = secPhaseHandshaking
+	vc.sec = h
+	vc.secMu.Unlock()
+	log.Printf("[relay %s channel %d] sec_hello read (%s via minter %s) — handshake on its own goroutine",
+		sess.relayID, vc.channelID, hello.AgentID, hello.MinterID)
+	go s.runRelayedHandshake(sess, vc, hello, h)
+}
+
+// runRelayedHandshake is the exchange for ONE relayed channel.
+//
+// It runs on its own goroutine because the read it needs is the read loop's:
+// inline, a peer that offers and goes quiet would hold the whole link for
+// secHandshakeTimeout (P31-62 §6.2).
+func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello secHelloFrame, h *secHandshake) {
+	composed := relayedL3ID(sess.relayID, hello.AgentID)
+	recs := secHandshakeRecords{
+		sealedKey: composed,
+		recordL3: func(hf secHelloFrame, keys *session.L3RoleKeys) error {
+			_, err := s.recordRelayedL3Session(sess.relayID, hf, keys)
+			return err
+		},
+		dropL3: func() { s.dropL3Session(composed) },
+	}
+
+	_, err := s.negotiateSealedHandshakeOver(
+		relayedSecIO{s: s, vc: vc, h: h},
+		hello, "", recs,
+	)
+
+	aborted := !h.pending()
+	vc.secMu.Lock()
+	vc.sec = nil
+	if err == nil && !aborted {
+		vc.secComposed = composed
+		vc.secPhase = secPhaseSealedPendingRegistration
+	} else {
+		vc.secPhase = ""
+	}
+	vc.secMu.Unlock()
+
+	if err == nil {
+		log.Printf("[relay %s channel %d] sealed session negotiated for %s — L3 record installed, awaiting registration",
+			sess.relayID, vc.channelID, composed)
+		return
+	}
+	if aborted {
+		// The channel is gone. Nothing is written to a peer that no longer has
+		// one; the keys this exchange derived die with it.
+		s.dropL3Session(composed)
+		s.dropSealedSession(composed)
+		log.Printf("[relay %s channel %d] handshake aborted with the channel (%v)", sess.relayID, vc.channelID, err)
+		return
+	}
+
+	code := RefusalAgentSecPinMismatch
+	var fr *ForwardRefusalError
+	if errors.As(err, &fr) {
+		code = fr.Code
+	}
+	s.noteSealHandshake(classifySealRefusal(err))
+	log.Printf("[relay %s channel %d] sealed handshake REFUSED: %s (%v)", sess.relayID, vc.channelID, code, err)
+	s.refuseRelayChannel(sess, vc.channelID, &ForwardRefusalError{
+		Code:    code,
+		AgentID: composed,
+		Reason:  fmt.Sprintf("sealed handshake on relay %s channel %d: %v", sess.relayID, vc.channelID, err),
+	})
 }
