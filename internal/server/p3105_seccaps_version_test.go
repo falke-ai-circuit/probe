@@ -39,6 +39,7 @@ package server
 // claim that stopped being true.
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -962,6 +963,18 @@ func TestP3105_GATE_PostureFlagIsInstalled(t *testing.T) {
 	head := p3105ObservedHead(t, root)
 	t.Logf("census at %s (observed HEAD, not a recorded constant — B2)", head)
 
+	// (a4), GENERALISED (P31-60). Registration must be ALL OR NOTHING across
+	// p3105Entrypoints(): either the milestone does not ship the posture (legal
+	// — see below), or EVERY shipped binary offers it. A flag registered in one
+	// entrypoint and absent from another is the P31-58 defect one layer up: the
+	// binary without the registration cannot reach the posture at all, and no
+	// operator-visible signal says so. This is the same rule :797-818
+	// enforces for --uplink-sec alone; the census below applies it to every
+	// flag the table ships. Counts are per-file because the outer loop walks
+	// one file at a time.
+	registeredIn := map[string][]string{}
+	missingFrom := map[string][]string{}
+
 	for _, rel := range p3105Entrypoints() {
 		b, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {
@@ -978,8 +991,12 @@ func TestP3105_GATE_PostureFlagIsInstalled(t *testing.T) {
 				// but it must be ABSENT CONSISTENTLY: if one entrypoint registers
 				// it, this one has to as well, or that binary silently cannot
 				// reach the posture. Same rule (a4) applies to --uplink-sec.
+				// Recorded, not skipped: the all-or-nothing pass below is the
+				// half of that sentence this cell used to only promise.
+				missingFrom[pf.Flag] = append(missingFrom[pf.Flag], rel)
 				continue
 			}
+			registeredIn[pf.Flag] = append(registeredIn[pf.Flag], rel)
 			// B1's shape: registered, and the setter that installs it is never
 			// called in this file. A flag the operator can type and the server
 			// never reads is worse than no flag: it reports a posture it did not
@@ -1005,6 +1022,33 @@ func TestP3105_GATE_PostureFlagIsInstalled(t *testing.T) {
 			t.Logf("%s: --%s registered (default %s) AND installed via .%s( — %s paired",
 				rel, pf.Flag, pf.Default, pf.Setter, pf.Owner)
 		}
+	}
+
+	// (a4) ALL OR NOTHING, enforced rather than promised. A flag is either not
+	// shipped this milestone (0 of N entrypoints — legal, the mechanism may
+	// land behind one binary first) or shipped in EVERY entrypoint (N of N).
+	// Anything between the two means one shipped binary has no way to reach the
+	// posture: P31-58's B1 committed one layer in, and the per-file cell above
+	// cannot see it because every miss there is a `continue`. The missing
+	// entrypoints are named because "1 of 2" alone does not say which binary is
+	// the one that cannot seal.
+	eps := p3105Entrypoints()
+	var partial []string
+	for _, pf := range p3105PostureFlags {
+		seen := len(registeredIn[pf.Flag])
+		if seen == 0 || seen == len(eps) {
+			continue
+		}
+		partial = append(partial, fmt.Sprintf("--%s (%s) reached %d of %d, missing from %v",
+			pf.Flag, pf.Owner, seen, len(eps), missingFrom[pf.Flag]))
+	}
+	if len(partial) > 0 {
+		// One run reports every partial flag: a per-flag Fatalf would hide the
+		// second defect behind the first and cost a second red-run to see it.
+		t.Fatalf("posture flag(s) registered in SOME entrypoints but not all: %v — the "+
+			"milestone either ships the posture or does not, so a partial registration means "+
+			"that binary cannot reach the posture AT ALL: the flag is not one it accepts, "+
+			"and nothing on its wire or in its log says the posture exists", partial)
 	}
 
 	// The reverse direction: a sec-posture-looking registration this table does
