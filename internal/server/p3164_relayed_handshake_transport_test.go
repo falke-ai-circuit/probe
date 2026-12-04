@@ -326,6 +326,13 @@ func TestP3162_RelayedAgentNegotiatesL3(t *testing.T) {
 	p2108WaitFor(t, 20*time.Second, "the relayed registration of "+composed, func() bool {
 		return p2104RegistryHas(srv, composed)
 	})
+	// The registry row is written a few instructions before the conns entry that
+	// makes the id addressable, and AgentSecState's liveness rule reads the
+	// conns entry. Poll for the state the contract names instead of sampling
+	// the window between the two writes.
+	p2108WaitFor(t, 10*time.Second, "the server to record the admitted id as sealed", func() bool {
+		return srv.AgentSecState(composed) == AgentSecStateSealed
+	})
 
 	if rec := srv.l3Session(composed); rec == nil {
 		t.Fatalf("no L3 record under %q after a completed relayed handshake — the transport did not install one", composed)
