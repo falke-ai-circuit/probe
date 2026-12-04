@@ -1237,8 +1237,16 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 			// serialisation its writers have. Identity is read under s.mu, the
 			// same lock the admission writes under, so the test is atomic with
 			// respect to registration.
+			//
+			// P31-72 (P31-68 B4a): `owned` is captured rather than tested
+			// inline, because the L3 drop below needs the SAME verdict. The
+			// record is keyed by this same composed id, so a channel that no
+			// longer owns the conns entry does not own the payload keys
+			// either — a displacing session's record is its own, and its
+			// ledger is the only defence its next frame has.
 			s.mu.Lock()
-			if s.conns[vc.agentID] == Conn(vc) {
+			owned := s.conns[vc.agentID] == Conn(vc)
+			if owned {
 				delete(s.conns, vc.agentID)
 				if s.connWriteMu[vc.agentID] == &vc.session.writeMu {
 					delete(s.connWriteMu, vc.agentID)
@@ -1252,6 +1260,18 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 			s.registry.Unregister(vc.agentID)
 			s.sessions.RemoveSession(vc.agentID)
 			s.ClearTokenExpiry(vc.agentID)
+			// P31-72 (P31-68 B4a): the payload keys and their seq ledger die
+			// with the channel, exactly as they do with a direct socket at
+			// server_ws.go:661 and for the same reason: a record that outlived
+			// its socket would keep a plaintext row labelled v1 and, worse,
+			// would let a later reconnecting channel inherit a counter it
+			// never earned. Placed where the direct path places it — after
+			// unregister / session removal / token expiry — and gated on the
+			// ownership verdict above, so the keys of a live replacement are
+			// not deleted by its predecessor's teardown.
+			if owned {
+				s.dropL3Session(vc.agentID)
+			}
 			if vc.onClose != nil {
 				vc.onClose()
 			}

@@ -349,13 +349,44 @@ func sealedOffer(env protocol.Envelope) (secHelloFrame, bool) {
 // registration — a sealed session is still an ordinary registration, it merely
 // carried a transcript first.
 func (s *Server) negotiateSealedHandshake(conn *websocket.Conn, hello secHelloFrame, envelopeAgent string) (*sealedSession, error) {
-	return s.negotiateSealedHandshakeOver(directSecIO{conn: conn}, hello, envelopeAgent, secHandshakeRecords{
+	return s.negotiateSealedHandshakeOver(directSecIO{conn: conn}, hello, envelopeAgent,
+		s.directHandshakeRecords(conn, hello))
+}
+
+// directHandshakeRecords is where a DIRECT arrival's exchange installs its
+// records and how it undoes them. Extracted from the call site above so there
+// is ONE definition of the direct arm's record/drop pair, and so a cell can
+// drive the production value instead of a hand-built copy of it — a copy is
+// exactly how the two halves of a leak drift apart.
+//
+// P31-72 (P31-68 B4b): the drop is passed, not omitted. The exchange records
+// the payload keys BEFORE it writes sec_sealed, so a failed ack write used to
+// leave the record installed with nothing behind it: the peer never learned
+// the session was sealed and will seal nothing with those keys, while the row
+// reads v1 and a later arrival under this id inherits a ledger it never
+// earned. The relayed twin has dropped its record on the same arms since
+// P31-64 (relay_sec.go, runRelayedHandshake); this is that behaviour on the
+// direct transport, which is where M9 measured the leak.
+//
+// THE ID IS THE ONE recordL3 JUST USED. `recorded` is assigned inside
+// recordL3, so the drop cannot name a different spelling than the install —
+// the composed/bare confusion this chain keeps producing is a two-string
+// problem, and one variable is how it stops being one.
+func (s *Server) directHandshakeRecords(conn Conn, hello secHelloFrame) secHandshakeRecords {
+	var recorded string
+	return secHandshakeRecords{
 		sealedKey: hello.AgentID,
 		recordL3: func(h secHelloFrame, keys *session.L3RoleKeys) error {
-			s.recordL3Session(h.AgentID, keys, 0, "", conn)
+			recorded = h.AgentID
+			s.recordL3Session(recorded, keys, 0, "", conn)
 			return nil
 		},
-	})
+		dropL3: func() {
+			if recorded != "" {
+				s.dropL3Session(recorded)
+			}
+		},
+	}
 }
 
 // negotiateSealedHandshakeOver is the exchange itself, over any transport that
