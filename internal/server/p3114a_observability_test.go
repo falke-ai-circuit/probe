@@ -388,8 +388,8 @@ func TestP3114A_PinSourceIsAdoptionNotFirstContact(t *testing.T) {
 
 	// First sealed dial: the pin is ADOPTED from the enrolment record.
 	conn = p3110Dial(t, ts)
-	p3110Handshake(t, conn, peer, peer.ident)
-	p3110SendInfo(t, conn, name)
+	_, l3keys := p3110Handshake(t, conn, peer, peer.ident)
+	p3110SendSealedInfo(t, conn, l3keys, name)
 	p2104Wait(t, "the sealed registration", func() bool { return p2104RegistryHas(srv, name) })
 
 	// Wait for the state the cell asserts, not merely for the registry row.

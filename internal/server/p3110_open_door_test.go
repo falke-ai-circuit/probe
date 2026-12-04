@@ -90,13 +90,14 @@ func TestP3110_TokenlessServerSealsToo(t *testing.T) {
 	}
 	defer conn.Close()
 
-	p3110Handshake(t, conn, peer, peer.ident)
+	_, l3keys := p3110Handshake(t, conn, peer, peer.ident)
 	// Registration follows the handshake, and the label describes a LIVE
-	// session (AgentSecState requires the transport, by design). Sending
-	// agent_info here is what makes this the full open-door measurement: a
-	// stranger with no credential is not merely able to seal, it is able to
-	// REGISTER as a sealed peer.
-	p3110SendInfo(t, conn, peer.id)
+	// session (AgentSecState requires the transport, by design). P31-65: the
+	// registration is SEALED under the negotiated k_c2s — sending agent_info
+	// here is still what makes this the full open-door measurement: a stranger
+	// with no credential is not merely able to seal, it is able to REGISTER as
+	// a sealed peer.
+	p3110SendSealedInfo(t, conn, l3keys, peer.id)
 	p2104Wait(t, "tokenless sealed registration", func() bool { return p2104RegistryHas(srv, peer.id) })
 	if got := srv.AgentSecState(peer.id); got != AgentSecStateSealed {
 		t.Fatalf("sec_state = %q on a tokenless server, want %q — the measurement this cell exists for did not reproduce", got, AgentSecStateSealed)

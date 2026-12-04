@@ -103,6 +103,35 @@ func p3110SendInfo(t *testing.T, conn *websocket.Conn, name string) {
 	}
 }
 
+// p3110SendSealedInfo writes the registration the way a P31-65 agent does:
+// the SAME agent_info envelope, SEALED under the session's k_c2s at seq 1 and
+// written as one binary frame.
+//
+// WHY EVERY SEALED PEER IN THIS FILE NOW USES IT. P31-62 §2.4 / P31-65 made the
+// registration an L3 payload on a sealed session, and the direct reader refuses
+// a registration that does not open under the session's keys (no fallback —
+// that refusal is the anti-downgrade property). A fixture that handshakes and
+// then writes cleartext JSON is now a peer for a wire that no longer exists, so
+// it would measure the refusal instead of the cell's subject (negotiation,
+// labels, revocation, pin adoption). The claims in those cells are unchanged.
+func p3110SendSealedInfo(t *testing.T, conn *websocket.Conn, l3 *session.L3RoleKeys, name string) {
+	t.Helper()
+	if l3 == nil {
+		t.Fatalf("FIXTURE: send sealed agent_info %q with no L3 keys — the handshake did not produce a payload key", name)
+	}
+	res, _ := json.Marshal(protocol.AgentInfo{Name: name, Version: "v-test", OS: "linux", Arch: "amd64"})
+	plain, _ := json.Marshal(protocol.Envelope{ID: "reg-1", Type: "agent_info", Result: res})
+	// seq 1, channel 0, dir c2s, origin agent — the shape the shipped agent
+	// writes (agent.go writeMessage) and the shape the server's ledger expects.
+	frame, err := session.SealL3(l3.AgentKey(), name, 0, 1, session.DirC2S, session.L3OriginAgent, plain)
+	if err != nil {
+		t.Fatalf("seal agent_info %q: %v", name, err)
+	}
+	if err := conn.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+		t.Fatalf("send sealed agent_info %q: %v", name, err)
+	}
+}
+
 // p3110ReadEnvelope reads one envelope under a deadline. ok=false means the
 // socket closed (or said nothing) — for a refusal cell that is itself evidence.
 func p3110ReadEnvelope(t *testing.T, conn *websocket.Conn, d time.Duration) (protocol.Envelope, bool) {
@@ -122,11 +151,14 @@ func p3110ReadEnvelope(t *testing.T, conn *websocket.Conn, d time.Duration) (pro
 
 // p3110Handshake runs §4.1 from the PEER side: send sec_hello, read
 // sec_challenge, sign T, send sec_finish, read sec_sealed. It returns the
-// transcript the peer derived so a caller can assert the two sides agree.
+// transcript the peer derived so a caller can assert the two sides agree, and
+// the L3 payload keys the exchange produced (P31-65: a peer that has completed
+// the handshake seals its registration with them, because that is what the
+// direct reader now expects — see p3110SendSealedInfo).
 //
 // ephA/cnonce are generated here; the caller supplies the identity that signs,
 // which is what lets the pin-mismatch cell present the WRONG key.
-func p3110Handshake(t *testing.T, conn *websocket.Conn, peer *p3110Peer, signWith session.Identity) []byte {
+func p3110Handshake(t *testing.T, conn *websocket.Conn, peer *p3110Peer, signWith session.Identity) ([]byte, *session.L3RoleKeys) {
 	t.Helper()
 	curve := ecdh.X25519()
 	ephKey, err := curve.GenerateKey(rand.Reader)
@@ -208,7 +240,23 @@ func p3110Handshake(t *testing.T, conn *websocket.Conn, peer *p3110Peer, signWit
 	if !ok || sealed.Type != "sec_sealed" {
 		t.Fatalf("expected sec_sealed, got %+v (ok=%v)", sealed, ok)
 	}
-	return transcript.Sum()
+	// The payload keys, derived the way both shipped ends derive them
+	// (agent_sec.go: X25519 over the two ephemerals, salted with both nonces,
+	// separated by T, three role labels).
+	serverPub, kerr := curve.NewPublicKey(ephS)
+	if kerr != nil {
+		t.Fatalf("FIXTURE: eph_s is not an X25519 key: %v", kerr)
+	}
+	shared, kerr := ephKey.ECDH(serverPub)
+	if kerr != nil {
+		t.Fatalf("FIXTURE: peer ECDH: %v", kerr)
+	}
+	l3keys, kerr := session.DeriveRoleKeys(session.DefaultKDF(), shared,
+		append(append([]byte{}, cnonce...), snonce...), transcript)
+	if kerr != nil {
+		t.Fatalf("FIXTURE: derive L3 role keys: %v", kerr)
+	}
+	return transcript.Sum(), l3keys
 }
 
 // jsonRaw is a tiny helper so the frames above read as the wire shape.
@@ -343,11 +391,13 @@ func TestP3110_DualNegotiatesSealedSession(t *testing.T) {
 	conn := p3110Dial(t, ts)
 	defer conn.Close()
 
-	p3110Handshake(t, conn, peer, peer.ident)
+	_, l3keys := p3110Handshake(t, conn, peer, peer.ident)
 
 	// The peer's registration follows the handshake, and the negotiated record
-	// is keyed on the ADMITTED id.
-	p3110SendInfo(t, conn, peer.id)
+	// is keyed on the ADMITTED id. P31-65: it is SEALED under the session's
+	// k_c2s at seq 1 — a cleartext registration on a sealed session is refused
+	// by the reader, which is the property this unit added.
+	p3110SendSealedInfo(t, conn, l3keys, peer.id)
 	p2104Wait(t, "sealed registration", func() bool { return p2104RegistryHas(srv, peer.id) })
 
 	if got := srv.AgentSecState(peer.id); got != AgentSecStateSealed {
@@ -573,8 +623,8 @@ func TestP3110_RevokeClosesLiveSealedSession(t *testing.T) {
 
 	conn := p3110Dial(t, ts)
 	defer conn.Close()
-	p3110Handshake(t, conn, peer, peer.ident)
-	p3110SendInfo(t, conn, peer.id)
+	_, l3keys := p3110Handshake(t, conn, peer, peer.ident)
+	p3110SendSealedInfo(t, conn, l3keys, peer.id)
 	p2104Wait(t, "sealed registration", func() bool { return p2104RegistryHas(srv, peer.id) })
 	if got := srv.AgentSecState(peer.id); got != AgentSecStateSealed {
 		t.Fatalf("PRECONDITION: sec_state = %q before the revoke, want %q", got, AgentSecStateSealed)
@@ -663,8 +713,8 @@ func TestP3110_SecStateIsHonest(t *testing.T) {
 		t.Fatalf("pin: %v", err)
 	}
 	conn2 := p3110Dial(t, ts)
-	p3110Handshake(t, conn2, peer, peer.ident)
-	p3110SendInfo(t, conn2, peer.id)
+	_, l3keys2 := p3110Handshake(t, conn2, peer, peer.ident)
+	p3110SendSealedInfo(t, conn2, l3keys2, peer.id)
 	p2104Wait(t, "sealed registration", func() bool { return p2104RegistryHas(srv, peer.id) })
 	if got := srv.AgentSecState(peer.id); got != AgentSecStateSealed {
 		t.Fatalf("PRECONDITION: sec_state = %q before disconnect, want %q", got, AgentSecStateSealed)

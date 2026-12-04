@@ -303,6 +303,36 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				conn.Close()
 				return
 			}
+			// P31-65 (P31-62 §2.4): the registration on a sealed session is an
+			// L3 payload, so this reader asks the L3 dispatch FIRST.
+			//
+			//	l3 && err == nil -> the plaintext is the registration
+			//	l3 && err != nil -> REFUSE. Falling back to a raw parse here is
+			//	                    the silent downgrade this chain exists to
+			//	                    make structurally impossible: a peer that
+			//	                    offered and completed a sealed handshake
+			//	                    gets no second, cleartext attempt.
+			//	!l3              -> parse raw exactly as before (the pre-handshake
+			//	                    client, which never offers and so never
+			//	                    reaches this branch with a record)
+			//
+			// The record is guaranteed present: negotiateSealedHandshake wrote
+			// it under hello.AgentID, and the check at the end of this block
+			// refuses the session when it does not survive to registration.
+			if plain, l3, derr := s.decryptAgentPayloadL3(sealedFor, next); l3 {
+				if derr != nil {
+					// NOT a parse failure to be retried: the peer holds the
+					// keys the record names and its registration did not open
+					// under them. Name the refusal locally and close.
+					log.Printf("[server] sealed session %s: registration did not open under its L3 keys — refused, never parsed as cleartext: %v", sealedFor, derr)
+					s.noteSealHandshake(sealRefusalOther)
+					writeForwardRefusal(conn, nil, RefusalAgentSecPinMismatch,
+						fmt.Errorf("sealed session %q: the registration frame did not authenticate under the session's L3 keys", sealedFor))
+					conn.Close()
+					return
+				}
+				next = plain
+			}
 			msgType, firstData = websocket.TextMessage, next
 			env = protocol.Envelope{}
 			if err := json.Unmarshal(firstData, &env); err != nil {

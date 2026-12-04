@@ -655,22 +655,39 @@ func (a *Agent) agentInfoEnvelope() protocol.Envelope {
 	return protocol.Envelope{ID: "agent-info", Type: "agent_info", Result: mustMarshal(info)}
 }
 
-// writeRegistration writes agent_info. On a sealed connection it goes out RAW
-// because the server's sealed branch reads it with conn.ReadMessage +
-// json.Unmarshal (server_ws.go, after negotiateSealedHandshake) — a sealed
-// agent_info there would be read as ciphertext and fail to parse. On every other
-// path it goes through writeMessage, so the E2E posture is unchanged.
+// writeRegistration writes agent_info.
+//
+// P31-65 (P31-62 §2.4, D-L3-62-04): on a session that has LIVE L3 payload keys
+// the registration is SEALED like every other agent-originated frame. writeMessage's
+// first branch is that path — seq allocated inside the write lock, frame sealed
+// under k_c2s, written as one binary message — so this function does not carry a
+// second implementation of it.
+//
+// WHAT THIS REPLACES. Until this unit a sealed session wrote the registration
+// RAW (`conn.WriteMessage(websocket.TextMessage, data)`), because the direct
+// reader parsed it with a bare json.Unmarshal. Raw is CLEARTEXT on the wire:
+// name, version, os, arch, mode, capabilities and protocol_version crossed the
+// network unencrypted on a link whose entire purpose is sealing, and it made
+// row 1's cell unfalsifiable because the only agent_info in flight was readable
+// JSON. The reader moved (server_ws.go: L3 first, raw only when no record
+// exists), so the writer moves with it.
+//
+// NOT SEALED IS UNCHANGED: the same writeMessage call this branch made before,
+// which is protocol.WriteMessage on a plaintext dial and the fleet-key seal when
+// the E2E posture is active — the legacy client path does not move. A sealed
+// session WITHOUT payload keys is a state this build cannot produce (P31-56
+// derives them in the same handshake as the label); if it ever appeared, the
+// answer is to refuse, not to write cleartext.
 func (a *Agent) writeRegistration(conn *websocket.Conn) error {
 	env := a.agentInfoEnvelope()
+	if rec, _, _ := a.liveL3(); rec != nil {
+		return a.writeMessage(conn, env)
+	}
 	a.secMu.Lock()
 	sealed := a.sec != nil && a.sec.live != nil
 	a.secMu.Unlock()
 	if sealed {
-		data, err := json.Marshal(env)
-		if err != nil {
-			return err
-		}
-		return conn.WriteMessage(websocket.TextMessage, data)
+		return fmt.Errorf("agent-sec: a sealed session has no live L3 payload keys — refusing to write the registration in cleartext")
 	}
 	return a.writeMessage(conn, env)
 }
