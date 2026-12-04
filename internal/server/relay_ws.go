@@ -632,14 +632,29 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 			carry := s.forwardPolicyFor(principal) == PolicyRelayAll
 			if !carry {
 				// ---- ENDPOINT: this server terminates the channel ----------
-				// The legacy fleet-key decrypt survives HERE and ONLY here, and
-				// the distinction is not cosmetic: an endpoint opening the
-				// frame of an agent it serves is not a hop peeking at traffic it
-				// is merely carrying. It is also the last fleet-global use on
-				// the relayed path — per-agent sessions replace it with the
-				// sealed L2 handshake at this terminus (P31-24).
-				plain, active, derr := s.decryptAgentPayload(payload)
-				if derr != nil || !active {
+				// P31-61 — the SAME dispatch the direct arrival path runs
+				// (server_ws.go:685) is asked here: an L3 record wins, an
+				// unauthenticated L3 frame is dropped and never parsed, a seq
+				// fault fails the CHANNEL, and the fleet-key open survives
+				// only as the v0 floor for a peer that negotiated nothing.
+				f, verdict, derr := s.openRelayedEndpointFrame(payload, principal)
+				switch verdict {
+				case relayedOpenFault:
+					// The ledger is unrecoverable: every later honest frame
+					// would be refused too, so the channel is dead while still
+					// counting bytes. Torn down exactly as channel_close tears
+					// one down, and NOTHING diagnostic goes to the peer — the
+					// five audit fields are the local line only.
+					log.Printf("[server] relay %s channel %d: L3 seq fault at this ENDPOINT — channel torn down (%v)",
+						session.relayID, chanID, derr)
+					s.releaseRefusedRelayChannel(session, chanID)
+					continue
+				case relayedOpenL3Drop:
+					// A frame that did not authenticate is not a frame.
+					log.Printf("[server] relay %s channel %d: L3 frame did not authenticate — dropped, never parsed (%v)",
+						session.relayID, chanID, derr)
+					continue
+				case relayedOpenNoKey:
 					// No key here at all: a channel this server cannot read and
 					// will not carry is refused by name, never served blind.
 					reason := "no key material for this channel"
@@ -655,9 +670,7 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					})
 					log.Printf("[server] relay %s channel %d REFUSED: E2E_KEY_REQUIRED (sealed, endpoint holds no key)", session.relayID, chanID)
 					continue
-				}
-				frame = readRelayedFrame(plain)
-				if !frame.Cleartext {
+				case relayedOpenNotEnvelope:
 					s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 						Code:    "E2E_KEY_REQUIRED",
 						AgentID: principal,
@@ -665,7 +678,8 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					})
 					continue
 				}
-				log.Printf("[server] relay %s channel %d: sealed payload opened at this ENDPOINT (legacy fleet key; no forwarding on this channel)", session.relayID, chanID)
+				frame = f
+				log.Printf("[server] relay %s channel %d: sealed payload opened at this ENDPOINT (per-agent L3 record when one exists, fleet key as the v0 floor; no forwarding on this channel)", session.relayID, chanID)
 				// Fall through: the cleartext admission below runs on the
 				// plaintext, with every refusal and consumer it always had.
 			} else {
@@ -724,22 +738,32 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 				log.Printf("[server] relay %s channel %d: sealed frame on a carried channel with no sink — dropped", session.relayID, chanID)
 				continue
 			}
-			// An ENDPOINT channel (admitted through the terminate path). The
-			// endpoint is the party that serves the agent, so it decrypts its
-			// own agent's frames exactly as before this unit — the legacy
-			// fleet-key leg that per-agent sessions replace at this terminus
-			// (P31-24). The CARRY path never reaches this code, and a failed
-			// decrypt is still a drop with a cause, never a pass-through.
-			plain, active, derr := s.decryptAgentPayload(payload)
-			if derr != nil || !active {
+			// An ENDPOINT channel (admitted through the terminate path). P31-61:
+			// it asks the SAME dispatch the termination branch and the direct
+			// arrival path ask. The CARRY path never reaches this code (a blind
+			// channel returns above), and a failed open is still a drop with a
+			// cause, never a pass-through.
+			f, verdict, derr := s.openRelayedEndpointFrame(payload, vc.agentID, blindChannelPrincipal(session.relayID, chanID))
+			switch verdict {
+			case relayedOpenFault:
+				// The ledger is unrecoverable: the channel dies, exactly as
+				// channel_close tears one down, and the peer is told nothing.
+				log.Printf("[server] relay %s channel %d: L3 seq fault at this ENDPOINT — channel torn down (%v)",
+					session.relayID, chanID, derr)
+				s.releaseRefusedRelayChannel(session, chanID)
+				continue
+			case relayedOpenL3Drop:
+				log.Printf("[server] relay %s channel %d: L3 frame did not authenticate — dropped, never parsed (%v)",
+					session.relayID, chanID, derr)
+				continue
+			case relayedOpenNoKey:
 				log.Printf("[server] relay %s channel %d: undecryptable frame at the endpoint — dropped (%v)", session.relayID, chanID, derr)
 				continue
-			}
-			frame = readRelayedFrame(plain)
-			if !frame.Cleartext {
+			case relayedOpenNotEnvelope:
 				log.Printf("[server] relay %s channel %d: decrypted frame is not an envelope — dropped", session.relayID, chanID)
 				continue
 			}
+			frame = f
 		}
 
 		env := frame.Env
