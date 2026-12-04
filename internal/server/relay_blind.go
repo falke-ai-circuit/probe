@@ -118,6 +118,34 @@ func blindChannelPrincipal(relayID string, chanID uint32) string {
 	return fmt.Sprintf("%s%s/ch%d", relayIDPrefix, relayID, chanID)
 }
 
+// relayedChannelIsCarried answers the DISPOSITION question about one relayed
+// channel: does this hop CARRY it, or is it the ENDPOINT that terminates it?
+//
+// P31-69 — this answer is now asked BEFORE the sealed-handshake dispatch, and
+// that ordering is the fix for P31-68 B1. The question needs no key and no
+// payload: it is the operator's declaration of this server's role, read against
+// the one id the hop can prove for an un-nameable channel (link id + channel
+// number, both server-side facts). Asking it late is what let a carrier answer
+// a sec_hello on a channel it forwards and install the agent's payload keys.
+//
+// The predicate is deliberately the SAME ONE the arrival path already used
+// (relay_ws.go: `carry := s.forwardPolicyFor(principal) == PolicyRelayAll`), so
+// the two call sites cannot disagree about what "carried" means:
+//
+//   - an ENDPOINT channel (any other policy) is untouched: every frame follows
+//     exactly the path it followed before this unit;
+//   - a CARRIED channel is one whose bytes leave through vc.sink. Once admitted
+//     (vc.blind, agentID set) the sink branch at the top of the read loop owns
+//     them and this predicate is not consulted again;
+//   - a channel an admission decision already named is NOT carried here: its
+//     frames belong to the endpoint path that admitted it.
+func (s *Server) relayedChannelIsCarried(session *relaySession, vc *virtualConn, chanID uint32) bool {
+	if session == nil || vc == nil || vc.blind || vc.agentID != "" {
+		return false
+	}
+	return s.forwardPolicyFor(blindChannelPrincipal(session.relayID, chanID)) == PolicyRelayAll
+}
+
 // blindAdmissionRefusal is the answer an un-nameable channel gets while a deny
 // list is in force.
 //

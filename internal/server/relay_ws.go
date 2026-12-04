@@ -644,7 +644,35 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 		// of the L3 dispatch entirely: they are fleet-sealed, they precede the
 		// record, and offering one to the arrival dispatch is what builds a
 		// registry row out of a signature frame.
-		if s.dispatchRelayedHandshake(session, vc, payload, frame) {
+		//
+		// P31-69 — THE DISPOSITION IS DECIDED BEFORE ANY OF THAT (P31-68 B1).
+		//
+		// Until this unit the dispatch above ran for EVERY frame, and the carry
+		// decision lived below it inside the unnamed-sealed branch. A hop whose
+		// policy says it CARRIES a channel therefore answered a sec_hello on
+		// that channel, completed the exchange and installed an L3 record — it
+		// ended up holding the payload keys of the very channel it forwards.
+		// The disposition is the operator's declaration of this hop's role and
+		// it is knowable from server-side facts alone (link id + channel
+		// number), so it is asked FIRST: a carried channel's handshake frames
+		// never reach the exchange, and take the opaque carry path instead.
+		//
+		// The ENDPOINT arm is untouched: `!carry` runs the dispatch exactly as
+		// before, byte for byte. And nothing here relaxes the blind-admission
+		// refusal below — a carried channel that arrives sealed while a deny
+		// list is in force now falls THROUGH to it, which is the same answer
+		// p3123a's deny cell requires and the only answer a hop that cannot
+		// name the peer may give.
+		if s.relayedChannelIsCarried(session, vc, chanID) {
+			// A carried channel owns no exchange. If one is in flight — the
+			// policy was flipped to carry mid-handshake — release it with the
+			// ABORT answer, which writes nothing to a peer that has a live
+			// channel, and let this frame take the carry path with every other
+			// opaque frame on the channel.
+			if vc.phase() != "" {
+				vc.abort()
+			}
+		} else if s.dispatchRelayedHandshake(session, vc, payload, frame) {
 			continue
 		}
 
