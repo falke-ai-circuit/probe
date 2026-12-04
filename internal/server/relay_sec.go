@@ -330,6 +330,27 @@ func (vc *virtualConn) composedID() string {
 	return vc.secComposed
 }
 
+// carryDecision reports the channel's recorded carry disposition. decided=false
+// means no site has asked yet — the caller asks once (relayedChannelCarries) and
+// every site after it reads the same answer.
+func (vc *virtualConn) carryDecision() (decided, carries bool) {
+	vc.secMu.Lock()
+	defer vc.secMu.Unlock()
+	return vc.carrySet, vc.carryAll
+}
+
+// recordCarryDecision records the channel's carry disposition. First write
+// wins: the question is answered once per channel so a later site cannot reach
+// the opposite conclusion from a different key (P31-74 / P31-68 B1).
+func (vc *virtualConn) recordCarryDecision(carries bool) {
+	vc.secMu.Lock()
+	if !vc.carrySet {
+		vc.carrySet = true
+		vc.carryAll = carries
+	}
+	vc.secMu.Unlock()
+}
+
 // isSecHandshakeFrame reports whether a frame type belongs to the sealed
 // exchange rather than to the agent's application protocol. Such a frame is
 // NEVER an arrival: admitting one mints an identity out of a signature

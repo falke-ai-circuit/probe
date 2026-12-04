@@ -74,6 +74,40 @@ type relayedFrame struct {
 	Info      protocol.AgentInfo
 }
 
+// relayedOfferFor reads one frame far enough to answer "is this an offer, and
+// which agent does it name" WITHOUT starting the exchange.
+//
+// P31-74 needs the name at the guard: the carry disposition must be asked under
+// the id registration will compose (relay/<link>/<name>), not under the channel
+// principal, or the two sites answer different questions about one operator row.
+// The name in the offer IS the registration's name — the transcript binds it, so
+// a peer cannot offer as one agent and register as another.
+//
+// This is not a negotiation: no pin is consulted, no state is installed, and a
+// frame that is not an offer returns false. dispatchRelayedHandshake performs
+// the identical read immediately afterwards when the channel is an endpoint.
+func (s *Server) relayedOfferFor(payload []byte, frame relayedFrame) (secHelloFrame, bool) {
+	if !s.agentSecAdmitsSealing() {
+		return secHelloFrame{}, false
+	}
+	env, ok := s.handshakeEnvelope(payload, frame)
+	if !ok {
+		return secHelloFrame{}, false
+	}
+	return sealedOffer(env)
+}
+
+// relayedFrameAgentName is the name a frame declares about itself without any
+// key being consulted: a readable AgentInfo envelope. A sealed frame has none —
+// that is the blind case, and the offer peek above is what supplies a name for
+// it. Returning "" is an honest "this frame does not name an agent".
+func relayedFrameAgentName(frame relayedFrame) string {
+	if frame.Cleartext && frame.Named {
+		return frame.Info.Name
+	}
+	return ""
+}
+
 // readRelayedFrame reads a relayed channel payload WITHOUT consulting any key.
 //
 // It is total: every payload gets an answer, and an unreadable payload is
@@ -118,32 +152,81 @@ func blindChannelPrincipal(relayID string, chanID uint32) string {
 	return fmt.Sprintf("%s%s/ch%d", relayIDPrefix, relayID, chanID)
 }
 
-// relayedChannelIsCarried answers the DISPOSITION question about one relayed
-// channel: does this hop CARRY it, or is it the ENDPOINT that terminates it?
+// relayedChannelCarries answers the DISPOSITION question about one relayed
+// channel — ONCE — and every later site reads that answer instead of asking
+// again: does this hop CARRY the channel, or is it the ENDPOINT that terminates
+// it?
 //
-// P31-69 — this answer is now asked BEFORE the sealed-handshake dispatch, and
-// that ordering is the fix for P31-68 B1. The question needs no key and no
-// payload: it is the operator's declaration of this server's role, read against
-// the one id the hop can prove for an un-nameable channel (link id + channel
-// number, both server-side facts). Asking it late is what let a carrier answer
-// a sec_hello on a channel it forwards and install the agent's payload keys.
+// P31-74 (P31-68 B1). Until this unit the question was asked at TWO sites under
+// TWO different keys: the handshake guard asked it as
+// relay/<link>/ch<n> (blindChannelPrincipal — all that is provable before a
+// name arrives) while the registration path asked it as relay/<link>/<name>.
+// One operator declaration, two answers: a per-agent relay_all row on the NAME
+// left the guard answering `local`, so the hop negotiated the sealed handshake
+// and installed the payload keys of a channel it then carried.
 //
-// The predicate is deliberately the SAME ONE the arrival path already used
-// (relay_ws.go: `carry := s.forwardPolicyFor(principal) == PolicyRelayAll`), so
-// the two call sites cannot disagree about what "carried" means:
+// THE UNIFICATION. The answer is a property of the CHANNEL, not of whatever id
+// a site happens to hold, so it is computed from the STRONGEST key available at
+// the moment it is first asked and then recorded:
 //
-//   - an ENDPOINT channel (any other policy) is untouched: every frame follows
-//     exactly the path it followed before this unit;
-//   - a CARRIED channel is one whose bytes leave through vc.sink. Once admitted
-//     (vc.blind, agentID set) the sink branch at the top of the read loop owns
-//     them and this predicate is not consulted again;
-//   - a channel an admission decision already named is NOT carried here: its
-//     frames belong to the endpoint path that admitted it.
-func (s *Server) relayedChannelIsCarried(session *relaySession, vc *virtualConn, chanID uint32) bool {
-	if session == nil || vc == nil || vc.blind || vc.agentID != "" {
+//   - a frame that names the agent (sec_hello.agent_id) asks with the composed
+//     id relay/<link>/<name> — the same key registration composes and the same
+//     key the L3 record is filed under, so the answer is the one the operator's
+//     per-agent row was written against;
+//   - a frame with no name yet asks with the channel principal, the only id the
+//     hop can prove. That answer is FINAL for the channel: a hop cannot be the
+//     endpoint for a channel's first frame and its carrier at registration.
+//     That is the whole defect — being both.
+//
+// Both sites still cannot disagree, because the second one does not ask: it
+// reads the record. The predicate is consulted at the handshake guard (before
+// the exchange starts), at the carry/endpoint branch, and at the registration
+// forward branch, and none of them re-derives the answer from its own key.
+//
+// A carried channel is one whose bytes leave through vc.sink. Once admitted
+// (vc.blind, agentID set) the sink branch at the top of the read loop owns
+// them and this predicate is not consulted again. A channel an admission
+// decision already named is NOT carried here: its frames belong to the endpoint
+// path that admitted it.
+func (s *Server) relayedChannelCarries(session *relaySession, vc *virtualConn, chanID uint32, name string) bool {
+	if session == nil || vc == nil || vc.blind {
 		return false
 	}
-	return s.forwardPolicyFor(blindChannelPrincipal(session.relayID, chanID)) == PolicyRelayAll
+	if decided, carries := vc.carryDecision(); decided {
+		return carries
+	}
+	// STRONG vs WEAK key. A name — the frame's own, or the one an exchange has
+	// already been filed under — composes the id registration will use, and an
+	// answer given under it is FINAL for the channel. The channel principal is
+	// the fallback the hop holds while NO name exists yet: it is the only id
+	// provable then, and it is therefore NOT recorded. Recording it would be
+	// the same defect in the other direction — a hop that froze `local` from
+	// the principal and then declined to carry a channel whose registration
+	// named it relay_all (measured: TestP2805_RelayHopForwardedAgentRegisters
+	// Upstream, the v0 fleet-key arm, went red on the first attempt at this
+	// fix). A nameless frame can start no exchange either — a sec_hello names
+	// its agent — so deferring costs no protection: the exchange gate is always
+	// reached with a name in hand.
+	key := blindChannelPrincipal(session.relayID, chanID)
+	final := false
+	if name != "" {
+		// The composed id registration will use, and the key the operator's
+		// per-agent row is keyed by (forwardPolicyFor also falls back to the
+		// trailing name, so a row written by bare name resolves here too).
+		key = relayedL3ID(session.relayID, name)
+		final = true
+	} else if composed := vc.composedID(); composed != "" {
+		// An exchange completed: this channel is an endpoint for life. The
+		// record it installed names the agent, so the answer is final even
+		// though this frame does not.
+		key = composed
+		final = true
+	}
+	carries := s.forwardPolicyFor(key) == PolicyRelayAll
+	if final {
+		vc.recordCarryDecision(carries)
+	}
+	return carries
 }
 
 // blindAdmissionRefusal is the answer an un-nameable channel gets while a deny

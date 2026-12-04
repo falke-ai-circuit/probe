@@ -230,6 +230,24 @@ type virtualConn struct {
 	// Written once, on the handshake goroutine, before the phase becomes
 	// sealed-pending-registration; read-only afterwards.
 	secComposed string
+
+	// P31-74 — THE CARRY DISPOSITION, DECIDED ONCE (P31-68 B1).
+	//
+	// carrySet records that the question "does this hop CARRY this channel?"
+	// has been answered for this channel; carryAll is that answer. They exist
+	// because the question used to be asked at two sites under two different
+	// ids — the channel principal before a name arrived, the composed
+	// relay/<link>/<name> at registration — and a per-agent relay_all row made
+	// those two answers disagree. A hop negotiated the sealed handshake for a
+	// channel it then forwarded: it held the payload keys of a channel it
+	// carried.
+	//
+	// The first answer is the channel's answer for its whole life: an endpoint
+	// for the first frame cannot become a carrier at registration, and a
+	// carrier cannot become an endpoint. Guarded by secMu — written by the read
+	// loop and by the handshake goroutine, read by the read loop's later sites.
+	carrySet bool
+	carryAll bool
 }
 
 // WriteJSON writes a JSON value as a framed message on the relay's
@@ -663,7 +681,28 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 		// list is in force now falls THROUGH to it, which is the same answer
 		// p3123a's deny cell requires and the only answer a hop that cannot
 		// name the peer may give.
-		if s.relayedChannelIsCarried(session, vc, chanID) {
+		// P31-74 — ONE QUESTION, ASKED ONCE, UNDER THE STRONGEST KEY AVAILABLE
+		// (P31-68 B1, the canary gate).
+		//
+		// P31-69 asked this question here under the CHANNEL PRINCIPAL
+		// (relay/<link>/ch<n>) while the registration path asked it under the
+		// COMPOSED id (relay/<link>/<name>). One operator row, two answers: a
+		// per-agent relay_all row on the name left this guard answering `local`,
+		// so the exchange below ran and installed the payload keys of a channel
+		// this hop then carried.
+		//
+		// The name is now read from the frame itself before the question is
+		// asked — from the offer when the frame is one (the transcript binds
+		// sec_hello.agent_id to the registration's name) and from a readable
+		// AgentInfo otherwise. That is a peek, not a negotiation: no pin, no
+		// state, no record. The answer is recorded on the channel, so the
+		// branch below and the registration forward branch read it instead of
+		// re-deriving it from their own key.
+		carryName := relayedFrameAgentName(frame)
+		if hello, offered := s.relayedOfferFor(payload, frame); offered {
+			carryName = hello.AgentID
+		}
+		if s.relayedChannelCarries(session, vc, chanID, carryName) {
 			// A carried channel owns no exchange. If one is in flight — the
 			// policy was flipped to carry mid-handshake — release it with the
 			// ABORT answer, which writes nothing to a peer that has a live
@@ -692,14 +731,24 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 
 			principal := blindChannelPrincipal(session.relayID, chanID)
 
-			// DISPOSITION, decided WITHOUT the payload: does this hop CARRY the
-			// channel or is it the ENDPOINT for it? That is the whole
-			// difference between a hop that must stay blind and an endpoint
-			// that is entitled to open its own agent's frame. The policy is the
-			// operator's declaration of which role this server plays for the
-			// channel; whether an uplink actually answers is decided by
-			// forwardArrival below (nil link ⇒ refused, never served blind).
-			carry := s.forwardPolicyFor(principal) == PolicyRelayAll
+			// DISPOSITION — READ, NOT RE-DERIVED (P31-74 / P31-68 B1).
+			//
+			// This site used to ask the SAME question a second time, under a
+			// DIFFERENT key: `forwardPolicyFor(agentID)` with the composed
+			// relay/<link>/<name>, while the guard above asked it with the
+			// channel principal. An operator's per-agent relay_all row made
+			// the guard answer `local` (so the hop negotiated and installed
+			// the payload keys) and this site answer `relay_all` (so the hop
+			// carried the channel). One channel, two roles, both at once.
+			//
+			// There is now one answer per channel, recorded the first time it
+			// is asked. carryName is the name this frame declares, and it is
+			// the same id registration composes, so asking here would return
+			// the same value — but asking is what allowed the two answers to
+			// diverge, so this site reads instead. A channel that has not been
+			// asked yet (a cleartext frame that names nothing) is asked here,
+			// once, under the name it carries.
+			carry := s.relayedChannelCarries(session, vc, chanID, carryName)
 			if !carry {
 				// ---- ENDPOINT: this server terminates the channel ----------
 				// P31-61 — the SAME dispatch the direct arrival path runs
@@ -1015,7 +1064,19 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					// served here or carried further up OUR uplink. relay_all
 					// recurses; relay and local stop at this server — that is
 					// the whole difference between the two policies.
-					if s.forwardPolicyFor(agentID) == PolicyRelayAll {
+					//
+					// P31-74: the question is NOT asked again here. It was
+					// asked once, at the guard, under this same name — and
+					// asking it a second time with the composed id is exactly
+					// how a per-agent relay_all row produced two answers for
+					// one channel (the guard read `local`, this line read
+					// `relay_all`, and the hop carried a channel whose payload
+					// keys it had just negotiated). This site reads the
+					// channel's recorded disposition; a channel that somehow
+					// reaches here undecided is asked with the name it was
+					// admitted under, which composes the same id the old line
+					// resolved.
+					if s.relayedChannelCarries(session, vc, chanID, bare) {
 						link, ferr := s.forwardArrival(agentID, session.chain, func(p []byte) {
 							_ = vc.WriteMessage(websocket.TextMessage, p)
 						}, payloadRaw)
