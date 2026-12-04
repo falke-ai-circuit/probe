@@ -165,18 +165,30 @@ func blindChannelPrincipal(relayID string, chanID uint32) string {
 // left the guard answering `local`, so the hop negotiated the sealed handshake
 // and installed the payload keys of a channel it then carried.
 //
-// THE UNIFICATION. The answer is a property of the CHANNEL, not of whatever id
-// a site happens to hold, so it is computed from the STRONGEST key available at
-// the moment it is first asked and then recorded:
+// P31-76 (P31-75's re-read). P31-74 unified the SITE but not the PROVENANCE: the
+// key was whatever name a caller handed in, so the guard's answer was final from
+// an offer's CLAIM, and a peer that offered as one name and registered as
+// another had its disposition recorded under the claim. Three tiers now, in
+// order, and the comment says which one each site is:
 //
-//   - a frame that names the agent (sec_hello.agent_id) asks with the composed
-//     id relay/<link>/<name> — the same key registration composes and the same
-//     key the L3 record is filed under, so the answer is the one the operator's
-//     per-agent row was written against;
-//   - a frame with no name yet asks with the channel principal, the only id the
-//     hop can prove. That answer is FINAL for the channel: a hop cannot be the
-//     endpoint for a channel's first frame and its carrier at registration.
-//     That is the whole defect — being both.
+//  1. PROVEN   — the exchange completed: vc.boundName() is the sec_hello.agent_id
+//     the transcript T bound and the peer's K2 signed. This WINS over
+//     any name a caller passes, because after the exchange there is
+//     exactly one name whose keys exist. (P31-75 R5 measured the old
+//     composed branch as unreachable off the loop; it is reachable and
+//     load-bearing now, and a post-exchange frame naming something
+//     else cannot move the answer.)
+//  2. CLAIMED  — a frame names an agent and no exchange has run (the guard's
+//     offer peek; a cleartext first frame; a fleet-sealed v0 frame
+//     that yields no name at all is tier 3). The name is a claim
+//     until the exchange binds it — that is P31-75 R3's measurement —
+//     and it is used because it is the only name available, and
+//     because registration will refuse a different one (relay_ws.go,
+//     the P31-76 binding arm), so the claim cannot outlive its
+//     verification into a divergence.
+//  3. WEAK     — no name at all: the channel principal. NOT recorded, because it
+//     is not a name (P31-74's own note: recording it froze `local` and
+//     broke TestP2805_RelayHopForwardedAgentRegistersUpstream).
 //
 // Both sites still cannot disagree, because the second one does not ask: it
 // reads the record. The predicate is consulted at the handshake guard (before
@@ -195,36 +207,25 @@ func (s *Server) relayedChannelCarries(session *relaySession, vc *virtualConn, c
 	if decided, carries := vc.carryDecision(); decided {
 		return carries
 	}
-	// STRONG vs WEAK key. A name — the frame's own, or the one an exchange has
-	// already been filed under — composes the id registration will use, and an
-	// answer given under it is FINAL for the channel. The channel principal is
-	// the fallback the hop holds while NO name exists yet: it is the only id
-	// provable then, and it is therefore NOT recorded. Recording it would be
-	// the same defect in the other direction — a hop that froze `local` from
-	// the principal and then declined to carry a channel whose registration
-	// named it relay_all (measured: TestP2805_RelayHopForwardedAgentRegisters
-	// Upstream, the v0 fleet-key arm, went red on the first attempt at this
-	// fix). A nameless frame can start no exchange either — a sec_hello names
-	// its agent — so deferring costs no protection: the exchange gate is always
-	// reached with a name in hand.
+	// See the three tiers above. PROVEN beats CLAIMED beats WEAK.
 	key := blindChannelPrincipal(session.relayID, chanID)
 	final := false
-	if name != "" {
-		// The composed id registration will use, and the key the operator's
-		// per-agent row is keyed by (forwardPolicyFor also falls back to the
-		// trailing name, so a row written by bare name resolves here too).
+	if proven := vc.boundName(); proven != "" {
+		// Tier 1. One name exists for this channel's keys, so it is the only key
+		// the answer may be given under — even when this frame names another.
+		key = relayedL3ID(session.relayID, proven)
+		final = true
+	} else if name != "" {
+		// Tier 2. The composed id registration will use, and the key the
+		// operator's per-agent row is keyed by (forwardPolicyFor also falls back
+		// to the trailing name, so a row written by bare name resolves here too).
 		key = relayedL3ID(session.relayID, name)
 		final = true
-	} else if composed := vc.composedID(); composed != "" {
-		// An exchange completed: this channel is an endpoint for life. The
-		// record it installed names the agent, so the answer is final even
-		// though this frame does not.
-		key = composed
-		final = true
 	}
+	// Tier 3 leaves both as they are: principal, not recorded.
 	carries := s.forwardPolicyFor(key) == PolicyRelayAll
 	if final {
-		vc.recordCarryDecision(carries)
+		vc.recordCarryDecision(carries, key)
 	}
 	return carries
 }

@@ -230,6 +230,17 @@ type virtualConn struct {
 	// Written once, on the handshake goroutine, before the phase becomes
 	// sealed-pending-registration; read-only afterwards.
 	secComposed string
+	// secBound is the BARE name the completed exchange bound on this channel:
+	// the sec_hello.agent_id the transcript T was built from, the peer's K2
+	// signature verified over, and the pin was looked up under (P31-76).
+	//
+	// It is the one name this channel's key material belongs to. Registration
+	// must declare the SAME name or the channel is refused (relay_ws.go,
+	// registration arm), which is what makes secComposed, vc.agentID and the
+	// name the L3 record is filed under a single string rather than three
+	// derivations that happen to agree. Written on the handshake goroutine
+	// with secComposed, before the phase flips; read-only afterwards.
+	secBound string
 
 	// P31-74 — THE CARRY DISPOSITION, DECIDED ONCE (P31-68 B1).
 	//
@@ -248,6 +259,12 @@ type virtualConn struct {
 	// loop and by the handshake goroutine, read by the read loop's later sites.
 	carrySet bool
 	carryAll bool
+	// carryDecidedUnder is the id the answer above was resolved from — the
+	// composed relay/<link>/<name> when an exchange had proven the name, the
+	// same composed id when only a claim named the channel, and "" when the
+	// principal answered and nothing was recorded (P31-76). It is kept so
+	// "decided, once" and "decided, once, from THE name" are separable claims.
+	carryDecidedUnder string
 }
 
 // WriteJSON writes a JSON value as a framed message on the relay's
@@ -941,9 +958,58 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 							session.relayID, chanID, RefusalAgentNameShape, reason)
 						continue
 					}
+					// P31-76 — THE REGISTRATION MUST DECLARE THE NAME THE EXCHANGE
+					// PROVED (P31-75's key/identity split).
+					//
+					// A sealed exchange binds exactly one name: sec_hello.agent_id.
+					// That value built the transcript T, the peer's K2 signature
+					// was verified over it, the pin was looked up under it, and the
+					// L3 record was filed under relay/<link>/<that name>. The
+					// registration frame is sealed under THOSE keys and arrives
+					// carrying its own name, and nothing used to compare them: a
+					// peer offered as X, registered declaring Y, was admitted as
+					// relay/<link>/Y with no refusal anywhere, while the payload
+					// keys stayed filed under X. Every operator decision keyed by
+					// name — the carry row, the deny question, the floor — was then
+					// asked about an id whose keys belonged to a different name.
+					//
+					// THE COMPARISON IS HERE AND NOT IN THE EXCHANGE because the
+					// second name does not exist until this frame: negotiateSealedHandshakeOver
+					// runs when the OFFER is consumed, and a relayed offer is the
+					// only source of a name at that moment. Asserting the binding
+					// there would compare a value with itself. (The direct path
+					// makes the same comparison at server_ws.go:370, for the same
+					// reason — registration is where the two names meet.)
+					//
+					// A RECORD WAS INSTALLED BY THE EXCHANGE, so the refusal DROPS
+					// it before answering: recordRelayedL3Session refuses a
+					// collision for the life of the process, so a record left
+					// behind here would lock the proven name out of this link
+					// permanently. "Refused" must mean no keys, not orphaned keys.
+					if proven := vc.boundName(); proven != "" && proven != info.Name {
+						filed := relayedL3ID(session.relayID, proven)
+						s.dropL3Session(filed)
+						s.dropSealedSession(filed)
+						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
+							Code:    RefusalAgentSecPinMismatch,
+							AgentID: filed,
+							Reason: fmt.Sprintf("relay %s channel %d: the sealed exchange proved %q (sec_hello.agent_id, signed) but this registration declares %q — "+
+								"a session's keys are bound to the name that negotiated them, and the record it installed has been dropped",
+								session.relayID, chanID, proven, info.Name),
+						})
+						log.Printf("[server] relay %s channel %d REFUSED: %s (registration declares %q, the exchange proved %q — no record kept)",
+							session.relayID, chanID, RefusalAgentSecPinMismatch, info.Name, proven)
+						continue
+					}
 					// Apply relay prefix: relay/{relay_id}/{agent_name}
 					// bare is the server's record of the name this channel was
 					// admitted under; agentID is the id the topology shows.
+					//
+					// P31-76: `bare` is now the PROVEN name whenever an exchange
+					// completed — the comparison above makes info.Name equal to it
+					// — so this line composes the same id the record was filed
+					// under (vc.composedID) rather than a second derivation that
+					// merely happens to agree.
 					bare := info.Name
 					agentID := bare
 					if agentID == "" {
@@ -952,6 +1018,22 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					}
 					// Prefix with relay path for topology visibility
 					agentID = fmt.Sprintf("relay/%s/%s", session.relayID, agentID)
+					// P31-76 — THE NAMES ARE ONE, ASSERTED RATHER THAN ASSUMED.
+					// The registry id, the record key and the name teardown drops
+					// must be a single string on a negotiated channel. If a future
+					// edit reintroduces a second derivation, this line is where it
+					// becomes visible instead of becoming a split key.
+					if filed := vc.composedID(); filed != "" && filed != agentID {
+						log.Printf("[server] relay %s channel %d: BINDING INVARIANT BROKEN — record filed under %q but this admission composes %q",
+							session.relayID, chanID, filed, agentID)
+						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
+							Code:    RefusalAgentSecPinMismatch,
+							AgentID: filed,
+							Reason: fmt.Sprintf("relay %s channel %d: sealed session filed under %q but registration composes %q — refusing rather than admitting an id whose keys belong to another name",
+								session.relayID, chanID, filed, agentID),
+						})
+						continue
+					}
 					// P31-23: the claim P31-22 recorded is COMPARED here against
 					// the id this server just built, under the operator's
 					// posture (route_verify.go). Placed after the deny question
@@ -1330,8 +1412,35 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 			// unregister / session removal / token expiry — and gated on the
 			// ownership verdict above, so the keys of a live replacement are
 			// not deleted by its predecessor's teardown.
+			//
+			// P31-76 — DROP THE NAME THE RECORD WAS FILED UNDER, not the name
+			// this channel happens to be admitted as. The record is filed from
+			// sec_hello.agent_id (relay_sec.go, recordRelayedL3Session) and this
+			// site used to drop vc.agentID, which is the REGISTRATION's name: on
+			// the split those were two different strings, so the record survived
+			// channel close (P31-75 R2d) and the proof name was then refused
+			// RELAY_CHANNEL_ALREADY_SEALED on every reconnect for the life of
+			// the process. A channel that completed an exchange therefore drops
+			// its composed key, which is the filed spelling by construction.
+			//
+			// THE INVARIANT IS ASSERTED, NOT ASSUMED: on a negotiated channel
+			// the filed key and the admitted id are one string (the registration
+			// arm refuses a mismatch before admission, so nothing else can be
+			// live here). If a future edit reintroduces a second derivation the
+			// log says so and BOTH spellings are dropped — a teardown that
+			// leaves keys behind is the permanent lockout.
 			if owned {
+				filed := vc.composedID()
+				if filed != "" && filed != vc.agentID {
+					log.Printf("[server] relay %s: channel %d CLOSING WITH A SPLIT NAME — record %q, admitted id %q; dropping both",
+						session.relayID, ctrl.ChannelID, filed, vc.agentID)
+					s.dropL3Session(filed)
+					s.dropSealedSession(filed)
+				}
 				s.dropL3Session(vc.agentID)
+				if filed != "" && filed == vc.agentID {
+					s.dropSealedSession(filed)
+				}
 			}
 			if vc.onClose != nil {
 				vc.onClose()

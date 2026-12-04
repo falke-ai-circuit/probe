@@ -330,6 +330,21 @@ func (vc *virtualConn) composedID() string {
 	return vc.secComposed
 }
 
+// boundName is the BARE name the completed exchange PROVED on this channel:
+// the sec_hello.agent_id the transcript T was built from and the peer's K2
+// signature verified over. "" means this channel never completed an exchange,
+// so there is no proven name to bind a registration to.
+//
+// P31-76. This is the one name the channel's key material belongs to. Every
+// other spelling — the guard's peek, the record key, the id registration
+// composes, the id teardown drops — must derive from it, and the registration
+// arm refuses any frame whose declared name is not this one.
+func (vc *virtualConn) boundName() string {
+	vc.secMu.Lock()
+	defer vc.secMu.Unlock()
+	return vc.secBound
+}
+
 // carryDecision reports the channel's recorded carry disposition. decided=false
 // means no site has asked yet — the caller asks once (relayedChannelCarries) and
 // every site after it reads the same answer.
@@ -339,14 +354,31 @@ func (vc *virtualConn) carryDecision() (decided, carries bool) {
 	return vc.carrySet, vc.carryAll
 }
 
-// recordCarryDecision records the channel's carry disposition. First write
-// wins: the question is answered once per channel so a later site cannot reach
-// the opposite conclusion from a different key (P31-74 / P31-68 B1).
-func (vc *virtualConn) recordCarryDecision(carries bool) {
+// carryKey is the id the recorded disposition was decided UNDER. decided=false
+// (carrySet false) means no id: empty.
+//
+// P31-76 records the key beside the answer because "the answer cannot be
+// re-derived" and "the answer cannot be re-derived FROM ANOTHER KEY" are
+// different claims, and only the second one is the defect. A cell can now assert
+// which key the channel's one answer came from instead of inferring it from
+// which name the fixture happened to pass.
+func (vc *virtualConn) carryKey() string {
+	vc.secMu.Lock()
+	defer vc.secMu.Unlock()
+	return vc.carryDecidedUnder
+}
+
+// recordCarryDecision records the channel's carry disposition and the id it was
+// decided under. First write wins: the question is answered once per channel so
+// a later site cannot reach the opposite conclusion from a different key
+// (P31-74 / P31-68 B1), and the key is kept so the provenance is a fact on the
+// channel rather than an assumption about the call order (P31-76).
+func (vc *virtualConn) recordCarryDecision(carries bool, key string) {
 	vc.secMu.Lock()
 	if !vc.carrySet {
 		vc.carrySet = true
 		vc.carryAll = carries
+		vc.carryDecidedUnder = key
 	}
 	vc.secMu.Unlock()
 }
@@ -479,7 +511,7 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 
 	_, err := s.negotiateSealedHandshakeOver(
 		relayedSecIO{s: s, vc: vc, h: h},
-		hello, "", recs,
+		hello, hello.AgentID, recs,
 	)
 
 	aborted := !h.pending()
@@ -487,6 +519,7 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 	vc.sec = nil
 	if err == nil && !aborted {
 		vc.secComposed = composed
+		vc.secBound = hello.AgentID
 		vc.secPhase = secPhaseSealedPendingRegistration
 	} else {
 		vc.secPhase = ""
