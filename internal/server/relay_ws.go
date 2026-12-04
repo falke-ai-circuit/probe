@@ -932,6 +932,36 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 							agentID, session.relayID, chanID, bare)
 						continue
 					}
+					// P31-70 (P31-68 B2) — the payload-seal FLOOR on the RELAYED
+					// path. This is the SECOND caller of the one predicate the
+					// direct arrival path calls at server_ws.go:457; no second
+					// predicate exists, because "one predicate with one caller" is
+					// the defect this unit closes.
+					//
+					// Same place, same semantics as the direct call site: after the
+					// deny question (a revoked peer is refused by its own name under
+					// every posture) and BEFORE admitInbound and registration, so a
+					// refused channel costs no admission slot, mints no identity,
+					// writes no route and creates NO registry row. "Refused" and
+					// "admitted at v0" therefore cannot look the same.
+					//
+					// THE ID IS THE COMPOSED ONE, agentID = relay/<link>/<name>.
+					// That is the key recordRelayedL3Session installs (relay_sec.go,
+					// relayedL3ID — the same composition this line just performed)
+					// and the id the registration is written under, so the question
+					// asked here is exactly the direct path's — "does this peer hold
+					// a LIVE v1 payload session" — against the record this channel's
+					// handshake actually installed. The bare name is not a key on
+					// this transport (p3162's cell asserts l3Session(bare) is nil),
+					// so asking with it would refuse every relayed peer; the channel
+					// principal relay/<link>/ch<n> is a key no handshake ever writes,
+					// so asking with it would bind nothing.
+					if ferr := s.payloadSealFloorRefusal(agentID); ferr != nil {
+						log.Printf("[agent-sec] payload seal REFUSED: relayed agent %s offered v0 under posture %s (link %s channel %d)",
+							agentID, s.PayloadSealPosture(), session.relayID, chanID)
+						s.refuseRelayChannel(session, chanID, ferr)
+						continue
+					}
 					// P21-04: a relayed client is subject to the same
 					// admission as a direct one. Asserted here, at the point
 					// the client would become live, not assumed from the

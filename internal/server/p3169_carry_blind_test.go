@@ -149,7 +149,13 @@ func p3169NextChannelFrame(t *testing.T, conn *websocket.Conn, chanID uint32, d 
 
 // p3169FinishHandshake signs T with K2, sends the finish, and derives the L3
 // role keys the way both shipped ends derive them.
-func p3169FinishHandshake(t *testing.T, conn *websocket.Conn, peer *p3169Peer, chanID uint32, challenge protocol.Envelope) *session.L3RoleKeys {
+//
+// agentID is a parameter because T binds the name the peer composed its hello
+// with (sec_hello.agent_id), and the server builds T from that same value: a
+// caller whose peer is not p3169Bare would otherwise sign a transcript for a
+// different agent and be refused at the signature. P31-69's two call sites pass
+// p3169Bare, exactly what this helper hardcoded before P31-70.
+func p3169FinishHandshake(t *testing.T, conn *websocket.Conn, peer *p3169Peer, agentID string, chanID uint32, challenge protocol.Envelope) *session.L3RoleKeys {
 	t.Helper()
 	var ch struct {
 		ServerID string `json:"server_id"`
@@ -169,7 +175,7 @@ func p3169FinishHandshake(t *testing.T, conn *websocket.Conn, peer *p3169Peer, c
 	}
 	transcript, err := session.BuildTranscript(session.TranscriptInput{
 		MinterID: p3169Minter,
-		AgentID:  p3169Bare,
+		AgentID:  agentID,
 		ServerID: ch.ServerID,
 		EphA:     peer.eph.PublicKey().Bytes(),
 		EphS:     ephS,
@@ -255,7 +261,7 @@ func TestP3169_DualCarrierHoldsNoChannelKeys(t *testing.T) {
 			failures = append(failures, fmt.Sprintf("the carrier answered the hello with %q (a hop that carries must not answer at all)", env.Type))
 		} else {
 			challengeSeen = true
-			keys = p3169FinishHandshake(t, conn, peer, p3169ChanID, env)
+			keys = p3169FinishHandshake(t, conn, peer, p3169Bare, p3169ChanID, env)
 			if next, ok := p3169NextChannelFrame(t, conn, p3169ChanID, 2*time.Second); ok {
 				if e := p3169DecodeFleet(t, next); e.Type == secFrameSealed {
 					sealedSeen = true
@@ -361,7 +367,7 @@ func TestP3169_EndpointStillNegotiates(t *testing.T) {
 	if challenge.Type != secFrameChallenge {
 		t.Fatalf("endpoint answered %q, want sec_challenge", challenge.Type)
 	}
-	keys := p3169FinishHandshake(t, conn, peer, p3169ChanID, challenge)
+	keys := p3169FinishHandshake(t, conn, peer, p3169Bare, p3169ChanID, challenge)
 
 	sealedFrame, ok := p3169NextChannelFrame(t, conn, p3169ChanID, 5*time.Second)
 	if !ok {
