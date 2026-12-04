@@ -61,6 +61,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -69,6 +70,7 @@ import (
 	"github.com/falke-ai-circuit/probe/internal/agent"
 	"github.com/falke-ai-circuit/probe/internal/crypto"
 	"github.com/falke-ai-circuit/probe/internal/relay"
+	"github.com/falke-ai-circuit/probe/internal/session"
 )
 
 const (
@@ -81,6 +83,10 @@ const (
 	// p3151AgentName is the bare name the sealed agent_info carries; its
 	// presence in a decrypted payload is what "recovered the plaintext" means.
 	p3151AgentName = "p3151-victim"
+	// p3151Minter is the minter_id the agent's sec_hello names. The transcript
+	// is built from it, so it is configuration and never a default; the value
+	// is arbitrary and only has to be stable across both ends' T.
+	p3151Minter = "srv-p3151"
 )
 
 // p3151Tee is a recording TCP relay: it forwards bytes both ways and keeps a
@@ -219,28 +225,82 @@ type p3151Rig struct {
 	// hop holds in force — the only thing side (a) of row 1 may build a key
 	// from, so the cell measures the hop's real key rather than a constant.
 	rl *relay.Relay
+	// a is the agent the chain carries. Row 1's fixture asserts on its own
+	// label, so the rig exposes it: an agent that never negotiated would make
+	// the cell measure the v0 floor no matter what the server does.
+	a *agent.Agent
+	// composed is the id this server ADMITTED the victim under on the relayed
+	// channel: relay/<link>/<name>. It is the key the L3 record must live
+	// under, so every row-1 assertion reads the record through it.
+	composed string
 }
+
+// p3151Posture selects what the agent on the chain DOES, and therefore which
+// question the chain can answer.
+type p3151Posture int
+
+const (
+	// p3151Negotiate — the agent offers a sealed session (AgentSec dual, a
+	// minter, the server's K1 pinned, its own K2 pinned server-side). This is
+	// what row 1 needs: an L3 record on the relayed channel, and a payload
+	// frame sealed under keys the transiting hop never derived.
+	//
+	// E2E is OFF on this posture, and that is a MEASURED constraint of this
+	// head rather than a preference: the shipped agent's handshake reader
+	// (internal/agent/agent_sec.go, offerSealedHandshake) parses the
+	// server's frames RAW, and a relayed channel's challenge is written
+	// through writeSealed — fleet-sealed whenever the E2E posture is active
+	// (P31-62 §6.2). With E2E on the client cannot read its own challenge,
+	// treats the endpoint as not answering, and falls back to a plaintext
+	// dial: the rig would be back on the floor while looking wired.
+	// P31-64's cell 1 records the same constraint.
+	p3151Negotiate p3151Posture = iota
+
+	// p3151V0Floor — the pre-P31-10 client: no offer, no AgentSec, E2E on.
+	// The registration crosses the hop fleet-sealed and the hop's operator
+	// token opens it. Requirement D keeps this covered by name instead of by
+	// leaving row 1's rig unable to negotiate.
+	p3151V0Floor
+)
 
 func p3151StartRig(t *testing.T) *p3151Rig {
 	t.Helper()
-	return p3151StartRigWithHopCredential(t, p3151Token)
+	return p3151StartRigWithPosture(t, p3151Token, p3151Negotiate)
 }
 
-// p3151StartRigWithHopCredential builds the same chain with ONE difference:
-// the transiting hop authenticates upstream with hopCred, while the agent and
-// the server seal and open with p3151Token. With hopCred == p3151Token this is
-// the SHIPPED posture — one credential everywhere — and that identity is the
-// finding. With a distinct hopCred it is the posture the secure property
-// describes: a hop that can prove WHO it is without holding a key that opens
-// the frames it carries. Giving the fixture that argument is what makes the
-// two-sided proof reproducible from the cell itself, instead of requiring a
-// source mutation of the cell's assertion.
-func p3151StartRigWithHopCredential(t *testing.T, hopCred string) *p3151Rig {
+// p3151StartV0FloorRig drives the chain with a client that never offers a
+// handshake, so the fleet-key floor has its own named coverage.
+func p3151StartV0FloorRig(t *testing.T) *p3151Rig {
+	t.Helper()
+	return p3151StartRigWithPosture(t, p3151Token, p3151V0Floor)
+}
+
+// p3151StartRigWithPosture builds the chain. The transiting hop authenticates
+// upstream with hopCred, while the agent and the server seal and open with
+// p3151Token. With hopCred == p3151Token this is the SHIPPED posture — one
+// credential everywhere — and that identity is the finding. With a distinct
+// hopCred it is the posture the secure property describes: a hop that can
+// prove WHO it is without holding a key that opens the frames it carries.
+//
+// The agent's wiring is copied from the cells that already negotiate
+// (p3164_relayed_handshake_transport_test.go's cell 1, p3162_sealed_
+// registration_test.go): same AgentSec dual + minter + K1 pin, same K2 pin
+// recorded server-side, same wait for the registration and the sealed state.
+// There is no second way to build a sealed agent here.
+func p3151StartRigWithPosture(t *testing.T, hopCred string, posture p3151Posture) *p3151Rig {
 	t.Helper()
 	srv := NewServer("", p3151Token, t.TempDir()+"/registry.json")
 	srv.mux = http.NewServeMux()
 	srv.mux.HandleFunc("/ws", srv.handleWebSocket)
-	srv.SetE2E(p3151Token, true)
+	if posture == p3151Negotiate {
+		// No E2E: see p3151Negotiate's note — the client cannot read a
+		// fleet-sealed challenge at this head.
+		if err := srv.SetAgentSec(AgentSecDual); err != nil {
+			t.Fatalf("SetAgentSec(dual): %v", err)
+		}
+	} else {
+		srv.SetE2E(p3151Token, true)
+	}
 	if hopCred != p3151Token {
 		// The hop presents a credential of its own, so the server must admit
 		// it — the same path a rotated per-node credential takes.
@@ -278,24 +338,90 @@ func p3151StartRigWithHopCredential(t *testing.T, hopCred string) *p3151Rig {
 		return resp.StatusCode == http.StatusOK
 	})
 
-	a := agent.New(agent.Config{
+	cfg := agent.Config{
 		URL:        "ws://" + relayAddr + "/ws",
 		Mode:       "outbound",
 		Token:      p3151Token,
 		Name:       p3151AgentName,
-		E2EEnabled: true,
+		StateDir:   t.TempDir(),
+		E2EEnabled: posture == p3151V0Floor,
 		BackoffMin: 50 * time.Millisecond,
 		BackoffMax: 200 * time.Millisecond,
-	})
+	}
+	if posture == p3151Negotiate {
+		// The server's K1 is what the agent pins; loading it here is the same
+		// call the handshake makes, so the test pins the key the server signs
+		// with.
+		pin, err := session.LoadOrCreateIdentity(filepath.Dir(srv.serversPath()), srv.peerIdentitySnapshot().ID)
+		if err != nil {
+			t.Fatalf("server K1: %v", err)
+		}
+		cfg.AgentSec = agent.AgentSecDual
+		cfg.AgentSecServerPin = hex.EncodeToString(pin.Pub)
+		cfg.AgentSecMinter = p3151Minter
+	}
+	a := agent.New(cfg)
+	if posture == p3151Negotiate {
+		k2, err := a.K2Identity()
+		if err != nil {
+			t.Fatalf("agent K2: %v", err)
+		}
+		if err := srv.SetAgentSecPin(p3151AgentName, k2.Pub); err != nil {
+			t.Fatalf("pin agent K2: %v", err)
+		}
+	}
 	go func() { _ = a.Run() }()
 	t.Cleanup(a.Stop)
 
-	want := "relay/" + p3151RelayID + "/" + p3151AgentName
-	p2108WaitFor(t, 20*time.Second, "the sealed registration of "+want+" through the hop", func() bool {
-		return p2104RegistryHas(srv, want)
+	composed := "relay/" + p3151RelayID + "/" + p3151AgentName
+	p2108WaitFor(t, 20*time.Second, "the registration of "+composed+" through the hop", func() bool {
+		return p2104RegistryHas(srv, composed)
 	})
 
-	return &p3151Rig{srv: srv, ts: ts, tee: tee, relayAddr: relayAddr, rl: r}
+	rig := &p3151Rig{srv: srv, ts: ts, tee: tee, relayAddr: relayAddr, rl: r, a: a, composed: composed}
+	if posture == p3151Negotiate {
+		p3151AssertNegotiated(t, rig)
+	}
+	return rig
+}
+
+// p3151AssertNegotiated is acceptance item A: the rig must be measured to have
+// NEGOTIATED before any row-1 assertion runs against it.
+//
+// Without this the cell goes quiet in the one failure mode that matters most:
+// an edit that drops the agent's AgentSec (or its pin, or its minter), or that
+// makes the server refuse the offer, leaves a chain that still registers
+// through the hop — on the v0 floor — and row 1 measures the floor again while
+// reading green. Every arm of the assertion is a fact only a completed L3
+// handshake produces:
+//
+//	the L3 record exists under the composed id the server admitted;
+//	that record's AAD names the BARE name the agent sealed with;
+//	the server labels the admitted id v1, not v0;
+//	the agent itself says "sealed".
+func p3151AssertNegotiated(t *testing.T, rig *p3151Rig) {
+	t.Helper()
+	p2108WaitFor(t, 10*time.Second, "the admitted id recorded as sealed", func() bool {
+		return rig.srv.AgentSecState(rig.composed) == AgentSecStateSealed
+	})
+	rec := rig.srv.l3Session(rig.composed)
+	if rec == nil {
+		t.Fatalf("FIXTURE: no L3 record for %q after the relayed registration — the rig did not negotiate, "+
+			"so row 1 would be measuring the v0 floor again (sec_state=%q, payload_seal=%q)",
+			rig.composed, rig.srv.AgentSecState(rig.composed), rig.srv.AgentPayloadSeal(rig.composed))
+	}
+	if rec.aadID != p3151AgentName {
+		t.Fatalf("FIXTURE: L3 record aadID = %q, want the bare name %q — the agent seals against cfg.Name", rec.aadID, p3151AgentName)
+	}
+	if got := rig.srv.AgentPayloadSeal(rig.composed); got != PayloadSealV1 {
+		t.Fatalf("FIXTURE: payload seal for %s = %q, want %q — the record exists but the live channel does not read as v1",
+			rig.composed, got, PayloadSealV1)
+	}
+	if got := rig.a.SecState(); got != "sealed" {
+		t.Fatalf("FIXTURE: agent SecState = %q, want \"sealed\" — the two ends disagree about the session they negotiated", got)
+	}
+	t.Logf("rig negotiated: L3 record under %q (aad=%q, chan %d, kdf %s); agent sec_state=%q; payload_seal=%q",
+		rig.composed, rec.aadID, rec.channelID, rec.kdfName, rig.a.SecState(), rig.srv.AgentPayloadSeal(rig.composed))
 }
 
 // p3151CapturedSealedForm captures the relay→server frame on WIRE SHAPE and
@@ -373,15 +499,31 @@ func p3151CapturedSealedForm(t *testing.T, rig *p3151Rig) (raw, payload, plain [
 }
 
 // p3151DestinationOpens opens a forwarded payload with the DESTINATION-side key
-// holder — the server, through the very decrypt its arrival path calls. Under
-// the shipped fleet key and under per-hop sealing alike, this is the side that
-// is ENTITLED to the plaintext.
+// holder — the side that is ENTITLED to the plaintext — and it does so WITHOUT
+// consuming anything.
+//
+// Two key holders exist, and which one applies is a fact about the frame, not a
+// choice: when the victim negotiated, the record's k_c2s opens it (P31-56); on
+// the v0 floor no record exists and the shared token does (P23-14). The capture
+// therefore asks the dispatch's own question without the dispatch's side
+// effects: session.OpenL3 at the frame's declared seq against the live record,
+// non-committing, because the capture polls the recorded stream repeatedly and
+// the real dispatch would commit seq 1 on the first read and then correctly
+// read every later re-read as a replay of an authentic frame — a link fault
+// manufactured by the measurement itself.
 func p3151DestinationOpens(rig *p3151Rig, payload []byte) ([]byte, error) {
-	plain, active, err := rig.srv.decryptAgentPayload(payload)
-	if !active {
-		return nil, fmt.Errorf("destination side holds no e2e key (posture inactive)")
+	if rec := rig.srv.l3Session(rig.composed); rec != nil {
+		seq, err := session.L3FrameSeq(payload)
+		if err != nil {
+			return nil, err
+		}
+		return session.OpenL3(rec.keys.AgentKey(), rec.aadID, rec.channelID, seq,
+			session.DirC2S, session.L3OriginAgent, payload)
 	}
-	return plain, err
+	if rig.srv.e2eMgr == nil || !rig.srv.e2eMgr.IsActive() {
+		return nil, fmt.Errorf("destination side holds no key (no L3 record and the e2e posture is inactive)")
+	}
+	return rig.srv.e2eMgr.Decrypt(payload)
 }
 
 // p3151RelayKeyOpens is side (a) of the property: the cipher a TRANSITING HOP
@@ -461,4 +603,50 @@ func TestP3151_RelayCannotDecryptPayloadItForwards(t *testing.T) {
 	}
 	t.Fatalf("FIXTURE: the relay's key opened a forwarded frame but not into the victim's agent_info — "+
 		"the capture is aimed at the wrong bytes:\n%s", string(hopPlain))
+}
+
+// TestP3151_V0FloorStillCarriesFleetKey is requirement D: the v0 floor keeps its
+// OWN coverage, by name, instead of being preserved by leaving row 1's rig
+// unable to negotiate.
+//
+// What it measures, stated so nobody mistakes it for a pass about security: a
+// client that never offers a handshake is fleet-sealed under
+// sha256(operator token), the record set is empty for its channel, and the
+// credential the transiting hop MUST hold therefore opens the frame it
+// forwards. That is the floor, and this cell asserts the floor is exactly what
+// it is — the positive control for the row-1 cell's negative.
+//
+// If this ever goes red, the floor changed. That is interesting in both
+// directions and it should be investigated by name rather than discovered as a
+// silent shift in what row 1 is measuring.
+func TestP3151_V0FloorStillCarriesFleetKey(t *testing.T) {
+	rig := p3151StartV0FloorRig(t)
+
+	// The premise of the floor: this client negotiated nothing.
+	if rec := rig.srv.l3Session(rig.composed); rec != nil {
+		t.Fatalf("FIXTURE: the v0-floor client has an L3 record under %q — the rig negotiated, so it is not measuring the floor", rig.composed)
+	}
+	if got := rig.srv.AgentSecState(rig.composed); got != AgentSecStatePlaintext {
+		t.Fatalf("FIXTURE: sec_state for the v0-floor client = %q, want %q", got, AgentSecStatePlaintext)
+	}
+
+	_, payload, plain, chanID := p3151CapturedSealedForm(t, rig)
+	if !bytes.Contains(plain, []byte(`"agent_info"`)) || !bytes.Contains(plain, []byte(p3151AgentName)) {
+		t.Fatalf("FIXTURE: the destination did not open the captured frame into the victim's agent_info:\n%s", string(plain))
+	}
+	if got := rig.srv.AgentPayloadSeal(rig.composed); got != PayloadSealV0 {
+		t.Fatalf("v0 floor row: payload_seal = %q, want %q — the floor must name itself v0 on the row", got, PayloadSealV0)
+	}
+
+	hopPlain, hopErr := p3151RelayKeyOpens(t, rig, payload)
+	if hopErr != nil {
+		t.Fatalf("THE V0 FLOOR MOVED: the hop's credential failed to open a fleet-sealed frame it forwards (%v) — "+
+			"the floor this cell exists to pin is no longer the floor", hopErr)
+	}
+	if !bytes.Contains(hopPlain, []byte(p3151AgentName)) {
+		t.Fatalf("FIXTURE: the hop's key opened the captured frame but not into the victim's agent_info:\n%s", string(hopPlain))
+	}
+	t.Logf("v0 floor holds: channel %d, %d sealed bytes, opened by sha256(hop credential) into the victim's agent_info — "+
+		"no L3 record, payload_seal=%q, sec_state=%q", chanID, len(payload),
+		rig.srv.AgentPayloadSeal(rig.composed), rig.srv.AgentSecState(rig.composed))
 }
