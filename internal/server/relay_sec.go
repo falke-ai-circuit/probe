@@ -527,6 +527,8 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 	//
 	//   -count=1, quiet, the focused 38-cell set   -> 38 of 38 PASS
 	//   -count=8, quiet, the racing cell alone     -> 7 of 8 runs PASS
+	//     same-arm control, unmutated, same protocol -> 8 of 8 PASS, and zero
+	//     ORPHANED RECORD / LOCKOUT / VIABLE-STATE INVARIANT BROKEN
 	//
 	// So the mutation is invisible when the machine is idle: it costs about one
 	// run in eight of the single cell that races, and nothing at all in one pass
