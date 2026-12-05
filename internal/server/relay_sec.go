@@ -531,11 +531,30 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 	// So the mutation is invisible when the machine is idle: it costs about one
 	// run in eight of the single cell that races, and nothing at all in one pass
 	// of the set. Under load (6 busy loops, that cell alone, -count=8) it gave 1
-	// of 8 and 2 of 8 PASS — which is only readable against the control: the
-	// UNMUTATED code passes 5 of 8 on that protocol at this head, so the head
-	// figure is not attributable to the mutation. The mutant separates from its
-	// control only at 0031a1f, where the control passes 7 of 8 and three runs of
-	// the mutant gave 0, 1 and 1 of 8.
+	// of 8 and 2 of 8 PASS. Those figures are only readable against a control,
+	// and the control is NOT the same instrument:
+	//
+	//   the UNMUTATED code also fails on this protocol — 7, 7, 6, 7 of 8 over
+	//   four independent reps at this head — but every red it draws is NO
+	//   REGISTERED ROW, the registration-timing flake. The assertion this cell
+	//   exists to make — ORPHANED RECORD / LOCKOUT / VIABLE-STATE INVARIANT
+	//   BROKEN — fires in 0 of the control's 32 loaded runs and in 28 of the
+	//   mutant's 32. The parent's own 5-of-8 draw decomposes the same way: all
+	//   three of its reds are NO REGISTERED ROW.
+	//
+	// Removing the drop leaves a record no channel names. That IS the mutation's
+	// effect, so the invariant break IS attributable to the mutation. What is
+	// NOT attributable, and must not be compared across the two arms, is the
+	// PASS COUNT: 5 of 8 was one draw of a flaky meter, not the control's value.
+	//
+	// DURABLE LESSON, and seven units were spent learning it on this chain: for
+	// a load-sensitive cell the PASS COUNT is the wrong instrument. The identity
+	// of the failing assertion is the right one. A count compared without its
+	// protocol and without its assertion is the defect this comment exists to
+	// remove, and it was committed here in the shape of an explanation.
+	//
+	// The mutant does also separate by pass count at 0031a1f, where the control
+	// passes 7 of 8 and three runs of the mutant gave 0, 1 and 1 of 8.
 	//
 	// The base pin also shows why no count is quoted from the quiet protocol
 	// either: -count=1 quiet over its 37-cell set gave 37 of 37 PASS in one run
@@ -546,8 +565,17 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 	// M-A — `live := true`, the liveness reach removed — at 8f60907, -count=1,
 	// quiet, over that same 38-cell set: 38 of 38 PASS, identical to the
 	// unmutated control run of the set. M-E — `live := false` — same pin and
-	// protocol: 17 FAIL of 38. (37 and 21 are the cell sets at 0031a1f; the set
-	// HERE is 38, which is how those two numbers used to be wrong.)
+	// protocol: 17 FAIL of 38.
+	//
+	// Where the old numbers came from, because they were wrong in a way worth
+	// keeping: the citation this replaces read "fails 16 of 21", and it was
+	// 16 FAIL read out of a 37-CELL run whose other 21 cells PASSED
+	// (mut_M_E_live_forced_false.log at 0031a1f: RUN=37, PASS=21, FAIL=16,
+	// 37 distinct run names). So 16 FAIL was true, 21 was a PASS count, and it
+	// is 37 that is the 0031a1f set size (that run's six-pattern -run pattern).
+	// Twenty-one is not a set size for this protocol at all — the false claim
+	// survived review because 21 sits beside 37, which IS true, and played no
+	// part in the wrong one. The set at this pin is 38.
 	//
 	// M-A is the correction this comment exists for. The earlier text said the
 	// residual race was "closed by BRACKETING the funnel" and narrated two
