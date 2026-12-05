@@ -514,15 +514,40 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 		hello, hello.AgentID, recs,
 	)
 
-	// P31-87 — WHAT IS MEASURED HERE, NOT WHAT WAS ASSUMED.
+	// P31-87, citations corrected by P31-89 — WHAT IS MEASURED HERE, NOT WHAT
+	// WAS ASSUMED.
 	//
-	// The property holds at this head for ONE reason, and it is the un-gated,
-	// token-guarded drop below. Two mutation runs at 0031a1f name it:
+	// The property rests on the un-gated, token-guarded drop below. That is the
+	// MECHANISM, read from the code. What the mutants measure is how far its
+	// removal is OBSERVABLE, and that turns out to depend entirely on the
+	// protocol, so every figure below carries its pin and its protocol and every
+	// loaded figure carries its control beside it.
 	//
-	//   M-D  drop replaced by `if false`                -> 36 of 37 cells RED.
-	//        The drop is the load-bearing line: an aborted exchange reaches
-	//        it and removes the record that names nothing.
-	//   M-A  `live := true`, the liveness reach removed -> 37 of 37 GREEN.
+	// M-D — this drop replaced by `if false` — at 8f60907:
+	//
+	//   -count=1, quiet, the focused 38-cell set   -> 38 of 38 PASS
+	//   -count=8, quiet, the racing cell alone     -> 7 of 8 runs PASS
+	//
+	// So the mutation is invisible when the machine is idle: it costs about one
+	// run in eight of the single cell that races, and nothing at all in one pass
+	// of the set. Under load (6 busy loops, that cell alone, -count=8) it gave 1
+	// of 8 and 2 of 8 PASS — which is only readable against the control: the
+	// UNMUTATED code passes 5 of 8 on that protocol at this head, so the head
+	// figure is not attributable to the mutation. The mutant separates from its
+	// control only at 0031a1f, where the control passes 7 of 8 and three runs of
+	// the mutant gave 0, 1 and 1 of 8.
+	//
+	// The base pin also shows why no count is quoted from the quiet protocol
+	// either: -count=1 quiet over its 37-cell set gave 37 of 37 PASS in one run
+	// and 36 PASS with 1 FAIL (TestP3184_DowngradeRaceDropsRecord) in the next.
+	// Same pin, same command, two answers. A count that moves with nothing
+	// changed is not a property of the code.
+	//
+	// M-A — `live := true`, the liveness reach removed — at 8f60907, -count=1,
+	// quiet, over that same 38-cell set: 38 of 38 PASS, identical to the
+	// unmutated control run of the set. M-E — `live := false` — same pin and
+	// protocol: 17 FAIL of 38. (37 and 21 are the cell sets at 0031a1f; the set
+	// HERE is 38, which is how those two numbers used to be wrong.)
 	//
 	// M-A is the correction this comment exists for. The earlier text said the
 	// residual race was "closed by BRACKETING the funnel" and narrated two
@@ -540,14 +565,16 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 	//   `live` can then be false — and the same token-guarded drop runs anyway,
 	//   by the same guard on the same id and the same owner.
 	//
-	// So the drop is reached on both orders and the outcome is identical. That
-	// is why M-D (drop disabled) is the mutation that fires and why nothing
-	// distinguishes the two paths by behaviour.
+	// So the drop is reached on both orders and the outcome is identical, and
+	// nothing distinguishes the two paths by behaviour. M-D does not contradict
+	// that — an unobservable difference between two paths is exactly a mutation
+	// that costs a fraction of one racing run and nothing in a quiet pass.
 	//
 	// `if live { return }` is therefore NOT the closure; it is the opposite
 	// guard, and it is load-bearing in its own direction: M-E (`live := false`)
-	// fails 16 of 21, because a completed exchange must not drop the record it
-	// has just installed. Its false branch — clearing secComposed, secBound and
+	// reds 17 of the 38-cell set at 8f60907 under -count=1 quiet, because a
+	// completed exchange must not drop the record it has just installed. Its
+	// false branch — clearing secComposed, secBound and
 	// secPhase, then logging "channel released mid-exchange" — was deleted here
 	// rather than restated. In its only reachable window the entry has ALREADY
 	// left the map, so clearing fields on a channel nothing can name changes no
@@ -573,8 +600,9 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 
 	if err == nil && !aborted {
 		// The read is kept, and only for THIS direction. M-E (`live := false`)
-		// fails 16 of 21: a completed exchange on the channel that is still the
-		// session's entry must return without dropping the record it installed.
+		// reds 17 of the 38 cells at 8f60907, -count=1 quiet: a completed
+		// exchange on the channel that is still the session's entry must return
+		// without dropping the record it installed.
 		// The opposite direction — the channel released mid-exchange — was a
 		// branch that cleared secComposed and logged; no reachable teardown
 		// produces it, so it is gone rather than kept and commented around.
