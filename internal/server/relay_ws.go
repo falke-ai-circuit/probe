@@ -740,6 +740,27 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 			// either disposition below, so nothing the F3 closure refuses can
 			// be carried or terminated here; the path can only refuse more.
 			if s.revocationsInForce() {
+				// P31-80 — THE LIVE NAMELESS DOOR. P31-79 §E named
+				// relay_ws.go:988 as the second of the two pre-binding
+				// refusal sites, but measurement shows :988 is UNREACHABLE
+				// for a negotiated channel: a sealed registration is refused
+				// HERE first, because the frame cannot be opened by a hop
+				// that has no key for it, so the shape branch below never
+				// sees it. The orphan P31-79 measured in Q12/Q13 is this
+				// site's: the exchange installed a record, this refusal
+				// releases the channel, and nothing dropped the record — so
+				// the honest peer's next handshake on this link answers
+				// RELAY_CHANNEL_ALREADY_SEALED for the process life.
+				//
+				// THE SAME IDIOM as the binding arm, and the same ownership
+				// token: a channel that never negotiated has no composed id
+				// and this is a no-op; a channel that did drops only its own
+				// record.
+				if filed := vc.composedID(); filed != "" {
+					if s.dropL3SessionOwnedBy(filed, vc) {
+						s.dropSealedSession(filed)
+					}
+				}
 				s.refuseRelayChannel(session, chanID, blindAdmissionRefusal(session.relayID, chanID))
 				log.Printf("[server] relayed channel relay/%s/ch%d REFUSED: %s (sealed and a deny list is in force — an un-nameable arrival cannot be cleared)",
 					session.relayID, chanID, RefusalAgentRevoked)
@@ -986,6 +1007,31 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					// so pre-upgrade nameless clients keep working unchanged
 					// (TestP3133_NamelessAgentAdmittedWhenNoDenyList).
 					if info.Name == "" && s.revocationsInForce() {
+						// P31-80 — THE NAMELESS BRANCH, MEASURED RATHER THAN
+						// ASSUMED (P31-79 §E named this site as one of the
+						// two doors; the measurement says which one is live).
+						//
+						// This branch is reached only by a READABLE frame: a
+						// SEALED registration on a negotiated channel is
+						// refused earlier, at the blind-admission point above,
+						// because a hop holding no key for the channel cannot
+						// open it to see whether it names anything. So by the
+						// time this branch runs the frame was not sealed —
+						// which means no exchange ran, which means
+						// vc.composedID() is empty and this drop cannot fire.
+						// It is kept as the band, in the SAME IDIOM as the
+						// binding arm and under the same ownership token, so
+						// that a future edit which makes a readable frame
+						// arrive on a negotiated channel cannot silently
+						// reopen the lockout here. The LIVE nameless door —
+						// the one that actually stranded a record — is the
+						// sealed blind-admission refusal above, and that is
+						// where the measurement put the drop.
+						if filed := vc.composedID(); filed != "" {
+							if s.dropL3SessionOwnedBy(filed, vc) {
+								s.dropSealedSession(filed)
+							}
+						}
 						reason := "relayed client declared no name — a server-minted id cannot be on the deny list; set a name on this client"
 						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 							Code:    RefusalAgentNameShape,
@@ -997,6 +1043,21 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 						continue
 					}
 					if reason, bad := relayShapeRefusal(info.Name); bad {
+						// P31-80 — DOOR FIFTH, the same defect as the
+						// nameless branch above and the one P31-79 §E
+						// MEASURED: the registration opened cleanly (right
+						// keys, right AAD) and is refused here for NAME SHAPE,
+						// upstream of the binding comparison at :1037, so this
+						// `continue` left the exchange's record installed and
+						// the honest peer's later handshake answered
+						// RELAY_CHANNEL_ALREADY_SEALED for the process life.
+						// Same idiom as the binding arm; same ownership token,
+						// because it is the only over-drop guard here.
+						if filed := vc.composedID(); filed != "" {
+							if s.dropL3SessionOwnedBy(filed, vc) {
+								s.dropSealedSession(filed)
+							}
+						}
 						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 							Code:    RefusalAgentNameShape,
 							AgentID: fmt.Sprintf("relay/%s/ch%d", session.relayID, chanID),
@@ -1529,12 +1590,31 @@ func (s *Server) handleRelayControl(session *relaySession, payload []byte) {
 			// as written at d903ab8 and cost two prior reads their PASS: this
 			// block is inside the agentID gate (a REGISTERED channel, i.e. one
 			// that ADMITTED), and a channel that negotiated without registering
-			// skipped it entirely. The unregistered case is closed by the two
-			// sites above (channel_close, and the unopenable-registration drop),
-			// and the link-loss case by cleanupRelaySession — each gated on the
-			// RECORD's own ownership token (dropL3SessionOwnedBy). The sentence
-			// is therefore now true by construction and scoped to what this
-			// block actually covers:
+			// skipped it entirely.
+			//
+			// P31-80 — WHICH DOORS ARE ACTUALLY CLOSED, as measured at this head.
+			// The P31-78 wording named "the two sites above (channel_close, and
+			// the unopenable-registration drop)" and that list was INCOMPLETE: it
+			// did not cover a registration that OPENS CLEANLY and is refused for
+			// NAME SHAPE, which P31-79 §E found measured (Q12/Q13: recordGone=
+			// false, and an honest fresh-socket peer answered
+			// RELAY_CHANNEL_ALREADY_SEALED). The full set, each gated on the
+			// RECORD's own ownership token (dropL3SessionOwnedBy), is:
+			//
+			//	1. channel_close on an UNREGISTERED negotiated channel (P31-78)
+			//	2. the unopenable pre-registration frame (P31-78)
+			//	3. link loss before registration — cleanupRelaySession (P31-78)
+			//	4. the SEALED nameless registration while a deny list is in
+			//	   force (P31-80). P31-79 §E named relay_ws.go:988 for this; the
+			//	   measurement puts the live site at ADMISSION POINT 1 instead
+			//	   (a hop with no key for the channel cannot open the frame to
+			//	   discover it names nothing). BOTH carry the drop: :988 as the
+			//	   band for a readable frame, admission point 1 as the live arm.
+			//	5. the NAME-SHAPE refusal, relayShapeRefusal (P31-80, P31-79 §E)
+			//	6. the binding comparison below (P31-76/P31-78)
+			//
+			// So the sentence is true by construction, and now scoped to what
+			// this block actually covers:
 			// A CHANNEL THAT ADMITTED DROPS ITS COMPOSED KEY HERE.
 			//
 			// THE INVARIANT IS ASSERTED, NOT ASSUMED: on a negotiated channel
