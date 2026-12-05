@@ -568,8 +568,8 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 	// protocol: 17 FAIL of 38.
 	//
 	// Where the old numbers came from, because they were wrong in a way worth
-	// keeping: the citation this replaces read "fails 16 of 21", and it was
-	// 16 FAIL read out of a 37-CELL run whose other 21 cells PASSED
+	// keeping: the old citation gave 16 FAIL with 21 as its denominator, over a
+	// 37-CELL run whose other 21 cells PASSED
 	// (mut_M_E_live_forced_false.log at 0031a1f: RUN=37, PASS=21, FAIL=16,
 	// 37 distinct run names). So 16 FAIL was true, 21 was a PASS count, and it
 	// is 37 that is the 0031a1f set size (that run's six-pattern -run pattern).
