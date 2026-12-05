@@ -514,6 +514,47 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 		hello, hello.AgentID, recs,
 	)
 
+	// P31-84 (F1) — THE ABORT DROP IS MADE REACHABLE, AND IT IS NO LONGER
+	// GATED ON `err`.
+	//
+	// At 7fad2d9 the last act was `if err == nil && !aborted { write key }`
+	// followed by `if err == nil { log; return }` and THEN `if aborted { drop }`.
+	// On the racy path err is nil (the abort deletes the CHANNEL; the relay's
+	// LINK socket stays open, so the ack write succeeds) and aborted is true —
+	// so the exchange wrote no key, returned at the `err == nil` line, and never
+	// reached the drop. The record stayed installed with nothing able to name it:
+	// the permanent lockout P31-83 measured (recordGone=false, then
+	// RELAY_CHANNEL_ALREADY_SEALED to every later handshake).
+	//
+	// The correction is ordering inside this function, not a new lock: the
+	// early return is removed and the abort branch now runs for `aborted`
+	// regardless of err. `aborted` is sampled from h.pending(), which abort()
+	// closes, so a channel aborted at any point before this sample drops its
+	// record here.
+	//
+	// The residual interleaving — a door that read composedID() == "" BEFORE the
+	// install, then aborted — is closed by BRACKETING the funnel, not by holding
+	// a lock across the write. After the key is written this goroutine asks one
+	// question: is this channel still the session's live entry? The two parties
+	// therefore read each other's result whatever the order:
+	//   funnel's delete runs first  -> `live` is false here, and this goroutine
+	//                                  drops the record it installed;
+	//   this check runs first       -> the channel is still live, the record stays,
+	//                                  and the funnel (which captures secComposed
+	//                                  after its delete) reads the key and drops.
+	// The check takes channelsMu ALONE — secMu is already released — so the only
+	// lock order in play is channelsMu -> secMu, which the funnel and
+	// cleanupRelaySession already use. It deliberately does NOT hold channelsMu
+	// across the write: the registration arm takes the same lock
+	// (relay_ws.go:1366), so spanning the install with it would put a second
+	// long-lived holder in the registration path for no gain — the bracket below
+	// closes the same interleaving without it.
+	//
+	// NOTE ON TestP3176_MatchingNameStillNegotiates: it times out under CPU load
+	// (5/12 fail at 6 busy loops) on THIS tree and on base 7fad2d9 alike —
+	// measured both ways at -count=12. It is pre-existing load sensitivity, not
+	// an effect of this unit, and the earlier suspicion that this unit caused it
+	// was falsified by that base run.
 	aborted := !h.pending()
 	vc.secMu.Lock()
 	vc.sec = nil
@@ -526,16 +567,34 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 	}
 	vc.secMu.Unlock()
 
-	if err == nil {
-		log.Printf("[relay %s channel %d] sealed session negotiated for %s — L3 record installed, awaiting registration",
+	if err == nil && !aborted {
+		sess.channelsMu.RLock()
+		live := sess.channels[vc.channelID] == vc
+		sess.channelsMu.RUnlock()
+		if live {
+			log.Printf("[relay %s channel %d] sealed session negotiated for %s — L3 record installed, awaiting registration",
+				sess.relayID, vc.channelID, composed)
+			return
+		}
+		// The channel was released between the install and this check: the key
+		// this goroutine just wrote names nothing, and leaving it set would make
+		// the record look nameable to any later reader. Clear it, then drop.
+		vc.secMu.Lock()
+		vc.secComposed = ""
+		vc.secBound = ""
+		vc.secPhase = ""
+		vc.secMu.Unlock()
+		log.Printf("[relay %s channel %d] channel released mid-exchange — dropping the record %q the exchange installed",
 			sess.relayID, vc.channelID, composed)
-		return
+	}
+	// Reached when the exchange was aborted under us, or when it completed on a
+	// channel that is no longer live. Either way nothing can name what was
+	// installed, so it dies here — under the record's own ownership token, so a
+	// replacement's record under the same composed id is left alone.
+	if s.dropL3SessionOwnedBy(composed, vc) {
+		s.dropSealedSession(composed)
 	}
 	if aborted {
-		// The channel is gone. Nothing is written to a peer that no longer has
-		// one; the keys this exchange derived die with it.
-		s.dropL3Session(composed)
-		s.dropSealedSession(composed)
 		log.Printf("[relay %s channel %d] handshake aborted with the channel (%v)", sess.relayID, vc.channelID, err)
 		return
 	}

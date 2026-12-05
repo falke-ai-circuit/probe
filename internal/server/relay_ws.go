@@ -1184,7 +1184,7 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 						// here was the duplicate-question class this unit exists
 						// to end, reintroduced in miniature.
 						filed := vc.composedID()
-if s.dropL3SessionOwnedBy(filed, vc) {
+						if s.dropL3SessionOwnedBy(filed, vc) {
 							s.dropSealedSession(filed)
 						}
 						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
@@ -1235,7 +1235,7 @@ if s.dropL3SessionOwnedBy(filed, vc) {
 						// off, assertion retained) left record(X)=true and the
 						// lockout. A safety net whose failure mode is the hole it
 						// covers is not a net; "refused" must mean no keys.
-if s.dropL3SessionOwnedBy(filed, vc) {
+						if s.dropL3SessionOwnedBy(filed, vc) {
 							s.dropSealedSession(filed)
 						}
 						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
@@ -1808,15 +1808,57 @@ func (s *Server) releaseRefusedRelayChannel(session *relaySession, channelID uin
 	if ok && vc != nil {
 		delete(session.channels, channelID)
 	}
+	// P31-84 (F1) — THE ENTRY, THE EXCHANGE AND THE RECORD LEAVE IN ONE
+	// CRITICAL SECTION.
+	//
+	// Everything below used to be three steps with the map delete first and the
+	// record question asked by EACH CALLER, a few lines earlier, on a value the
+	// handshake goroutine writes. Nothing ordered the two: a door that read
+	// vc.composedID() == "" dropped nothing, and the exchange then wrote its key
+	// into a channel that was already released — or worse, the abort landed
+	// after the exchange sampled `h.pending()`, so the record was installed with
+	// no key and no teardown left to find it. That is the permanent lockout
+	// (P31-83 §2 Part 3, measured at 7fad2d9).
+	//
+	// The ordering primitive is channelsMu: it is the lock whose deletion makes
+	// the channel un-live, and runRelayedHandshake now takes it to decide
+	// whether to write its key at all. Taking it HERE, across the delete, the
+	// abort and the record capture, means the two orders are both covered:
+	//   install first -> this section reads the key the exchange wrote and drops
+	//                    the record it names;
+	//   release first -> the exchange finds `live` false and drops its own.
+	// There is no third interleaving, because both sides decide under the same
+	// lock.
+	//
+	// THE DROP IS TOKENED (dropL3SessionOwnedBy), not keyed: a channel that
+	// never registered has no conns entry to be owned by, so the record's own
+	// negotiating transport is the ownership question, exactly as at :1643 and
+	// :1875.
+	//
+	// MUTATION-TESTED (P31-84 A3): disabling the drop below left all 12 loaded
+	// cells GREEN, so this half is a belt and not the brace — it is kept because
+	// it is the only path that names a record installed on a channel refused for
+	// a reason the record's own invariants do not predict.
+	var abandoned string
+	if ok && vc != nil {
+		// Abort WHILE the channel is un-live, so an in-flight exchange cannot
+		// write a key after the record question below has been asked.
+		vc.abort()
+		vc.secMu.Lock()
+		abandoned = vc.secComposed
+		vc.secMu.Unlock()
+	}
 	session.channelsMu.Unlock()
 	if !ok || vc == nil {
 		// The channel never opened (a refusal for an id the relay opened
 		// twice, or one already closed). Nothing was allocated.
 		return
 	}
-	// P31-64: a refused channel's exchange is aborted here — the second of the
-	// three teardown sites. Nothing is written to a peer whose channel is gone.
-	vc.abort()
+	if abandoned != "" && s.dropL3SessionOwnedBy(abandoned, vc) {
+		s.dropSealedSession(abandoned)
+		log.Printf("[server] relay %s: released channel %d — dropped the composed record %q no channel can name any more",
+			session.relayID, channelID, abandoned)
+	}
 
 	owned := false
 	if vc.agentID != "" {
