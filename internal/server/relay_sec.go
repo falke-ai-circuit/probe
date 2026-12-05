@@ -514,47 +514,51 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 		hello, hello.AgentID, recs,
 	)
 
-	// P31-84 (F1) — THE ABORT DROP IS MADE REACHABLE, AND IT IS NO LONGER
-	// GATED ON `err`.
+	// P31-87 — WHAT IS MEASURED HERE, NOT WHAT WAS ASSUMED.
 	//
-	// At 7fad2d9 the last act was `if err == nil && !aborted { write key }`
-	// followed by `if err == nil { log; return }` and THEN `if aborted { drop }`.
-	// On the racy path err is nil (the abort deletes the CHANNEL; the relay's
-	// LINK socket stays open, so the ack write succeeds) and aborted is true —
-	// so the exchange wrote no key, returned at the `err == nil` line, and never
-	// reached the drop. The record stayed installed with nothing able to name it:
-	// the permanent lockout P31-83 measured (recordGone=false, then
-	// RELAY_CHANNEL_ALREADY_SEALED to every later handshake).
+	// The property holds at this head for ONE reason, and it is the un-gated,
+	// token-guarded drop below. Two mutation runs at 0031a1f name it:
 	//
-	// The correction is ordering inside this function, not a new lock: the
-	// early return is removed and the abort branch now runs for `aborted`
-	// regardless of err. `aborted` is sampled from h.pending(), which abort()
-	// closes, so a channel aborted at any point before this sample drops its
-	// record here.
+	//   M-D  drop replaced by `if false`                -> 36 of 37 cells RED.
+	//        The drop is the load-bearing line: an aborted exchange reaches
+	//        it and removes the record that names nothing.
+	//   M-A  `live := true`, the liveness reach removed -> 37 of 37 GREEN.
 	//
-	// The residual interleaving — a door that read composedID() == "" BEFORE the
-	// install, then aborted — is closed by BRACKETING the funnel, not by holding
-	// a lock across the write. After the key is written this goroutine asks one
-	// question: is this channel still the session's live entry? The two parties
-	// therefore read each other's result whatever the order:
-	//   funnel's delete runs first  -> `live` is false here, and this goroutine
-	//                                  drops the record it installed;
-	//   this check runs first       -> the channel is still live, the record stays,
-	//                                  and the funnel (which captures secComposed
-	//                                  after its delete) reads the key and drops.
-	// The check takes channelsMu ALONE — secMu is already released — so the only
-	// lock order in play is channelsMu -> secMu, which the funnel and
-	// cleanupRelaySession already use. It deliberately does NOT hold channelsMu
-	// across the write: the registration arm takes the same lock
-	// (relay_ws.go:1366), so spanning the install with it would put a second
-	// long-lived holder in the registration path for no gain — the bracket below
-	// closes the same interleaving without it.
+	// M-A is the correction this comment exists for. The earlier text said the
+	// residual race was "closed by BRACKETING the funnel" and narrated two
+	// orders. Read the teardown sites: the ones that can meet a mid-exchange
+	// channel all reach vc.abort() — channel_close, link loss, the refusal
+	// funnel — and the revoke sweep skips a channel with no name, which is
+	// exactly a channel mid-exchange. Two of those sites delete the map entry
+	// FIRST and abort after (channel_close at relay_ws.go:1610 then :1618; the
+	// funnel deletes, then aborts under the same channelsMu hold), so the order
+	// is not "abort always wins the sample". What that means is stated exactly:
 	//
-	// NOTE ON TestP3176_MatchingNameStillNegotiates: it times out under CPU load
-	// (5/12 fail at 6 busy loops) on THIS tree and on base 7fad2d9 alike —
-	// measured both ways at -count=12. It is pre-existing load sensitivity, not
-	// an effect of this unit, and the earlier suspicion that this unit caused it
-	// was falsified by that base run.
+	//   in the ordinary order the abort lands before this sample, `aborted` is
+	//   true, the block below is skipped, and the drop runs on the abort path;
+	//   in the delete-before-abort window the sample can still read pending,
+	//   `live` can then be false — and the same token-guarded drop runs anyway,
+	//   by the same guard on the same id and the same owner.
+	//
+	// So the drop is reached on both orders and the outcome is identical. That
+	// is why M-D (drop disabled) is the mutation that fires and why nothing
+	// distinguishes the two paths by behaviour.
+	//
+	// `if live { return }` is therefore NOT the closure; it is the opposite
+	// guard, and it is load-bearing in its own direction: M-E (`live := false`)
+	// fails 16 of 21, because a completed exchange must not drop the record it
+	// has just installed. Its false branch — clearing secComposed, secBound and
+	// secPhase, then logging "channel released mid-exchange" — was deleted here
+	// rather than restated. In its only reachable window the entry has ALREADY
+	// left the map, so clearing fields on a channel nothing can name changes no
+	// observable state, and the fall-through drop that followed is the same
+	// token-guarded drop either way. A branch with no failure mode, promoted by
+	// a comment as the closure mechanism, is the same defect as the guard.
+	//
+	// What this does NOT claim: the window between recordL3's install and the
+	// drop below is still observable (p3184OrphanRecords samples it) and the
+	// drop is asynchronous with respect to the refusal that caused it. The
+	// invariant is terminal, not instantaneous.
 	aborted := !h.pending()
 	vc.secMu.Lock()
 	vc.sec = nil
@@ -568,6 +572,12 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 	vc.secMu.Unlock()
 
 	if err == nil && !aborted {
+		// The read is kept, and only for THIS direction. M-E (`live := false`)
+		// fails 16 of 21: a completed exchange on the channel that is still the
+		// session's entry must return without dropping the record it installed.
+		// The opposite direction — the channel released mid-exchange — was a
+		// branch that cleared secComposed and logged; no reachable teardown
+		// produces it, so it is gone rather than kept and commented around.
 		sess.channelsMu.RLock()
 		live := sess.channels[vc.channelID] == vc
 		sess.channelsMu.RUnlock()
@@ -576,21 +586,12 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 				sess.relayID, vc.channelID, composed)
 			return
 		}
-		// The channel was released between the install and this check: the key
-		// this goroutine just wrote names nothing, and leaving it set would make
-		// the record look nameable to any later reader. Clear it, then drop.
-		vc.secMu.Lock()
-		vc.secComposed = ""
-		vc.secBound = ""
-		vc.secPhase = ""
-		vc.secMu.Unlock()
-		log.Printf("[relay %s channel %d] channel released mid-exchange — dropping the record %q the exchange installed",
-			sess.relayID, vc.channelID, composed)
 	}
-	// Reached when the exchange was aborted under us, or when it completed on a
-	// channel that is no longer live. Either way nothing can name what was
-	// installed, so it dies here — under the record's own ownership token, so a
-	// replacement's record under the same composed id is left alone.
+	// The one drop. On every reachable order the exchange arrives here because
+	// `aborted` is true (see the comment above), and `composed` names nothing
+	// any channel answers for. Under the record's own ownership token, so a
+	// replacement's record under the same composed id is left alone —
+	// TestP3187_AbortDropLeavesReplacementRecord is the cell that holds it.
 	if s.dropL3SessionOwnedBy(composed, vc) {
 		s.dropSealedSession(composed)
 	}
