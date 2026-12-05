@@ -655,6 +655,36 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 		// this unit the decrypt of a plaintext frame failed and produced this
 		// exact answer. Removing the decrypt must not remove the rule with it.
 		if frame.Cleartext && s.e2eMgr != nil && s.e2eMgr.IsActive() {
+			// P31-82 — DOOR 1 OF THE ORPHAN SET: THE DOWNGRADE REFUSAL DROPPED
+			// NOTHING. The drop is INSIDE this arm and must stay inside it: the
+			// block is a refusal's teardown, not a per-frame housekeeping step,
+			// and an unconditional copy above the condition would drop a live
+			// channel's record on its first sealed frame.
+			//
+			// This arm runs BEFORE the handshake dispatch and before every
+			// admission point, so it sees channels of BOTH kinds: an unregistered
+			// one that completed the exchange (composedID() set, agentID "") and
+			// an admitted one. For either, the refusal below tears the channel
+			// down through releaseRefusedRelayChannel, whose owned block clears
+			// route/link/registry/session/token and — deliberately, see its
+			// comment — no payload record. Nothing else dropped it either, so one
+			// readable frame left the exchange's record installed under a key no
+			// live channel answers for, and recordRelayedL3Session refuses a
+			// collision for the life of the process: the proven name was answered
+			// RELAY_CHANNEL_ALREADY_SEALED on every later handshake on this link.
+			// Measured at f1391d4 by TestP3182_CleartextDowngradeDropsRecord.
+			//
+			// Same idiom as the four doors before it — the record's own ownership
+			// token, never a bare key — so a live replacement that already owns
+			// this id keeps its keys. The gate is the COMPOSED ID and not
+			// agentID == "": a registered channel owns its record under the same
+			// composed id and orphans it exactly the same way here.
+			if filed := vc.composedID(); filed != "" {
+				if s.dropL3SessionOwnedBy(filed, vc) {
+					s.dropSealedSession(filed)
+					log.Printf("[server] relay %s channel %d: plaintext frame refused — dropped the composed record %q it can no longer admit", session.relayID, chanID, filed)
+				}
+			}
 			s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 				Code:    "E2E_KEY_REQUIRED",
 				AgentID: blindChannelPrincipal(session.relayID, chanID),
@@ -810,6 +840,19 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					// five audit fields are the local line only.
 					log.Printf("[server] relay %s channel %d: L3 seq fault at this ENDPOINT — channel torn down (%v)",
 						session.relayID, chanID, derr)
+					// P31-82 — DOOR 2, THE PRE-REGISTRATION SEQ FAULT. The twin at
+					// the `!frame.Cleartext` dispatch carries the same block; they
+					// are two branches, not one line, and a fix in one leaves the
+					// other a door. The ledger says this channel is unrecoverable,
+					// so the channel dies here — and the record the exchange
+					// installed used to survive the channel that owned it, keeping
+					// the proven name reserved on this link for the process life.
+					if filed := vc.composedID(); filed != "" {
+						if s.dropL3SessionOwnedBy(filed, vc) {
+							s.dropSealedSession(filed)
+							log.Printf("[server] relay %s channel %d: seq fault — dropped the composed record %q of the channel it tore down", session.relayID, chanID, filed)
+						}
+					}
 					s.releaseRefusedRelayChannel(session, chanID)
 					continue
 				case relayedOpenL3Drop:
@@ -882,6 +925,21 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					log.Printf("[server] relay %s channel %d REFUSED: E2E_KEY_REQUIRED (sealed, endpoint holds no key)", session.relayID, chanID)
 					continue
 				case relayedOpenNotEnvelope:
+					// P31-82 — DOOR 3: the frame OPENED under the record's own keys
+					// at the next seq (so it authenticated and the ledger
+					// committed) and its plaintext is not an envelope. The refusal
+					// below releases the channel; nothing dropped the record the
+					// exchange had just installed, so the proven name stayed
+					// reserved and every later handshake answered
+					// RELAY_CHANNEL_ALREADY_SEALED for the life of the process.
+					// Fourteen bytes the relay can mint, no key, no forgery.
+					// Measured at f1391d4 by TestP3182_NotEnvelopeDropsRecord.
+					if filed := vc.composedID(); filed != "" {
+						if s.dropL3SessionOwnedBy(filed, vc) {
+							s.dropSealedSession(filed)
+							log.Printf("[server] relay %s channel %d: non-envelope frame refused — dropped the composed record %q it can never admit", session.relayID, chanID, filed)
+						}
+					}
 					s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 						Code:    "E2E_KEY_REQUIRED",
 						AgentID: principal,
@@ -961,6 +1019,18 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 				// channel_close tears one down, and the peer is told nothing.
 				log.Printf("[server] relay %s channel %d: L3 seq fault at this ENDPOINT — channel torn down (%v)",
 					session.relayID, chanID, derr)
+				// P31-82 — DOOR 2, THE SECOND DISPATCH SITE (a REGISTERED channel).
+				// releaseRefusedRelayChannel clears the route, the link's live set,
+				// the registry row, the session and the token for a channel that
+				// owns its conns entry — and no payload record, deliberately. So a
+				// registered channel's seq fault also stranded its keys, and the
+				// name it registered could never be taken on this link again.
+				if filed := vc.composedID(); filed != "" {
+					if s.dropL3SessionOwnedBy(filed, vc) {
+						s.dropSealedSession(filed)
+						log.Printf("[server] relay %s channel %d: seq fault — dropped the composed record %q of the channel it tore down", session.relayID, chanID, filed)
+					}
+				}
 				s.releaseRefusedRelayChannel(session, chanID)
 				continue
 			case relayedOpenL3Drop:
@@ -1007,26 +1077,34 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					// so pre-upgrade nameless clients keep working unchanged
 					// (TestP3133_NamelessAgentAdmittedWhenNoDenyList).
 					if info.Name == "" && s.revocationsInForce() {
-						// P31-80 — THE NAMELESS BRANCH, MEASURED RATHER THAN
-						// ASSUMED (P31-79 §E named this site as one of the
-						// two doors; the measurement says which one is live).
+						// P31-82 — DEAD BY CONSTRUCTION, AND NOW SAID SO.
 						//
-						// This branch is reached only by a READABLE frame: a
-						// SEALED registration on a negotiated channel is
-						// refused earlier, at the blind-admission point above,
-						// because a hop holding no key for the channel cannot
-						// open it to see whether it names anything. So by the
-						// time this branch runs the frame was not sealed —
-						// which means no exchange ran, which means
-						// vc.composedID() is empty and this drop cannot fire.
-						// It is kept as the band, in the SAME IDIOM as the
-						// binding arm and under the same ownership token, so
-						// that a future edit which makes a readable frame
-						// arrive on a negotiated channel cannot silently
-						// reopen the lockout here. The LIVE nameless door —
-						// the one that actually stranded a record — is the
-						// sealed blind-admission refusal above, and that is
-						// where the measurement put the drop.
+						// P31-80 correctly measured that the LIVE nameless door is
+						// ADMISSION POINT 1 (the sealed blind-admission refusal
+						// above) and left this branch as a band. It then explained
+						// the band with a mechanism that cannot occur: it claimed
+						// the gate is reachable only by a READABLE frame and
+						// concluded "no exchange ran, so composedID() is empty".
+						// The conclusion is right; the stated route is not. A
+						// readable (cleartext) frame on a composed channel is
+						// refused ABOVE, by the downgrade arm at the top of this
+						// loop, on every E2E-active server — the only shipped
+						// posture — and under `--e2e=false` no sealed exchange
+						// completes while a deny list is in force (admission point
+						// 1 refuses the hello), so no composed id can exist
+						// either. Both branches measured by P31-81 §B1 and
+						// re-derived from this file at f1391d4.
+						//
+						// So this arm is UNREACHABLE under both shipped postures
+						// and the drop below is a band no execution can fire. It is
+						// kept, under the record's own token, for ONE reason: a
+						// future edit that lets a readable frame reach a composed
+						// channel would otherwise reopen the lockout here silently,
+						// and the band costs one nil check on a path that already
+						// returned an error. It is NOT part of the door set and no
+						// cell can turn it RED — a control for it would be the
+						// fifth no-failure-mode control in this chain. Every door
+						// this unit closes has a cell that fails without its fix.
 						if filed := vc.composedID(); filed != "" {
 							if s.dropL3SessionOwnedBy(filed, vc) {
 								s.dropSealedSession(filed)
@@ -1106,8 +1184,9 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 						// here was the duplicate-question class this unit exists
 						// to end, reintroduced in miniature.
 						filed := vc.composedID()
-						s.dropL3Session(filed)
-						s.dropSealedSession(filed)
+if s.dropL3SessionOwnedBy(filed, vc) {
+							s.dropSealedSession(filed)
+						}
 						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 							Code:    RefusalAgentSecPinMismatch,
 							AgentID: filed,
@@ -1156,8 +1235,9 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 						// off, assertion retained) left record(X)=true and the
 						// lockout. A safety net whose failure mode is the hole it
 						// covers is not a net; "refused" must mean no keys.
-						s.dropL3Session(filed)
-						s.dropSealedSession(filed)
+if s.dropL3SessionOwnedBy(filed, vc) {
+							s.dropSealedSession(filed)
+						}
 						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 							Code:    RefusalAgentSecPinMismatch,
 							AgentID: filed,
@@ -1176,6 +1256,37 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					// never becomes live. Under the shipped default (off) this
 					// returns without reading the claim at all.
 					if ferr := s.applyRouteVerify(session, chanID, vc, agentID); ferr != nil {
+						// P31-82 — DOOR 4: THE ROUTE-VERIFY REFUSAL DROPPED
+						// NOTHING, UNDER EVERY `enforce` POSTURE.
+						//
+						// The claim is written by the RELAY on channel_open, before
+						// any exchange, so a mismatching claim needs no cooperation
+						// from the agent: negotiate, register, and this arm refuses
+						// a channel that is holding the record the exchange
+						// installed. The refusal below released the channel and left
+						// the record — RELAY_CHANNEL_ALREADY_SEALED for every later
+						// handshake for that name on this link, for the life of the
+						// process. Measured at f1391d4 by
+						// TestP3182_RouteVerifyDropsRecord.
+						//
+						// THE DROP IS NOT INSIDE applyRouteVerify and must not move
+						// there: that function is bookkeeping plus a verdict, and
+						// under `warn` it returns nil after recording a mismatch — a
+						// drop there would tear down a channel the posture says to
+						// ADMIT. The drop belongs to the branch that acts on the
+						// verdict, so it holds under `enforce` set by any route: the
+						// CLI flag, the API, or a test.
+						//
+						// vc.agentID is still "" here (it is written after
+						// admitInbound), so the composed id is the channel's only
+						// name and the ownership token is what keeps a replacement's
+						// record out of this channel's teardown.
+						if filed := vc.composedID(); filed != "" {
+							if s.dropL3SessionOwnedBy(filed, vc) {
+								s.dropSealedSession(filed)
+								log.Printf("[server] relay %s channel %d: route-verify refusal — dropped the composed record %q it can never admit", session.relayID, chanID, filed)
+							}
+						}
 						s.refuseRelayChannel(session, chanID, ferr)
 						log.Printf("[server] relayed agent %s REFUSED: %s (route verify=%s, link %s channel %d)",
 							agentID, RefusalAgentRouteIDMismatch, s.RouteVerifyPosture(), session.relayID, chanID)
