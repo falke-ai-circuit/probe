@@ -348,33 +348,93 @@ func (s *Server) bindRelayIdentity(relayID, presented, relayFP string) (RelayIde
 			Reason:  fmt.Sprintf("relay %s presented no credential but has a bound per-node identity", relayID),
 		}
 	}
+	// P31-118: WHICH verdict the presented value earns, computed before the
+	// list walk so the admission below states its evidence instead of relying
+	// on where a value happens to sit in `known`.
+	//
+	// `known` is NOT ordered by construction: the restart branch writes exactly
+	// one entry — whichever credential the node reconnected with — so "known[0]
+	// is the current credential" is false in the state this unit is about.
+	presentedFP := tokenFingerprint(presented)
+	presentedIsCurrent := rec.TokenFP != "" && subtle.ConstantTimeCompare([]byte(presentedFP), []byte(rec.TokenFP)) == 1
+
+	matched := false
 	for _, sec := range known {
 		if subtle.ConstantTimeCompare([]byte(sec), []byte(presented)) == 1 {
-			rec.TokenFPVerified = true
-			// P31-110F (expiry), the same rule as the restart branch above: a
-			// reconnect with the CURRENT credential proves the node took the
-			// rotation, so the grace is spent. Before this, every successful
-			// rotation left an accepted previous credential in the list until a
-			// later rotation overwrote it — an open door on a node that never
-			// came back. Applied only when the presented value IS the current
-			// one; a grace reconnect leaves the grace intact for its own reuse.
-			if rec.TokenFP != "" && tokenFingerprint(presented) == rec.TokenFP && rec.PreviousTokenFP != "" {
-				log.Printf("[relay-identity] rotation grace spent for relay %s (previous=%s cleared after the current credential reconnected)", relayID, rec.PreviousTokenFP)
-				rec.PreviousTokenFP = ""
-				s.relaySecrets[relayID] = []string{sec}
-			}
-			if relayFP != "" {
-				rec.RelayFingerprint = relayFP
-			}
-			s.persistRelayIdentitiesLocked()
-			return *rec, nil
+			matched = true
+			break
 		}
 	}
-	return RelayIdentity{}, &ForwardRefusalError{
-		Code:    RefusalCredential,
-		AgentID: relayID,
-		Reason:  fmt.Sprintf("credential presented for relay %s does not match its bound identity (token_fp mismatch)", relayID),
+	// P31-118: admission by FINGERPRINT against the record, not only by the
+	// in-memory list. This is the restart branch's own verdict reached on the
+	// live path: the record's current fingerprint says which credential is in
+	// force, and a value that hashes to it IS that credential — the same
+	// one-way test the restart branch makes against the same field, because no
+	// plaintext of it survives a process boundary either way.
+	//
+	// THE DEFECT THIS CLOSES (P31-110F gate finding A2; pre-existing at
+	// 47b6a38): the node rotates, misses the push, and the server restarts. It
+	// reconnects on its PREVIOUS credential, the restart branch admits it (the
+	// grace) and narrows the list to exactly that value — after which the live
+	// loop admitted the pre-rotation credential and REFUSED the current one,
+	// i.e. the node was locked out of the credential the operator had just
+	// minted until one more bounce emptied the list. A lost push plus a bounce
+	// was an outage that read as a credential failure.
+	//
+	// THE SHAPE REJECTED, and why: re-pushing the current credential on a grace
+	// reconnect. The plaintext of rec.TokenFP does not exist in this process —
+	// only its fingerprint is persisted, by design — so the only way to "send
+	// the current credential again" is to MINT a new one, which invalidates a
+	// credential the operator may be holding and turns a reconnect into an
+	// unannounced re-key. Comparing the fingerprint admits exactly the
+	// credential the record already names and mints nothing.
+	//
+	// THE BANK IS UNCHANGED AND STAYS ONE FINGERPRINT WIDE. Admission still
+	// requires the presented value to hash to THIS id's own record — the loop
+	// grants no relay id either way, and a cross-id credential is refused in
+	// both. The fleet token is EXCLUDED explicitly, because rotation retires it
+	// as a principal on that node (P31-110F): a record that was adopted under
+	// the fleet token and then rotated has a per-node current fingerprint, and
+	// its grace value is empty, so this branch can never re-open the fleet door
+	// that TestP3110F_RotationRetiresFleetToken closed.
+	admitByRecord := !matched &&
+		presentedIsCurrent &&
+		rec.TokenFPScope == CredentialScopePerNode &&
+		subtle.ConstantTimeCompare([]byte(rec.TokenFP), []byte(tokenFingerprint(s.token))) != 1
+
+	if !matched && !admitByRecord {
+		return RelayIdentity{}, &ForwardRefusalError{
+			Code:    RefusalCredential,
+			AgentID: relayID,
+			Reason:  fmt.Sprintf("credential presented for relay %s does not match its bound identity (token_fp mismatch)", relayID),
+		}
 	}
+
+	rec.TokenFPVerified = true
+	// P31-110F (expiry), the same rule as the restart branch above: a
+	// reconnect with the CURRENT credential proves the node took the
+	// rotation, so the grace is spent. Before this, every successful
+	// rotation left an accepted previous credential in the list until a
+	// later rotation overwrote it — an open door on a node that never
+	// came back. Applied only when the presented value IS the current
+	// one; a grace reconnect leaves the grace intact for its own reuse.
+	if presentedIsCurrent && rec.PreviousTokenFP != "" {
+		log.Printf("[relay-identity] rotation grace spent for relay %s (previous=%s cleared after the current credential reconnected)", relayID, rec.PreviousTokenFP)
+		rec.PreviousTokenFP = ""
+		s.relaySecrets[relayID] = []string{presented}
+	} else if admitByRecord {
+		// The list held the PREVIOUS credential — that is why the walk above
+		// missed — so it is replaced by the one the record names and the node
+		// just proved it holds. Nothing is added to the record and no
+		// fingerprint moves: the grace, if any, is still on it.
+		log.Printf("[relay-identity] relay %s admitted on the record's current credential after a grace reconnect (list held a different credential)", relayID)
+		s.relaySecrets[relayID] = []string{presented}
+	}
+	if relayFP != "" {
+		rec.RelayFingerprint = relayFP
+	}
+	s.persistRelayIdentitiesLocked()
+	return *rec, nil
 }
 
 // rotateRelayCredential mints a new credential for one relay and records the
