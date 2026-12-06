@@ -1476,7 +1476,7 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 			continue
 		}
 
-		s.processAgentMessage(vc.agentID, env)
+		s.processAgentMessage(session, chanID, vc.agentID, env)
 	}
 }
 
@@ -2093,7 +2093,14 @@ func parseRelayFrame(data []byte) (byte, uint32, []byte, error) {
 // assigned at admission (relay_ws.go). A cleartext agent_info arriving here is
 // metadata FOR that principal, never a new identity: it may only refine the row
 // the channel already owns, and it is deny-checked before it does.
-func (s *Server) processAgentMessage(agentID string, env protocol.Envelope) {
+//
+// P31-F3 (ported): the session and channel are threaded in because this is the
+// SECOND place a relayed agent can register — a channel that has a live
+// vc.agentID and then sends agent_info again lands here — and an admission
+// point with no deny check is a hole no matter which transport reached it. The
+// refusal is answered on the channel it arrived on and the channel is closed,
+// so a revoked peer does not keep a live virtual connection by re-registering.
+func (s *Server) processAgentMessage(session *relaySession, chanID uint32, agentID string, env protocol.Envelope) {
 	// If this is the first message from a relayed agent (AgentInfo),
 	// register it like a direct connection.
 	if env.Type == "agent_info" || (env.Result != nil && agentID == "") {
@@ -2110,8 +2117,34 @@ func (s *Server) processAgentMessage(agentID string, env protocol.Envelope) {
 			// on the id the server assigned, before any row is written. A
 			// channel can be revoked between admission and this frame; a
 			// revocation that lands in that window must still deny.
+			//
+			// P31-109 (merge of main 9d3b4a4): main asked this at the second
+			// relay admission point with a raw pair —
+			// IsAgentRevoked(info.Name) || IsAgentRevoked(arrivalID). That pair
+			// IS this call's two arguments: `bare` is the name the frame claims
+			// and `composed` is the id the channel arrived under, and
+			// denyDecision consults both literal spellings plus the mint
+			// registry's union. So main's QUESTION is carried by the argument
+			// list, not by a second deny call beside this one.
+			//
+			// What main carried and this arm did NOT is the ANSWER: main
+			// refused the peer by name and tore the channel down; this arm only
+			// logged and returned, so a peer refused for re-registering on a
+			// channel was told nothing and kept the channel. A silent refusal
+			// is a refusal an operator cannot see and a peer cannot act on.
+			// revokeRefusal names BOTH ids; refuseRelayChannel answers on the
+			// channel it arrived on and releases it (:1818). Main's manual
+			// delete of the channel entry is NOT reproduced: releaseRefusedRelayChannel
+			// already deletes it under channelsMu and aborts the exchange.
+			//
+			// Main's `agentID = info.Name` is NOT reproduced either: that is
+			// the mint-from-payload defect P31-23A removed, and registering
+			// under the claimed name here would reintroduce it at the very
+			// site this unit pinned shut (TestP3123A_SecondAdmissionSiteCannotMintFromPayload).
 			if s.denyDecision(agentID, info.Name) {
-				log.Printf("[server] relayed agent %s REFUSED at agent_info: revoked", agentID)
+				s.refuseRelayChannel(session, chanID, revokeRefusal(agentID, info.Name))
+				log.Printf("[server] relayed agent %s REFUSED at agent_info: revoked (link %s channel %d, matched bare name %q)",
+					agentID, session.relayID, chanID, info.Name)
 				return
 			}
 			s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities)
