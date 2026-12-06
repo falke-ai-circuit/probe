@@ -290,7 +290,8 @@ func TestP3130_UnrevokedRelayedAgentAdmitted(t *testing.T) {
 //
 // Measured at a0e2d80 (this branch, BEFORE this merge existed). The recipe is
 // NOT "drop main's test file in" — that does not compile: the file calls
-// srv.relayedAgentDenied, which this branch does not define, and dropping main's
+// srv.relayedAgentDenied, which a0e2d80 does not define (relay_deny.go arrives
+// only with this merge), and dropping main's
 // relay_deny.go instead collides (RefusalAgentRevoked redeclared). What was
 // actually run is main's p3130_relayed_deny_test.go verbatim plus
 // relayedAgentDenied stubbed verbatim from 9d3b4a4, and nothing else:
