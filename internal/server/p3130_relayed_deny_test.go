@@ -77,6 +77,36 @@ func p3130SendAgentInfo(t *testing.T, conn *websocket.Conn, magic byte, chanID u
 	}
 }
 
+// p3130Site2Acted reports whether site 2 has FINISHED deciding about the second
+// envelope — in either direction — so a cell reads a settled outcome instead of
+// racing a clock.
+//
+// One predicate over both outcomes, because a poll that could only see the
+// admitting branch would misreport under M2. Site 2 either refines the row's
+// Name to the claimed value (admitted) or tears the channel down (refused: row
+// inactive, session and conns entry gone) — neither state is reachable before
+// site 2 runs, both are observable within one poll interval.
+//
+// M3 is the honest exception: a silent no-op writes nothing, so no predicate can
+// observe it finish. That arm polls its full deadline and then reports the
+// swallowed admission — the correct red, reached the slow way.
+func p3130Site2Acted(srv *Server, composed, claimed string) bool {
+	for _, rec := range srv.registry.ListAgents() {
+		if rec.AgentID != composed {
+			continue
+		}
+		if rec.Name == claimed || rec.Status != "active" {
+			return true
+		}
+	}
+	// The row is untouched but the channel is already gone: the teardown ran
+	// ahead of the registry write it would have accompanied.
+	srv.mu.RLock()
+	vc, isVirtual := srv.conns[composed].(*virtualConn)
+	srv.mu.RUnlock()
+	return !isVirtual || vc.agentID == ""
+}
+
 // ---------------------------------------------------------------------------
 // (a) the canonicaliser
 // ---------------------------------------------------------------------------
@@ -331,9 +361,6 @@ func TestP3130_SecondSiteAdmitsUnrevoked(t *testing.T) {
 	})
 
 	p3130SendAgentInfo(t, conn, 0x55, 7, second)
-	// Give the far-side goroutine the same generous window the original used,
-	// then assert the outcome: still live under its own principal.
-	time.Sleep(300 * time.Millisecond)
 
 	// P31-112 — THE POSITIVE ARM READS STATE THAT CAN ONLY EXIST IF SITE 2
 	// ADMITTED.
@@ -363,6 +390,19 @@ func TestP3130_SecondSiteAdmitsUnrevoked(t *testing.T) {
 	//	                     is the only trace a silent no-op leaves missing (M3
 	//	                     red). Site 1 registered it as `first`; only the
 	//	                     second admission can write `second`.
+	//
+	// P31-112b — THE SAMPLE POINT IS THE DECISION, NOT A CLOCK. This read used
+	// to sit behind `time.Sleep(300 * time.Millisecond)`, and once the arm above
+	// actually read mutable state that fixed window became a false-red
+	// generator: under full-package load (774 cells, ~820 s) the far-side
+	// goroutine had not reached processAgentMessage at t+300 ms, and a green
+	// tree reported "site-2 admission swallowed". Poll until the decision is
+	// observable in EITHER direction, then assert — a sleep long enough for one
+	// machine's idle run is a race on the next machine's loaded one.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !p3130Site2Acted(srv, composed, second) {
+		time.Sleep(20 * time.Millisecond)
+	}
 	var status, name string
 	found := false
 	for _, rec := range srv.registry.ListAgents() {
