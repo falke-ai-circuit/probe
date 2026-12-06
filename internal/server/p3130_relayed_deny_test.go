@@ -323,8 +323,56 @@ func TestP3130_SecondSiteAdmitsUnrevoked(t *testing.T) {
 	// then assert the outcome: still live under its own principal.
 	time.Sleep(300 * time.Millisecond)
 
-	if !p2104RegistryHas(srv, composed) {
-		t.Fatalf("%s lost its row on an unrevoked re-registration — the deny check over-blocked the channel principal", composed)
+	// P31-112 — THE POSITIVE ARM READS STATE THAT CAN ONLY EXIST IF SITE 2
+	// ADMITTED.
+	//
+	// The arm this replaces was `p2104RegistryHas(srv, composed)`, and it was a
+	// tautology: p2104RegistryHas (p2104_forwardpolicy_test.go:53-60) tests row
+	// EXISTENCE only, and Unregister (registry.go:306-315) never deletes a row —
+	// it flips Status to "inactive". Site 1 registered the row BEFORE site 2 was
+	// ever asked, so the row was present no matter what site 2 did. Measured
+	// with two mutants at the real call site (relay_ws.go:2144 of this tree):
+	//
+	//	M2 — site 2 refuses EVERY agent_info (`if s.denyDecision(...)` -> `if true`):
+	//	     the channel is released, status flips to "inactive", the session and
+	//	     the conns entry are gone ... and the cell still PASSED.
+	//	M3 — site-2 admission reduced to a silent no-op: admission swallowed ...
+	//	     and the cell still PASSED.
+	//
+	// A control that cannot fail certifies the exact defect class this site
+	// exists to catch, so the arm now reads the four facts admission produces
+	// and over-block destroys:
+	//
+	//	status == "active"  — Unregister's flip is observed (M2 red);
+	//	sess != nil         — RemoveSession's delete is observed (M2 red);
+	//	the conns entry is this channel's live virtualConn — release and
+	//	                     teardown delete it (M2 red);
+	//	name == second      — the re-registration REFINED the row's Name, which
+	//	                     is the only trace a silent no-op leaves missing (M3
+	//	                     red). Site 1 registered it as `first`; only the
+	//	                     second admission can write `second`.
+	var status, name string
+	found := false
+	for _, rec := range srv.registry.ListAgents() {
+		if rec.AgentID == composed {
+			found, status, name = true, rec.Status, rec.Name
+		}
+	}
+	sess := srv.sessions.GetSession(composed)
+	// conns is guarded by srv.mu (server.go:48); read it the way the admission
+	// path writes it rather than touching the map bare. P28-16's shape: a
+	// virtualConn entry whose agentID is set is a channel this lane terminated
+	// and admitted — an empty agentID means the channel never registered.
+	srv.mu.RLock()
+	vc, isVirtual := srv.conns[composed].(*virtualConn)
+	srv.mu.RUnlock()
+	live := isVirtual && vc.agentID != ""
+
+	if !found || status != "active" || sess == nil || !live {
+		t.Fatalf("unrevoked re-registration NOT admitted: found=%v status=%q session=%v live=%v", found, status, sess != nil, live)
+	}
+	if name != second {
+		t.Fatalf("site-2 admission swallowed: record still names %q, frame claimed %q", name, second)
 	}
 	if p2104RegistryHas(srv, second) {
 		t.Fatalf("a later envelope minted the id %q — P31-23A regressed: identity came from the payload", second)
