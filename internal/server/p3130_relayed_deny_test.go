@@ -288,12 +288,23 @@ func TestP3130_UnrevokedRelayedAgentAdmitted(t *testing.T) {
 // later envelope creates a row under info.Name. The two cells cannot both hold:
 // one requires the row, the other requires its absence, on the same path.
 //
-// Measured at a0e2d80 (this branch, BEFORE this merge existed) with only main's
-// p3130_relayed_deny_test.go dropped in:
+// Measured at a0e2d80 (this branch, BEFORE this merge existed). The recipe is
+// NOT "drop main's test file in" — that does not compile: the file calls
+// srv.relayedAgentDenied, which this branch does not define, and dropping main's
+// relay_deny.go instead collides (RefusalAgentRevoked redeclared). What was
+// actually run is main's p3130_relayed_deny_test.go verbatim plus
+// relayedAgentDenied stubbed verbatim from 9d3b4a4, and nothing else:
 //
-//	p3130_relayed_deny_test.go:267: timed out waiting for site 2 admission of an unrevoked agent
+//	go test ./internal/server/ -run TestP3130_SecondSiteAdmitsUnrevoked -count=1
+//	--- FAIL: TestP3130_SecondSiteAdmitsUnrevoked (3.07s)
+//	    p3130_relayed_deny_test.go:292: timed out waiting for site 2 admission of an unrevoked agent
 //
-// so the cell was already red here, for the branch's own reasons. It is not a
+// That address is a dated observation, not the key: in 9d3b4a4's 341-line copy of
+// the file it is the `p2104Wait(t, "site 2 admission of an unrevoked agent", ...)`
+// call — the only wait carrying that message — so anchor on the message if the
+// numbers have moved.
+//
+// So the cell was already red here, for the branch's own reasons. It is not a
 // regression this merge introduced, and restoring its original assertion would
 // mean reverting P31-23A.
 //
