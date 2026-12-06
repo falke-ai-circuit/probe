@@ -116,17 +116,32 @@ func (s *Server) SetExtraTokens(extra []string) {
 
 
 // isValidToken checks whether the given bearer token matches any accepted token.
+//
+// P31-25A (A1): --require-api-auth is authoritative. The "no token configured"
+// admission below is the genuine deliberately-off deployment, and it holds only
+// while the enforcement flag is UNSET. An operator who passes the flag and
+// leaves the token empty must be refused, not admitted: a flag that reads
+// "auth required" and admits everyone is not an absent guard, it is a lying
+// one. The flag was voided here because this function answered the enforcement
+// question with the configuration question.
+//
+// The empty-token comparisons are guarded for the same reason one level down.
+// SetExtraTokens appends the primary token to s.tokens, so a tokenless server
+// that set extras holds "" in that list — and "Bearer "+"" is the literal
+// header "Bearer ", which an anonymous client can send. Comparing without the
+// guard would re-open the identical hole behind the token list instead of the
+// primary token.
 func (s *Server) isValidToken(authHeader string) bool {
-	if s.token == "" {
-		return true // no auth configured
+	if s.token == "" && !s.requireAPIAuth {
+		return true // no auth configured, and auth is not being enforced
 	}
 	// Check primary token
-	if authHeader == "Bearer "+s.token {
+	if s.token != "" && authHeader == "Bearer "+s.token {
 		return true
 	}
 	// Check extra tokens
 	for _, t := range s.tokens {
-		if authHeader == "Bearer "+t {
+		if t != "" && authHeader == "Bearer "+t {
 			return true
 		}
 	}
@@ -134,7 +149,7 @@ func (s *Server) isValidToken(authHeader string) bool {
 	s.tokenMu.Lock()
 	defer s.tokenMu.Unlock()
 	for _, rt := range s.rotatedTokens {
-		if authHeader == "Bearer "+rt {
+		if rt != "" && authHeader == "Bearer "+rt {
 			return true
 		}
 	}
@@ -146,8 +161,37 @@ func (s *Server) isValidToken(authHeader string) bool {
 // on HTTP API endpoints. When enabled, requests without a valid Authorization
 // header are rejected with 401. When disabled (default), missing auth is logged
 // as a warning but the request is allowed through.
+//
+// P31-25A: this setter is the posture decision, and it is the one both
+// entrypoints make at boot (cmd/probe/serve.go, cmd/probe-server/main.go), so
+// the tokenless corner is NAMED here rather than left to a generic admission
+// log later. Two tokenless states are possible and they are not the same
+// server:
+//
+//	token=="" + flag unset -> auth OFF: every request is admitted, by design
+//	token=="" + flag set   -> auth ON: every bearer value is refused (401)
+//
+// Both are announced because both are security postures an operator needs to
+// read back from the log; the second especially, since an operator who asks for
+// auth and gets a server that admits everyone has been told the opposite of the
+// truth. The plaintext line is keyed on the CONFIGURED e2e posture, not on
+// whether a cipher derived: e2e requested with no token leaves a manager that
+// is enabled-but-broken and REFUSES frames (P23-14), which is the opposite of
+// serving plaintext, and saying "plaintext" there would be the same defect this
+// unit removes.
 func (s *Server) SetRequireAPIAuth(require bool) {
 	s.requireAPIAuth = require
+	if s.token != "" {
+		return
+	}
+	if require {
+		log.Printf("[security] tokenless: API auth ON — no fleet token is configured and --require-api-auth is set, so every bearer value is refused with 401. Configure a token to admit any client.")
+	} else {
+		log.Printf("[security] tokenless: API auth OFF — no fleet token is configured and --require-api-auth is unset, so every request is admitted. Pass --require-api-auth to refuse tokenless clients.")
+	}
+	if s.e2eMgr == nil || !s.e2eMgr.Enabled() {
+		log.Printf("[security] TOKENLESS_OPEN_PLAINTEXT — no fleet token and --e2e=false: this server admits callers it cannot authenticate over an unencrypted transport. Named so the open configuration is never an unlabelled one.")
+	}
 }
 
 
