@@ -35,10 +35,15 @@ package server
 //	    admitted, so a failure at (5) is not a bad credential or a dead server.
 //
 // WHAT THIS DOES NOT DO: it does not rotate a live deployment credential, does
-// not bounce a container, and makes no claim about the fleet token (P31-110F
-// stays the cell for that; item 3 of this unit's acceptance re-runs it).
+// not bounce a container, and does not re-assert P31-110F's own guarantees
+// (item 3 of this unit's acceptance re-runs those cells). The two negative
+// cells below do NOT restate P31-110F: they pin the LIMITS that make the
+// admission widening safe, which is a different property from "the fleet door
+// stays shut on the paths P31-110F measured".
 
 import (
+	"encoding/json"
+	"os"
 	"testing"
 )
 
@@ -138,5 +143,173 @@ func TestP3118_CurrentCredentialAdmittedAfterGraceReconnect(t *testing.T) {
 	t.Logf("step 6 (same CURRENT credential after one more bounce): type=%q", gotType6)
 	if gotType6 != "peer_hello" {
 		t.Fatalf("step 6: after a bounce the CURRENT credential was answered %q, want peer_hello — the control that proves the credential is not the variable", gotType6)
+	}
+}
+
+// TestP3118_FleetExclusionRefusesFleetFingerprintRecord pins the FIRST limit on
+// the admission widening: `admitByRecord` must carry
+// `rec.TokenFP != tokenFingerprint(s.token)` (relay_identity.go:403).
+//
+// THE STATE, and why it is built here rather than driven through the public
+// surface. `admitByRecord` admits a value that hashes to the record's CURRENT
+// fingerprint. The exclusion only matters when that current fingerprint IS the
+// fleet token's, i.e. a per-node record whose grace is the node's own prior
+// credential. No public surface mints that record — adopt forces `scope=shared`
+// for the fleet value, rotation mints a random per-node credential — so the
+// record is written to disk directly, exactly as the P31-118 gate's attack 1
+// wrote it. Everything after the write is the product's own path: a restart, a
+// grace reconnect on the node's own previous credential (the restart branch
+// admits it and narrows the list away from the fleet fingerprint), then the
+// fleet token presented on that id.
+//
+// WHAT IT ASSERTS: the fleet token is REFUSED with RELAY_CREDENTIAL_DENIED. It
+// is refused at head only because of :403 — `presentedIsCurrent` is true by
+// construction here and the scope is per-node, so the exclusion is the only
+// conjunct that can refuse.
+//
+// FALSIFICATION (performed with `go test -overlay`, quoted in the unit
+// artefact): delete the `rec.TokenFP != tokenFingerprint(s.token)` conjunct and
+// this cell FAILS — `type="peer_hello"`, the fleet token admitted as this node
+// by fingerprint. Before this cell existed, that mutation left the whole
+// targeted set green.
+func TestP3118_FleetExclusionRefusesFleetFingerprintRecord(t *testing.T) {
+	rig := p3153NewRig(t)
+
+	const (
+		relayID  = "p3118r-fleet-fp-record"
+		prevCred = "p3118r-own-previous-credential"
+	)
+	fleetFP := tokenFingerprint("test-token")
+	ownFP := tokenFingerprint(prevCred)
+	if ownFP == fleetFP {
+		t.Fatalf("fixture collision: the node's own credential hashes to the fleet fingerprint")
+	}
+
+	// The record: per-node, current fingerprint IS the fleet's, grace is the
+	// node's own prior credential. Reachable on disk only (see the doc comment).
+	doc := relayIdentityDoc{Relays: []RelayIdentity{{
+		ID:                  relayID,
+		TokenFP:             fleetFP,
+		PreviousTokenFP:     ownFP,
+		TokenFPScope:        CredentialScopePerNode,
+		TokenFPVerified:     true,
+		CredentialRotations: 1,
+		IssuedAt:            "2026-12-06T00:00:00Z",
+		RotatedAt:           "2026-12-06T00:00:01Z",
+	}}}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal record: %v", err)
+	}
+	if err := os.WriteFile(p3153IdentityPath(rig.dir), raw, 0o600); err != nil {
+		t.Fatalf("write record: %v", err)
+	}
+
+	restarted := p3154Restart(t, rig)
+	if n := p3154CredentialCount(restarted.srv, relayID); n != 0 {
+		t.Fatalf("the restarted process holds %d credential(s) for %s — this is not a restart boundary", n, relayID)
+	}
+
+	// The grace reconnect: the node arrives on the credential it still holds.
+	// The restart branch admits it through matchesPrevious (own fp, not the
+	// fleet's) and narrows the live list to exactly that value — so the fleet
+	// token is now absent from the list, which is what makes the next dial a
+	// record-only decision.
+	grace := p3142RegisterPeer(t, restarted.ts, relayID, prevCred)
+	defer grace.Close()
+	if n := p3154CredentialCount(restarted.srv, relayID); n != 1 {
+		t.Fatalf("PRECONDITION: after the grace reconnect the rewrite left %d credential(s), want exactly the 1 the restart branch writes", n)
+	}
+
+	ctrl, closed := p3153Dial(t, restarted.ts, relayID, "test-token")
+	gotType, _ := ctrl["type"].(string)
+	gotCode, _ := ctrl["code"].(string)
+	t.Logf("fleet token on a per-node record whose current fp IS the fleet fp, list narrowed: type=%q code=%q closed=%v list_len=%d",
+		gotType, gotCode, closed, p3154CredentialCount(restarted.srv, relayID))
+	if gotType != "forward_refused" || gotCode != RefusalCredential {
+		t.Fatalf("the FLEET token was admitted as %s (type=%q code=%q closed=%v): `admitByRecord` admitted a value by a fingerprint that names the fleet, so `rec.TokenFP != tokenFingerprint(s.token)` is not holding on this path",
+			relayID, gotType, gotCode, closed)
+	}
+}
+
+// TestP3118_SharedScopeRecordNotAdmittedByRecord pins the SECOND limit:
+// `admitByRecord` must require `rec.TokenFPScope == CredentialScopePerNode`
+// (relay_identity.go:402).
+//
+// WHAT A SHARED RECORD MEANS: its fingerprint names the fleet, not one node
+// (relay_identity.go:50-57). admitByRecord exists to prove a NODE holds its own
+// credential; a fleet-scope fingerprint proves only that the presenter holds a
+// fleet-level secret, so it must not admit a registration to a specific id by
+// fingerprint.
+//
+// THE STATE. A shared-scope record whose current fp names a server-level extra
+// token (`SetExtraTokens` — a real operator surface, and one the /ws gate admits
+// ahead of any relay logic), with the in-memory list for that id narrowed onto a
+// different value so the list walk cannot admit it. The record is written to
+// disk because no public surface mints a shared record naming a non-primary
+// server credential (adopt labels every non-primary credential per-node); the
+// narrowing is a direct list write (p3142SeedCredential) because relaySecrets
+// has no on-disk writer. Both halves are state construction, not product
+// behaviour — stated here so nobody reads this cell as evidence that the state
+// is reachable in the field.
+//
+// WHAT IT ASSERTS: the presentation is REFUSED with RELAY_CREDENTIAL_DENIED.
+// With the scope conjunct in place the record-only evidence is unavailable and
+// the narrowed list has no match, so the refusal is the complete decision.
+//
+// FALSIFICATION (performed with `go test -overlay`, quoted in the unit
+// artefact): delete the `rec.TokenFPScope == CredentialScopePerNode` conjunct
+// and this cell FAILS — `type="peer_hello"`, a fleet-scope fingerprint admitting
+// a registration to one id. Before this cell existed, that mutation left the
+// whole targeted set green.
+func TestP3118_SharedScopeRecordNotAdmittedByRecord(t *testing.T) {
+	rig := p3153NewRig(t)
+
+	const (
+		relayID      = "p3118r-shared-scope-record"
+		fleetCred    = "p3118r-server-level-extra-token"
+		narrowedCred = "p3118r-narrowed-list-credential"
+	)
+	fpFleet := tokenFingerprint(fleetCred)
+	if fpFleet == tokenFingerprint("test-token") || fpFleet == tokenFingerprint(narrowedCred) {
+		t.Fatalf("fixture collision between the extra token, the primary token and the narrowed credential")
+	}
+
+	doc := relayIdentityDoc{Relays: []RelayIdentity{{
+		ID:              relayID,
+		TokenFP:         fpFleet,
+		TokenFPScope:    CredentialScopeShared,
+		TokenFPVerified: false,
+		IssuedAt:        "2026-12-06T00:00:00Z",
+	}}}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal record: %v", err)
+	}
+	if err := os.WriteFile(p3153IdentityPath(rig.dir), raw, 0o600); err != nil {
+		t.Fatalf("write record: %v", err)
+	}
+
+	restarted := p3154Restart(t, rig)
+	// The presented value must pass the /ws gate before bindRelayIdentity can be
+	// asked anything; an extra server token is admitted by isValidToken, so the
+	// socket upgrades and the decision under test is the binding one.
+	restarted.srv.SetExtraTokens([]string{fleetCred})
+	// The narrowed list: a different credential in force for this id.
+	p3142SeedCredential(restarted.srv, relayID, narrowedCred)
+
+	rec, ok := p3153IdentityRecord(t, restarted.dir, relayID)
+	if !ok {
+		t.Fatalf("PRECONDITION: the restarted process did not read the shared record back off disk")
+	}
+	t.Logf("record at dial time: token_fp=%q scope=%q, list_len=%d", rec.TokenFP, rec.TokenFPScope, p3154CredentialCount(restarted.srv, relayID))
+
+	ctrl, closed := p3153Dial(t, restarted.ts, relayID, fleetCred)
+	gotType, _ := ctrl["type"].(string)
+	gotCode, _ := ctrl["code"].(string)
+	t.Logf("shared-scope record, its own credential presented with the list narrowed: type=%q code=%q closed=%v", gotType, gotCode, closed)
+	if gotType != "forward_refused" || gotCode != RefusalCredential {
+		t.Fatalf("a SHARED-scope record admitted a registration by fingerprint (type=%q code=%q closed=%v, scope=%q): a fleet-scope fingerprint proves no node identity, so `rec.TokenFPScope == CredentialScopePerNode` is not holding",
+			gotType, gotCode, closed, rec.TokenFPScope)
 	}
 }
