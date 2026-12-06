@@ -281,7 +281,15 @@ func (s *Server) bindRelayIdentity(relayID, presented, relayFP string) (RelayIde
 		if rec.TokenFPScope == CredentialScopePerNode {
 			fp := tokenFingerprint(candidate)
 			matchesCurrent := rec.TokenFP != "" && fp == rec.TokenFP
-			matchesPrevious := rec.PreviousTokenFP != "" && fp == rec.PreviousTokenFP
+			// P31-110F: the rotation grace is for a node that has not yet taken
+			// the new credential — never for the SHARED fleet token, which is
+			// exactly what rotation retires on this node. A record written before
+			// the rotate-time fix can still carry the fleet fingerprint as its
+			// previous_token_fp (an adopt-under-the-fleet-token that was rotated);
+			// without this line such a record would re-admit the fleet token here
+			// after a restart, so the guarantee would hold only for records
+			// minted after the fix and not for the fleet already on disk.
+			matchesPrevious := rec.PreviousTokenFP != "" && fp == rec.PreviousTokenFP && fp != tokenFingerprint(s.token)
 			if !matchesCurrent && !matchesPrevious {
 				return RelayIdentity{}, &ForwardRefusalError{
 					Code:    RefusalCredential,
@@ -293,6 +301,18 @@ func (s *Server) bindRelayIdentity(relayID, presented, relayFP string) (RelayIde
 			// in memory is what carries the per-node principal across the
 			// process boundary. A rotation grace match (previous fp) admits the
 			// node without rolling the record's fingerprint backwards.
+			//
+			// P31-110F (expiry): the grace is for a node that has not reconnected
+			// yet. Once the node presents the CURRENT credential it has plainly
+			// taken the rotation, so the grace is spent and is cleared here — the
+			// record then names exactly one credential. This closes the "a node
+			// that never returns leaves an open door indefinitely" half without a
+			// schema change or a clock: no new field, no wall-time window, and the
+			// fact that triggers it is the node's own proof of possession.
+			if matchesCurrent && rec.PreviousTokenFP != "" {
+				log.Printf("[relay-identity] rotation grace spent for relay %s (previous=%s cleared after the current credential reconnected)", relayID, rec.PreviousTokenFP)
+				rec.PreviousTokenFP = ""
+			}
 			s.relaySecrets[relayID] = []string{candidate}
 			rec.TokenFPVerified = true
 			if relayFP != "" {
@@ -331,6 +351,18 @@ func (s *Server) bindRelayIdentity(relayID, presented, relayFP string) (RelayIde
 	for _, sec := range known {
 		if subtle.ConstantTimeCompare([]byte(sec), []byte(presented)) == 1 {
 			rec.TokenFPVerified = true
+			// P31-110F (expiry), the same rule as the restart branch above: a
+			// reconnect with the CURRENT credential proves the node took the
+			// rotation, so the grace is spent. Before this, every successful
+			// rotation left an accepted previous credential in the list until a
+			// later rotation overwrote it — an open door on a node that never
+			// came back. Applied only when the presented value IS the current
+			// one; a grace reconnect leaves the grace intact for its own reuse.
+			if rec.TokenFP != "" && tokenFingerprint(presented) == rec.TokenFP && rec.PreviousTokenFP != "" {
+				log.Printf("[relay-identity] rotation grace spent for relay %s (previous=%s cleared after the current credential reconnected)", relayID, rec.PreviousTokenFP)
+				rec.PreviousTokenFP = ""
+				s.relaySecrets[relayID] = []string{sec}
+			}
 			if relayFP != "" {
 				rec.RelayFingerprint = relayFP
 			}
@@ -362,11 +394,33 @@ func (s *Server) rotateRelayCredential(relayID string) (RelayIdentity, string, e
 		return RelayIdentity{}, "", fmt.Errorf("no identity for relay %s", relayID)
 	}
 	secret := generateToken()
+	// P31-110F: the SHARED fleet token is never a per-node credential.
+	//
+	// A relay's first sight is an ADOPT, and a relay presenting the fleet token
+	// (or nothing) is adopted with secret = s.token, scope shared. Rotating such
+	// a node used to record `prev = tokenFingerprint(s.token)` — the FLEET
+	// fingerprint — as the rotation grace, and leave the fleet token itself in
+	// the accepted list. Both branches then admitted any holder of the fleet
+	// credential as this node, forever: PreviousTokenFP was never cleared, and
+	// the live loop compares the list. Rotation's whole point is that the old
+	// credential stops being a principal on THIS node, so a pre-rotation secret
+	// equal to the fleet token is retired here — no grace value, no list entry.
+	// The grace keeps its meaning for the case it is for: a node whose previous
+	// credential was its OWN per-node one.
+	previous := s.relaySecrets[relayID]
 	prev := ""
-	if old := s.relaySecrets[relayID]; len(old) > 0 {
-		prev = tokenFingerprint(old[0])
+	if len(previous) > 0 && subtle.ConstantTimeCompare([]byte(previous[0]), []byte(s.token)) != 1 {
+		prev = tokenFingerprint(previous[0])
 	}
-	s.relaySecrets[relayID] = append([]string{secret}, s.relaySecrets[relayID]...)
+	kept := make([]string, 0, len(previous)+1)
+	kept = append(kept, secret)
+	for _, old := range previous {
+		if old == "" || subtle.ConstantTimeCompare([]byte(old), []byte(s.token)) == 1 {
+			continue
+		}
+		kept = append(kept, old)
+	}
+	s.relaySecrets[relayID] = kept
 	rec.PreviousTokenFP = prev
 	rec.TokenFP = tokenFingerprint(secret)
 	rec.TokenFPScope = CredentialScopePerNode
