@@ -216,23 +216,42 @@ func (s *Server) bindRelayIdentity(relayID, presented, relayFP string) (RelayIde
 		// Adopt. An empty presented credential means a pre-P21-07 relay that
 		// never sent one; bind it to the shared token rather than to nothing,
 		// so the record still names the credential actually in force.
+		//
+		// P31-120F (F1): ONE CLASSIFIER, BOTH TRANSPORTS. This branch used to
+		// recognise ONLY s.token and write per-node for every other value,
+		// while the direct transport's classifier called a rollover extra
+		// (s.tokens, written by SetExtraTokens — the documented rollover path)
+		// fleet-shared. Measured at acb01e7: a direct agent on an extra counted
+		// 1 and a relayed agent on the SAME extra counted 0, in the very window
+		// the P31-15 gate is read in. The class now comes from
+		// classifyPresentedCredential, so one presented value cannot be two
+		// classes. The presented value itself is kept as the record's secret
+		// (as the restart branch already does): the fingerprint of a shared
+		// value names the fleet, and normalising it away would refuse the node
+		// on its next reconnect.
 		secret := presented
+		shared := secret == "" || s.classifyPresentedCredential(secret) == CredScopeFleetShared
+		if secret == "" {
+			secret = s.token
+		}
 		scope := CredentialScopePerNode
 		verified := presented != ""
-		if secret == "" || secret == s.token {
-			secret = s.token
+		if shared {
 			scope = CredentialScopeShared
 			verified = false
 		}
 		// A credential already bound to a different relay may not be adopted
 		// by a new id: that would let one node claim another's identity on
-		// first sight. Refuse rather than bind the same secret twice.
+		// first sight. Refuse rather than bind the same secret twice. A
+		// FLEET-SHARED value is exempt by definition — the whole fleet holds
+		// it, so two relays presenting the same extra is the rollover working,
+		// not one node claiming another's identity.
 		for otherID, list := range s.relaySecrets {
 			if otherID == relayID {
 				continue
 			}
 			for _, known := range list {
-				if subtle.ConstantTimeCompare([]byte(known), []byte(secret)) == 1 && secret != s.token {
+				if subtle.ConstantTimeCompare([]byte(known), []byte(secret)) == 1 && !shared {
 					return RelayIdentity{}, &ForwardRefusalError{
 						Code:    RefusalCredential,
 						AgentID: relayID,

@@ -40,13 +40,24 @@ package server
 //
 // WHAT THIS COUNTER CANNOT SEE, and it is a real blind spot for the gate: an
 // agent that is not currently connected has no credential in force, so it is
-// not counted. Zero therefore means "no live agent is authenticating on the
+// not counted. Zero therefore means "no LIVE TRANSPORT is authenticating on the
 // fleet key", not "nobody in the fleet holds it". An offline agent's next dial
 // is counted when it lands. Recording a credential class per registry ROW
 // would answer the wider question, and that would mean persisting a derived
 // fact the tree deliberately keeps un-persisted (registry.go's SecState,
 // PinSource, PayloadSeal all state the rule); it is named here as the field
 // that would have to exist rather than smuggled in as a proxy.
+//
+// P31-120F: the OTHER way a live agent used to read zero is closed, so the
+// sentence above is now true of the whole live population. bindRelayIdentity
+// (relay_identity.go) classified every presented credential but s.token as
+// per-node, while the direct transport called a rollover extra (s.tokens, the
+// documented SetExtraTokens path) fleet-shared: one value, two classes, and a
+// relayed agent on the extra counted 0 while a direct agent on the SAME value
+// counted 1 — measured at acb01e7. Both transports now ask
+// classifyPresentedCredential, so a live agent on s.token or on any s.tokens
+// extra counts whichever transport it rides. The residual gap is the offline
+// agent and only the offline agent.
 //
 // NOT A PROXY. pin_source == none is not used and must not be: a pin's
 // provenance is a statement about key material presented in a handshake, and
@@ -90,6 +101,14 @@ type legacyKeyLedger struct {
 // admitted with. It is a pure observation of the same value handleWebSocket
 // already captured and isValidToken already accepted: it decides nothing, and
 // no admission path branches on its answer.
+//
+// ONE VALUE, ONE CLASS (P31-120F/F1). This is the only classifier of a
+// presented credential in the tree, and BOTH transports ask it: the direct
+// arrival records its answer here, and bindRelayIdentity (relay_identity.go)
+// asks it before writing TokenFPScope, so a rollover extra cannot be
+// fleet-shared on one transport and per-node on the other. Before this, the
+// relay path recognised only s.token and a relayed agent on an extra read 0
+// while a direct agent on the same value read 1.
 //
 // Constant-time compares mirror isValidToken's, so the classifier cannot become
 // a timing oracle beside the gate it describes.
@@ -162,14 +181,22 @@ func (s *Server) agentCredentialClass(agentID string) string {
 	return class
 }
 
-// agentsOnLegacyKey is the counter P31-15's gate names: the number of
-// REGISTERED agents whose credential in force is the shared fleet key.
+// agentsOnLegacyKey is the counter P31-15's gate names: the number of LIVE
+// transports whose credential in force is the shared fleet key.
 //
-// LOCK ORDER (no nesting, by construction): the three inputs are snapshotted
-// under one lock each and every lock is RELEASED before the next is taken and
-// before the registry is walked. This read therefore cannot participate in a
-// conns↔registry or ledger↔registry cycle, which is the discipline pinCounts()
-// states for its own walk.
+// LOCK ORDER (no nesting, by construction): the inputs are snapshotted under
+// one lock each and every lock is RELEASED before the next is taken. This read
+// therefore cannot participate in a conns↔registry or ledger↔registry cycle,
+// which is the discipline pinCounts() states for its own walk.
+//
+// THE POPULATION IS THE CONN MAP, NOT THE REGISTRY (P31-120F/F5). The previous
+// walk was over registry.ListAgents(), and a live socket whose row had been
+// removed read 0: registry.Remove is the operator-delete path and the forwarded
+// teardown path (refuseTeardownForwardedAgent) removes rows out from under a
+// socket, so the counter could be asked about a transport that was serving and
+// answer "nobody". A socket that is serving is in s.conns by construction, so
+// walking it cannot lose a live transport. TestP3120F_LiveSocketWithoutRowIsCounted
+// pins that by removing the row and requiring the count to stay 1.
 func (s *Server) agentsOnLegacyKey() int64 {
 	// 1. direct transports: the recorded class, under its own mutex.
 	classes := map[string]string{}
@@ -181,41 +208,42 @@ func (s *Server) agentsOnLegacyKey() int64 {
 		s.legacyKeys.mu.RUnlock()
 	}
 
-	// 2. relayed transports: which relay carries which agent, from the live
-	// conn map (the routing truth for a relayed agent, per relay_routes.go).
-	relayOf := map[string]string{}
+	// 2. the live transports, and (for a relayed one) which relay carries it.
+	lives := map[string]string{} // agent id -> relay id ("" for a direct socket)
 	s.mu.RLock()
 	for id, conn := range s.conns {
 		if vc, ok := conn.(*virtualConn); ok && vc.session != nil {
-			relayOf[id] = vc.session.relayID
+			lives[id] = vc.session.relayID
+			continue
 		}
+		lives[id] = ""
 	}
 	s.mu.RUnlock()
 
 	// 3. each relay's credential scope, from its persisted identity record.
 	scopes := map[string]string{}
-	if len(relayOf) > 0 {
-		s.relayIdentityMu.Lock()
-		for _, relayID := range relayOf {
-			if rec := s.relayIdentities[relayID]; rec != nil {
-				scopes[relayID] = rec.TokenFPScope
-			}
+	s.relayIdentityMu.Lock()
+	for _, relayID := range lives {
+		if relayID == "" {
+			continue
 		}
-		s.relayIdentityMu.Unlock()
+		if rec := s.relayIdentities[relayID]; rec != nil {
+			scopes[relayID] = rec.TokenFPScope
+		}
 	}
+	s.relayIdentityMu.Unlock()
 
-	// 4. the sum over the registry rows, the way pinCounts() sums its own
-	// per-agent field: the row is the population, these are its facts.
+	// 4. the sum over live transports: the transport is the population, these
+	// are its facts.
 	var n int64
-	for _, rec := range s.registry.ListAgents() {
-		relayID, relayed := relayOf[rec.AgentID]
-		if relayed {
+	for id, relayID := range lives {
+		if relayID != "" {
 			if scopes[relayID] == CredentialScopeShared {
 				n++
 			}
 			continue
 		}
-		if classes[rec.AgentID] == CredScopeFleetShared {
+		if classes[id] == CredScopeFleetShared {
 			n++
 		}
 	}

@@ -236,9 +236,18 @@ func TestP2104_LoopIsRefusedAndChainTerminates(t *testing.T) {
 // frame on channel 0, then the peer_hello the server answers with.
 func p2104RelayRegistration(t *testing.T, ts *httptest.Server, magic byte, reg map[string]interface{}) *websocket.Conn {
 	t.Helper()
+	return p2104RelayRegistrationCred(t, ts, magic, reg, "test-token")
+}
+
+// p2104RelayRegistrationCred is the same registration with the bearer value as
+// a parameter. Added for P31-120F, whose cells turn on WHICH credential a relay
+// presented (a rollover extra vs a per-node secret), so the shared token could
+// not stay hardcoded.
+func p2104RelayRegistrationCred(t *testing.T, ts *httptest.Server, magic byte, reg map[string]interface{}, credential string) *websocket.Conn {
+	t.Helper()
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{
-		"Authorization": []string{"Bearer test-token"},
+		"Authorization": []string{"Bearer " + credential},
 	})
 	if err != nil {
 		t.Fatalf("dial relay %s: %v", wsURL, err)
