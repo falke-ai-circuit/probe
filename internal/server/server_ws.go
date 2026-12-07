@@ -555,6 +555,12 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		if s.tokenTTL > 0 {
 			s.SetTokenExpiry(agentID, time.Now().Add(s.tokenTTL))
 		}
+		// P31-120: record which credential class admitted THIS direct socket,
+		// from the same `presented` value the auth gate above accepted. The
+		// dually-registered agent is still a live direct transport this server
+		// serves, so it belongs in the counter for the same reason it belongs
+		// in the registry.
+		s.noteAgentCredential(agentID, s.classifyPresentedCredential(presented))
 		go s.handleMessages(agentID, dc)
 		return
 	}
@@ -615,6 +621,13 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("[server] agent connected: %s (%s/%s, mode=%s, protocol=%s)", agentID, info.OS, info.Arch, info.Mode, protoVer)
 
+	// P31-120: the credential class this socket was ADMITTED with, recorded
+	// beside the registration it belongs to. `presented` is the Bearer value
+	// captured before the upgrade and accepted by the gate at the top of this
+	// function — the same value, not a second read of the header. No admission
+	// decision below or above branches on this; it is an observation.
+	s.noteAgentCredential(agentID, s.classifyPresentedCredential(presented))
+
 	// Handle messages
 	go s.handleMessages(agentID, dc)
 	// P8-04: on reconnect, ask the agent for the spool state of jobs this
@@ -654,6 +667,11 @@ func (s *Server) handleMessages(agentID string, conn *directConn) {
 			s.registry.Unregister(agentID)
 			s.sessions.RemoveSession(agentID)
 			s.ClearTokenExpiry(agentID)
+			// P31-120: the credential class dies with the transport, beside
+			// every other session-scoped fact above. An agent that is not
+			// connected has no credential in force, so the counter must not
+			// keep reporting one.
+			s.forgetAgentCredential(agentID)
 			// P31-56: the L3 payload keys and their seq ledger die with the
 			// transport. A record that outlived its socket would keep a
 			// plaintext row labelled v1 and, worse, would let a later

@@ -175,6 +175,15 @@ type Server struct {
 	payloadSeal atomic.Int32
 	sec      *secLedger
 
+	// P31-120 — which credential class admitted each live DIRECT transport.
+	// In-memory only, written at registration and dropped with the transport:
+	// "which credential admitted this socket" is a fact about a live socket,
+	// not about a previous server process (the same rule registry.go states
+	// for SecState/PinSource/PayloadSeal). The relayed half of the same
+	// question is answered from relayIdentities[].TokenFPScope, which already
+	// existed — see legacy_key.go.
+	legacyKeys *legacyKeyLedger
+
 	// P31-12 — the L1 (server↔server) sealing posture (--uplink-sec). Atomic
 	// for the same reason the two above are: an operator-visible switch must
 	// not race the arrival goroutine that reads it. Zero value is
@@ -431,6 +440,7 @@ func NewServer(addr string, token string, registryPath string) *Server {
 		credHandles:     newHandleRegistry(),
 		redactor:        NewRedactor(),
 		capsCache:       make(map[string]*capabilityInventory),
+		legacyKeys:      &legacyKeyLedger{byAgent: make(map[string]string)},
 	}
 	// P28-35: load persisted policies at CONSTRUCTION, before any caller can
 	// acquire a listener. A load failure is retained and turns into a loud

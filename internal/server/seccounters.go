@@ -48,7 +48,7 @@ import (
 // P31-50 added the fifth group (l1_listener, one key). It is a fixed scalar
 // bucket in a closed vocabulary, not a per-entity field, so the block stays
 // constant size — the property the cell actually guards.
-const secBlockKeyCount = 3 + 5 + 4 + 4 + 3 + 1 + 1
+const secBlockKeyCount = 3 + 5 + 4 + 4 + 3 + 1 + 1 + 1
 
 // Pin-origin vocabulary (P31-14A §4.4). `none` is a REPORTED VALUE, not an
 // absence: an agent with neither an operator pin nor an enrolment binding is the
@@ -166,6 +166,15 @@ type secStateCounters struct {
 	Enrollment  secEnrollment  `json:"enrollment"`
 	Admission   secAdmission   `json:"admission"`
 	Pin         secPinCounts   `json:"pin"`
+	// P31-120 — the counter P31-15's gate names: how many registered agents
+	// hold the SHARED fleet key as the credential in force on their live
+	// transport, rather than a per-agent credential. Derived on every read
+	// from the live transports (legacy_key.go), never persisted, and scalar
+	// by construction — it is one number for the fleet, not a row per agent,
+	// so the block stays constant size. Always present (no omitempty): zero
+	// must read as "no live agent is on the fleet key", never as "this build
+	// does not report it".
+	AgentsOnLegacyKey int64 `json:"agents_on_legacy_key"`
 	// P31-50: the L1 listener's one-bucket admission tally. Always present
 	// (no omitempty) — a zero must be readable as "no pinned peer arrived
 	// unsealed since `since`", never as "this build does not report it".
@@ -258,6 +267,10 @@ func (s *Server) SecCounters() secStateCounters {
 			DeniedRelayed:   s.forwardStats.deniedRelayed.Load(),
 		},
 		Pin:   s.pinCounts(),
+		// P31-120: the counter P31-15 gates on. Derived here, on every read,
+		// from the same live transports the admission paths wrote — no writer,
+		// no cached copy, no second computation for the gate to disagree with.
+		AgentsOnLegacyKey: s.agentsOnLegacyKey(),
 		// P31-50: the one number that makes the silent downgrade countable.
 		L1Listener: secL1Listener{
 			PinnedUnsealedAdmitted: s.secStats.l1PinnedUnsealed.Load(),
