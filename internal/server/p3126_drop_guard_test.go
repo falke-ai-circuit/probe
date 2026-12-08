@@ -39,9 +39,12 @@ package server
 //	   --payload-seal=require: admitted, refusalCode="", no PEER_ADMITTED_DENIED.
 //	C  TestP3126_DeniedPeerStillRefusedAndDropped      the deny list is not
 //	   bypassed and P31-80's teardown is not lost: refused by name, record gone.
-//	D  the blind arm's own drop — measured by the shipped cells
-//	   TestP3180_NamelessDoorDropsRecord and TestP3180_ShapeDoorDropsRecord,
-//	   run beside these.
+//	D  the blind arm's own drop — WITNESSED by the shipped cell
+//	   TestP3180_NamelessDoorDropsRecord, which REDS when the blind-arm drop is
+//	   deleted (mutant M2). TestP3180_ShapeDoorDropsRecord runs beside it as the
+//	   SHAPE-DOOR CONTROL: it measures the name-shape door, never enters the
+//	   blind admission arm, and stays GREEN with that drop removed — so it
+//	   witnesses nothing here and must not be cited as a witness.
 //
 // The rigs are the shipped ones only: P31-64's synthetic relay, P31-69's peer
 // derivation, P31-72's negotiate/register helpers and gone-probe, P31-80's

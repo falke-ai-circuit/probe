@@ -26,11 +26,16 @@ package server
 //	F  direct sealed client revoked — measured by the shipped cell
 //	   TestP31122_DirectRevokedAgentToldUnderE2E, run beside these (P31-122).
 //
-// ONE FRAME, ONE OPEN is asserted structurally by C and E as much as by any
-// probe: the channel's L3 ledger commits on a successful open, so a second
-// open of the same payload would fault the channel and the registration in C
-// could never reach its refusal. B is the behavioural witness that the opened
-// frame is the one admitted.
+// ONE FRAME, ONE OPEN has NO structural witness in C or E: C refuses BEFORE the
+// endpoint arm is reached, so a second open cannot occur inside it and its
+// greenness says nothing about the open count. The measured witnesses are
+// P31-126's cells — TestP3126_CleanPeerKeepsItsRecordAndItsFrames and
+// TestP3126_CleanPeerAdmittedUnderRequire both RED when a second open is
+// re-inserted at the endpoint arm (mutant M5) — and
+// TestP3180_NamelessDoorDropsRecord, red on the same double open: the channel's
+// L3 ledger commits on a successful open, so re-opening the same payload faults
+// the channel. B remains the behavioural witness that the opened frame is the
+// one admitted.
 
 import (
 	"encoding/json"
