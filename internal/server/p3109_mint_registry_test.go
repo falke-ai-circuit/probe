@@ -130,17 +130,24 @@ func TestP3109_ComposedRevokeDeniesBareArrival(t *testing.T) {
 		t.Fatalf("PRECONDITION: bare name %q is itself on the deny list — the union is not being proved", bare)
 	}
 
-	// Same agent, direct transport, bare name. server_ws.go closes silently on
-	// a revocation (TestP3120_DirectRevokedAgentStillRefused pins that
-	// contract), so the proof is the close plus the absence of a registration.
+	// Same agent, direct transport, bare name. P31-122: the refusal is
+	// delivered and then the socket closes (the silent close was the contract
+	// this unit inverted — see TestP3120_DirectRevokedAgentStillRefused), so the
+	// proof is the NAMED refusal, the close, and the absence of a registration.
 	dconn := p2104DialAgent(t, ts, bare)
 	defer dconn.Close()
 	dconn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, _, err := dconn.ReadMessage()
+	_, ddata, err := dconn.ReadMessage()
 	dconn.SetReadDeadline(time.Time{})
-	if err == nil {
-		t.Fatalf("direct arrival %q was answered instead of closed after its composed spelling %q was "+
-			"revoked — a revocation against the instance must deny the same agent arriving bare", bare, composed)
+	if err != nil {
+		t.Fatalf("direct arrival %q was closed WITHOUT a refusal after its composed spelling %q was "+
+			"revoked (%v) — a revocation against the instance must deny, and TELL, the same agent arriving bare",
+			bare, composed, err)
+	}
+	var denv protocol.Envelope
+	if jerr := json.Unmarshal(ddata, &denv); jerr != nil || denv.Error == nil || denv.Error.Code != RefusalAgentRevoked {
+		t.Fatalf("direct arrival %q after its composed spelling %q was revoked answered %q, want %s",
+			bare, composed, string(ddata), RefusalAgentRevoked)
 	}
 	time.Sleep(100 * time.Millisecond) // let the arrival goroutine finish
 	if p2104RegistryHas(srv, bare) {
@@ -239,12 +246,30 @@ func TestP3109_RegistrySurvivesRestart(t *testing.T) {
 	defer ts2.Close()
 	dconn := p2104DialAgent(t, ts2, bare)
 	defer dconn.Close()
+	// P31-122: the arrival is TOLD and then closed (the silent close was the
+	// contract this unit inverted). A successful read is the refusal, not an
+	// admission — the admission proof is the registry, asserted above and below.
 	dconn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, _, rerr := dconn.ReadMessage()
+	_, rdata, rerr := dconn.ReadMessage()
 	dconn.SetReadDeadline(time.Time{})
-	if rerr == nil {
-		t.Fatalf("after restart the direct arrival %q was admitted despite the persisted composed-id "+
-			"revocation %q", bare, composed)
+	if rerr != nil {
+		t.Fatalf("after restart the direct arrival %q was CLOSED WITHOUT A REFUSAL despite the persisted "+
+			"composed-id revocation %q (%v)", bare, composed, rerr)
+	}
+	var renv protocol.Envelope
+	if jerr := json.Unmarshal(rdata, &renv); jerr != nil || renv.Error == nil || renv.Error.Code != RefusalAgentRevoked {
+		t.Fatalf("after restart the direct arrival %q answered %q, want %s — the persisted composed-id "+
+			"revocation %q must still name itself on the wire", bare, string(rdata), RefusalAgentRevoked, composed)
+	}
+	// Terminal: the refusal is not an invitation to stay connected.
+	dconn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, cerr := dconn.ReadMessage()
+	dconn.SetReadDeadline(time.Time{})
+	if cerr == nil {
+		t.Fatalf("after restart the refused arrival %q was told but kept an open socket", bare)
+	}
+	if p2104RegistryHas(srv2, bare) {
+		t.Fatalf("after restart the refused arrival %q registered despite the persisted revocation %q", bare, composed)
 	}
 	cleanup()
 }

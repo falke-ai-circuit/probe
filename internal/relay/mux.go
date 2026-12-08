@@ -43,6 +43,18 @@ type ControlMessage struct {
 	// server share one struct, one spelling, one hop.
 	RefusalCode   string `json:"code,omitempty"`
 	RefusalReason string `json:"reason,omitempty"`
+	// P31-122 (A3): the refusal ENVELOPE the agent is meant to read, already
+	// sealed by the upstream server under the posture in force, base64'd into
+	// this frame because the frame itself is relay framing and is never
+	// E2E-sealed.
+	//
+	// The relay MUST NOT author these bytes and cannot: the payload key is the
+	// fleet token hash, and a relay after credential rotation holds only its own
+	// per-node secret. When this field is present the relay writes it to the
+	// downstream agent verbatim; when it is absent (posture inactive, or an
+	// older server) the relay falls back to its own plaintext envelope exactly
+	// as before, so the pre-P31-122 wire is byte-identical.
+	PayloadB64 string `json:"payload_b64,omitempty"`
 	// P31-22: the route this sender BELIEVES this channel carries
 	// (P31-03 §6.2). Additive on the existing channel_open frame — the
 	// 5-byte framing header is untouched, so a peer too old to know the key

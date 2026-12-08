@@ -254,7 +254,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		plaintextHelloRefusals.refused(helloRefusalClass, r.RemoteAddr)
 		// P28-11 (O2): nil — pre-registration, so no agent id is parsed yet,
 		// this socket is not in s.conns, and no delivery goroutine holds it.
-		writeForwardRefusal(conn, nil, "E2E_KEY_REQUIRED", fmt.Errorf("server requires end-to-end encryption; agent sent a plaintext hello (E2E_KEY_REQUIRED)"))
+		s.writeForwardRefusal(conn, nil, "E2E_KEY_REQUIRED", fmt.Errorf("server requires end-to-end encryption; agent sent a plaintext hello (E2E_KEY_REQUIRED)"), false)
 		conn.Close()
 		return
 	}
@@ -326,8 +326,8 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					// under them. Name the refusal locally and close.
 					log.Printf("[server] sealed session %s: registration did not open under its L3 keys — refused, never parsed as cleartext: %v", sealedFor, derr)
 					s.noteSealHandshake(sealRefusalOther)
-					writeForwardRefusal(conn, nil, RefusalAgentSecPinMismatch,
-						fmt.Errorf("sealed session %q: the registration frame did not authenticate under the session's L3 keys", sealedFor))
+					s.writeForwardRefusal(conn, nil, RefusalAgentSecPinMismatch,
+						fmt.Errorf("sealed session %q: the registration frame did not authenticate under the session's L3 keys", sealedFor), true)
 					conn.Close()
 					return
 				}
@@ -391,7 +391,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// name="relay/x/offender" registered here while "offender" was denied.
 	if reason, bad := relayShapeRefusal(info.Name); bad {
 		log.Printf("[server] direct agent %s REFUSED at arrival: %s (%s)", agentID, RefusalAgentNameShape, reason)
-		writeForwardRefusal(conn, nil, RefusalAgentNameShape, fmt.Errorf("%s: %s", RefusalAgentNameShape, reason))
+		s.writeForwardRefusal(conn, nil, RefusalAgentNameShape, fmt.Errorf("%s: %s", RefusalAgentNameShape, reason), true)
 		conn.Close()
 		return
 	}
@@ -422,7 +422,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if info.Name == "" && s.revocationsInForce() {
 		reason := "direct client declared no name — the server-minted a0-<hostname> id cannot be on the deny list; set a name on this client"
 		log.Printf("[server] direct agent %s REFUSED at arrival: %s (nameless, deny list in force)", agentID, RefusalAgentNameShape)
-		writeForwardRefusal(conn, nil, RefusalAgentNameShape, fmt.Errorf("%s: %s", RefusalAgentNameShape, reason))
+		s.writeForwardRefusal(conn, nil, RefusalAgentNameShape, fmt.Errorf("%s: %s", RefusalAgentNameShape, reason), true)
 		conn.Close()
 		return
 	}
@@ -436,14 +436,38 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// one way. A direct arrival has no relay context, so the composed id is
 	// empty and the bare name is the one just admitted above.
 	//
-	// The close stays SILENT, as it has always been on this path:
-	// TestP3120_DirectRevokedAgentStillRefused pins that contract ("the proof is
-	// the close, not a payload"), and answering a revocation here would be a
-	// behaviour change to a passing cell rather than to the defect being fixed.
-	// The shape gate above is the new refusal and it is the one that gets a
-	// name, because an honest client that mis-named itself must learn why.
+	// P31-122 (A2/A4) — THE CONTRACT MOVED. This branch used to close SILENTLY
+	// and TestP3120_DirectRevokedAgentStillRefused pinned the silence ("the
+	// proof is the close, not a payload"). That was written when the relay leg
+	// could not deliver a refusal either, so silence was at least CONSISTENT.
+	// The relay leg now delivers, which makes a silent close here an
+	// inconsistency an operator cannot debug: the same revoked agent learns its
+	// code through a relay and sees an unexplained redial loop when it dials
+	// directly. Both legs are told, so the pin is inverted rather than deleted
+	// — the cell still proves the deny path fires, it now also proves the agent
+	// is TOLD.
+	//
+	// sendAgentFrame, not a raw write: it is the ONE agent-ward write and its
+	// dual branch is the right one here. A peer that negotiated a payload
+	// session (sealedFor) has a live L3 record by this point and would DROP a
+	// fleet-sealed frame (P31-67: no fleet fallback after a record); a peer that
+	// did not is sealed under the posture, or written plaintext when the
+	// posture is inactive. No mutex is passed for the same reason the other
+	// pre-registration refusals pass nil: this socket is not in s.conns and no
+	// delivery goroutine holds it.
 	if s.denyDecision("", agentID) {
-		log.Printf("[server] server: revoked agent %s attempted to connect — rejecting", agentID)
+		log.Printf("[server] server: revoked agent %s attempted to connect — refusing (%s) and closing", agentID, RefusalAgentRevoked)
+		ferr := &ForwardRefusalError{
+			Code:    RefusalAgentRevoked,
+			AgentID: agentID,
+			Reason:  fmt.Sprintf("agent %s is on the deny list — this endpoint refuses it", agentID),
+		}
+		if werr := s.sendAgentFrame(agentID, conn, protocol.Envelope{
+			Type:  "error",
+			Error: &protocol.ErrorInfo{Code: ferr.Code, Message: ferr.Error()},
+		}); werr != nil {
+			log.Printf("[server] revocation refusal for %s not delivered: %v", agentID, werr)
+		}
 		conn.Close()
 		return
 	}
@@ -457,7 +481,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if ferr := s.payloadSealFloorRefusal(agentID, conn); ferr != nil {
 		log.Printf("[agent-sec] payload seal REFUSED: %s under posture %s — %v",
 			agentID, s.PayloadSealPosture(), ferr)
-		writeForwardRefusal(conn, nil, RefusalAgentSecPinMismatch, ferr)
+		s.writeForwardRefusal(conn, nil, RefusalAgentSecPinMismatch, ferr, true)
 		conn.Close()
 		return
 	}
@@ -521,7 +545,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		// refusal goes out under writeMu too. Nobody holds it at this point:
 		// the arrival path arms before forwardArrival and never locks around
 		// the call (P28-11 O2).
-		writeForwardRefusal(conn, writeMu, code, ferr)
+		s.writeForwardRefusal(conn, writeMu, code, ferr, true)
 		conn.Close()
 		return
 	}

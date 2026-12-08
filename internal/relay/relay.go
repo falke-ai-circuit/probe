@@ -3,6 +3,7 @@ package relay
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -566,7 +567,7 @@ func (r *Relay) dispatchFromServer() {
 				// parses (the same shape the server writes on the direct
 				// path), close the socket, and release the channel slot.
 				if ctrl.Type == "forward_refused" {
-					r.refuseDownstreamChannel(ctrl.ChannelID, ctrl.RefusalCode, ctrl.RefusalReason)
+					r.refuseDownstreamChannel(ctrl.ChannelID, ctrl.RefusalCode, ctrl.RefusalReason, ctrl.PayloadB64)
 				}
 			}
 			continue
@@ -661,7 +662,7 @@ func (r *Relay) readRegistrationAnswer(conn *websocket.Conn) error {
 // An unknown channel id is not an error: a refusal can arrive for a channel this
 // relay has already torn down (a client that dropped on its own), and a
 // duplicate close must be harmless.
-func (r *Relay) refuseDownstreamChannel(chanID uint32, code, reason string) {
+func (r *Relay) refuseDownstreamChannel(chanID uint32, code, reason, payloadB64 string) {
 	if chanID == 0 {
 		// A refusal without a channel is a link-level statement; there is no
 		// downstream client to fail here (registration refusals are handled by
@@ -688,6 +689,22 @@ func (r *Relay) refuseDownstreamChannel(chanID uint32, code, reason string) {
 	})
 	if merr != nil {
 		log.Printf("[relay] channel %d refusal not marshalled: %v", chanID, merr)
+	}
+
+	// P31-122 (A3): when the upstream sealed the refusal, THESE are the bytes
+	// the agent must receive. The relay authors nothing here and cannot: the
+	// payload key is the fleet token hash, and after a credential rotation this
+	// hop holds only its own per-node secret. The sealed frame REPLACES the
+	// plaintext envelope built above — writing both would leave the agent
+	// decrypting the second and dropping it, and writing only the plaintext one
+	// is the defect this unit removes (a posture-active agent fails the GCM tag
+	// and never reaches policyRefusalLine).
+	if payloadB64 != "" {
+		if sealed, derr := base64.StdEncoding.DecodeString(payloadB64); derr == nil {
+			payload = sealed
+		} else {
+			log.Printf("[relay] channel %d: sealed refusal payload undecodable, sending the plaintext envelope: %v", chanID, derr)
+		}
 	}
 
 	if ch.Conn != nil {

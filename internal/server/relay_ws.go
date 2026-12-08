@@ -265,6 +265,30 @@ type virtualConn struct {
 	// principal answered and nothing was recorded (P31-76). It is kept so
 	// "decided, once" and "decided, once, from THE name" are separable claims.
 	carryDecidedUnder string
+
+	// P31-122: this channel has carried at least one frame that did NOT parse as
+	// cleartext — i.e. the client behind it demonstrably seals. The refusal path
+	// needs that fact because the evidence of key possession differs by
+	// transport: a direct peer proves it by opening a frame, a relayed one
+	// proves it by ARRIVING sealed, and a hop holding no key for the channel
+	// cannot learn it any other way (P31-23A). Guarded by secMu like the phase,
+	// written by the read loop. Never cleared: a channel that sealed once is a
+	// channel whose client holds the key.
+	sawSealed bool
+}
+
+// sealedTraffic reports whether this channel has carried sealed bytes.
+func (vc *virtualConn) sealedTraffic() bool {
+	vc.secMu.Lock()
+	defer vc.secMu.Unlock()
+	return vc.sawSealed
+}
+
+// noteSealedTraffic records that this channel carried a sealed frame.
+func (vc *virtualConn) noteSealedTraffic() {
+	vc.secMu.Lock()
+	vc.sawSealed = true
+	vc.secMu.Unlock()
 }
 
 // WriteJSON writes a JSON value as a framed message on the relay's
@@ -648,6 +672,14 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 		// ONLY bytes this hop has for a sealed channel.
 		payloadRaw := payload
 		frame := readRelayedFrame(payload)
+		// P31-122: a frame that did not parse as cleartext is this channel's
+		// proof that its client seals — recorded before every refusal arm below
+		// so the refusal that may follow knows the agent can open a sealed
+		// answer. Recording is not deciding: nothing here admits, denies or
+		// routes on the fact.
+		if !frame.Cleartext {
+			vc.noteSealedTraffic()
+		}
 
 		// P31-23A — the posture rule the decrypt used to provide for free. With
 		// the E2E posture ACTIVE, a frame that is readable as cleartext is the

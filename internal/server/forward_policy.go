@@ -25,6 +25,7 @@ package server
 //     every refusal carries one of the codes below and its own error string.
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -681,6 +682,23 @@ func (s *Server) forwardArrival(agentID string, chain Chain, deliver func([]byte
 // redialed at zero delay (~1,600 dials/s measured). The frame now matches the
 // protocol of record.
 //
+// P31-122 (A1): the writer SEALS under an active E2E posture. Until this unit
+// it wrote a plaintext TEXT frame unconditionally, and the client decrypts
+// EVERY inbound frame whenever the posture is active — so on the shipped
+// default (`--e2e=true`) the refusal reached the read loop, failed
+// `openInboundFrame` with `cipher: message authentication failed`, and the
+// loop `continue`d before `protocol.DecodeEnvelope` ever ran. policyRefusalLine
+// never saw it: the feature worked ONLY with encryption off, which is the
+// opposite of the default posture. Measured on the default posture at 9de8971:
+// `7008  e2e decrypt error on server frame: decrypt: cipher: message
+// authentication failed`, `FORWARD_AGENT_REVOKED` never printed; at
+// `--e2e=false` the same code printed the named refusal 10 times.
+//
+// The seal is s.encryptAgentFrame's — the same dual helper pongs already use
+// (relay_ws.go), so "sealed when active, plaintext when not" has ONE author and
+// an inactive-posture regression is a change to that helper, not to a second
+// copy here.
+//
 // P28-11 (O2): mu is the write mutex that guards conn, passed EXPLICITLY
 // because ownership cannot be inferred from inside this helper and the Go mutex
 // is not reentrant. Contract: the caller passes the mutex only when it does NOT
@@ -698,15 +716,43 @@ func (s *Server) forwardArrival(agentID string, chain Chain, deliver func([]byte
 // has since registered under the id (server_ws.go refusal branch); the mutex a
 // refused arrival still holds is always the right one to write under, because
 // every writer for that socket resolved the same entry at arm time.
-func writeForwardRefusal(conn *websocket.Conn, mu *sync.Mutex, code string, err error) {
+// peerSeals says whether the peer behind conn has DEMONSTRATED the fleet key.
+// It is not the same question as "is the posture active", and conflating the
+// two breaks a path this unit must not break: a plaintext hello arriving at an
+// E2E-active server is refused E2E_KEY_REQUIRED precisely BECAUSE that client
+// holds no key, so sealing that frame would answer "message authentication
+// failed" to the operator instead of the code that says what to change. Every
+// other call site is post-decrypt — the peer's frame already opened under the
+// posture — so it passes true and the refusal travels sealed like the traffic
+// it is answering.
+func (s *Server) writeForwardRefusal(conn *websocket.Conn, mu *sync.Mutex, code string, err error, peerSeals bool) {
 	if conn == nil {
 		return
+	}
+	env := protocol.Envelope{
+		Type:  "error",
+		Error: &protocol.ErrorInfo{Code: code, Message: err.Error()},
+	}
+	// P31-122 (A1): the DUAL branch has one author — encryptAgentFrame returns
+	// (BinaryMessage, sealed) under an active posture and (TextMessage, json)
+	// when it is inactive, so an unsealed-when-inactive regression cannot happen
+	// here without changing that helper. A seal failure is fail-closed: the
+	// socket is closing anyway, and writing the plaintext refusal would be the
+	// exact defect this unit exists to remove.
+	msgType, payload := websocket.TextMessage, refusalEnvelopePayload(code, err.Error())
+	if peerSeals {
+		mt, sealed, serr := s.encryptAgentFrame(env)
+		if serr != nil {
+			log.Printf("[server] refusal %s not written (frame could not be sealed): %v", code, serr)
+			return
+		}
+		msgType, payload = mt, sealed
 	}
 	if mu != nil {
 		mu.Lock()
 		defer mu.Unlock()
 	}
-	conn.WriteMessage(websocket.TextMessage, refusalEnvelopePayload(code, err.Error()))
+	conn.WriteMessage(msgType, payload)
 }
 
 // refusalEnvelopePayload marshals a refusal as a protocol Envelope: Type
@@ -810,8 +856,52 @@ func (s *Server) refuseRelayRegistration(conn *websocket.Conn, magic byte, err e
 // guarded — and is therefore a release, not a second teardown path with its
 // own rules.
 func (s *Server) refuseRelayChannel(session *relaySession, channelID uint32, err error) {
-	s.notifyRelayChannelRefused(session, channelID, err)
+	s.notifyRelayChannelRefused(session, channelID, err, s.agentRefusalForChannel(session, channelID, err))
 	s.releaseRefusedRelayChannel(session, channelID)
+}
+
+// agentRefusalForChannel builds the refusal envelope the AGENT should read, or
+// nil when this channel's client holds no key and a sealed frame would only be
+// dropped by it.
+//
+// P31-122 (A3): the dual decision has the same shape as the direct leg's, but
+// the evidence is different. On the direct transport the peer PROVED its key by
+// opening a frame. Here the server may hold no key for the channel at all (a
+// blind hop, P31-23A), so "is the posture active" is not enough: sealing a
+// refusal for a client that arrived in cleartext — the shipped `--e2e=false`
+// shape, and every pre-upgrade relay — would hand it bytes it cannot open and
+// turn a named refusal into `message authentication failed`.
+//
+// The channel is treated as key-holding when EITHER fact holds:
+//   - it completed a sealed handshake (composedID != ""), so L3 keys exist; or
+//   - its traffic arrived sealed (sealedTraffic), so the client demonstrably
+//     sealed with the fleet key even though this hop cannot read it.
+//
+// Both false = cleartext client = plaintext refusal, exactly as before.
+func (s *Server) agentRefusalForChannel(session *relaySession, channelID uint32, err error) *protocol.Envelope {
+	if s.e2eMgr == nil || !s.e2eMgr.IsActive() {
+		return nil
+	}
+	if session == nil {
+		return nil
+	}
+	session.channelsMu.RLock()
+	vc := session.channels[channelID]
+	session.channelsMu.RUnlock()
+	if vc == nil {
+		return nil
+	}
+	if vc.composedID() == "" && !vc.sealedTraffic() {
+		return nil
+	}
+	code, _ := isForwardRefusal(err)
+	if code == "" {
+		code = RefusalPolicyDenied
+	}
+	return &protocol.Envelope{
+		Type:  "error",
+		Error: &protocol.ErrorInfo{Code: code, Message: err.Error()},
+	}
 }
 
 // notifyRelayChannelRefused writes the one forward_refused control frame for a
@@ -819,7 +909,17 @@ func (s *Server) refuseRelayChannel(session *relaySession, channelID uint32, err
 // (closeSessionsFor) has already dropped its own channel and still has to tell
 // the relay, so the WIRE has one author and the two callers differ only in who
 // releases the slot.
-func (s *Server) notifyRelayChannelRefused(session *relaySession, channelID uint32, err error) {
+//
+// P31-122 (A3): the frame also carries `payload_b64` — the refusal ENVELOPE,
+// already sealed under the active posture — whenever `forAgent` is non-nil. The
+// relay cannot derive the key (it holds no fleet material, and after a
+// credential rotation its own token is a per-node secret that is not the key),
+// so the bytes the AGENT will read are authored HERE, by the party that already
+// decrypted that agent's frame. The relay's job is to carry them verbatim: an
+// unsealed envelope written by the relay was decrypted by a posture-active
+// agent, failed its GCM tag, and was dropped in the read loop before
+// policyRefusalLine — the same defect as the direct leg, one hop further out.
+func (s *Server) notifyRelayChannelRefused(session *relaySession, channelID uint32, err error, forAgent *protocol.Envelope) {
 	if session == nil || session.conn == nil {
 		return
 	}
@@ -827,12 +927,27 @@ func (s *Server) notifyRelayChannelRefused(session *relaySession, channelID uint
 	if code == "" {
 		code = RefusalPolicyDenied
 	}
-	payload, _ := json.Marshal(map[string]interface{}{
+	msg := map[string]interface{}{
 		"type":       "forward_refused",
 		"channel_id": channelID,
 		"code":       code,
 		"reason":     err.Error(),
-	})
+	}
+	// The sealed bytes travel as an opaque string: the control frame is relay
+	// framing (never E2E-sealed, by construction), so the ciphertext rides
+	// inside it instead of replacing it.
+	if forAgent != nil {
+		if mt, payload, serr := s.encryptAgentFrame(*forAgent); serr == nil {
+			if mt == websocket.BinaryMessage {
+				msg["payload_b64"] = base64.StdEncoding.EncodeToString(payload)
+			}
+		} else {
+			log.Printf("[server] relay %s: refusal for channel %d not sealed, refusing to send a plaintext frame the agent would drop: %v",
+				session.relayID, channelID, serr)
+			return
+		}
+	}
+	payload, _ := json.Marshal(msg)
 	session.writeMu.Lock()
 	writeErr := session.conn.WriteMessage(websocket.BinaryMessage, makeRelayFrame(session.magic, 0, payload))
 	session.writeMu.Unlock()

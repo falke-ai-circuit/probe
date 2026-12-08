@@ -20,10 +20,13 @@ package server
 // never a sibling link: agent_identities.go:29-39).
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/falke-ai-circuit/probe/internal/protocol"
 )
 
 // p3109aColdServer is the precondition every cell in this file shares: a server
@@ -95,15 +98,32 @@ func TestP3109A_ColdComposedRevokeDeniesFirstAdmission(t *testing.T) {
 	conn := p2104DialAgent(t, ts, bare)
 	defer conn.Close()
 
-	// server_ws.go closes silently on a revocation, so the proof is the closed
-	// socket plus the absence of a registration. A CONTROL arrival on the same
-	// server proves the negative is a refusal and not a server that stopped
-	// admitting: it registers while `bare` does not.
+	// P31-122: the refusal is now DELIVERED, not silent (the silence was only
+	// consistent while the relay leg was mute too; see
+	// TestP3120_DirectRevokedAgentStillRefused for the contract change). The
+	// proof this cell needs is unchanged in substance — the arrival is refused
+	// AND the socket dies — so it reads one frame and requires it to be the
+	// named refusal before the close. A CONTROL arrival on the same server
+	// proves the negative is a refusal and not a server that stopped admitting:
+	// it registers while `bare` does not.
 	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, _, err := conn.ReadMessage()
+	_, data, err := conn.ReadMessage()
 	conn.SetReadDeadline(time.Time{})
-	if err == nil {
-		t.Fatalf("the refused arrival %q was answered instead of closed", bare)
+	if err != nil {
+		t.Fatalf("the refused arrival %q was closed WITHOUT a refusal (%v) — a revoked agent must be told why, "+
+			"on this leg as on the relayed one", bare, err)
+	}
+	var denied protocol.Envelope
+	if jerr := json.Unmarshal(data, &denied); jerr != nil || denied.Error == nil || denied.Error.Code != RefusalAgentRevoked {
+		t.Fatalf("the refused arrival %q was answered with something other than %s: %v (%q)",
+			bare, RefusalAgentRevoked, jerr, data)
+	}
+	// Terminal: told, then closed.
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, cerr := conn.ReadMessage()
+	conn.SetReadDeadline(time.Time{})
+	if cerr == nil {
+		t.Fatalf("the refused arrival %q was told but its socket stayed open", bare)
 	}
 	time.Sleep(400 * time.Millisecond)
 	if p2104RegistryHas(srv, bare) {

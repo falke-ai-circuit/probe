@@ -197,13 +197,44 @@ func TestP3120_DirectRevokedAgentStillRefused(t *testing.T) {
 	conn := p2104DialAgent(t, ts, bare)
 	defer conn.Close()
 
-	// server_ws.go:275 closes the socket without answering. The proof is the
-	// close, not a payload.
+	// P31-122 (A4) — THE CONTRACT MOVED, and this cell moved with it.
+	//
+	// Until this unit the assertion was "the socket closed, and NOTHING was
+	// written" (t.Fatal on any payload). That pinned a silence which was only
+	// defensible while the relay leg could not deliver a refusal either: with
+	// both legs mute, a revoked agent at least got a consistent answer.
+	// P31-122 seals and delivers the refusal on both legs, so the silence here
+	// became the inconsistency — the same agent learns FORWARD_AGENT_REVOKED
+	// through a relay and sees an unexplained redial loop when it dials direct.
+	//
+	// The cell is INVERTED, not deleted: it still proves the deny path fires
+	// (nothing registers, the socket dies), and it now additionally proves the
+	// agent is TOLD. What must never come back is the payload-free close.
 	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, _, err := conn.ReadMessage()
+	_, data, err := conn.ReadMessage()
 	conn.SetReadDeadline(time.Time{})
-	if err == nil {
-		t.Fatal("direct agent on the deny list was answered instead of closed")
+	if err != nil {
+		t.Fatalf("direct agent on the deny list was CLOSED WITHOUT A REFUSAL (%v) — a revoked agent that is "+
+			"told nothing cannot tell revocation from a broken endpoint, and the relay leg tells it: "+
+			"the two transports must answer one way", err)
+	}
+	var env protocol.Envelope
+	if jerr := json.Unmarshal(data, &env); jerr != nil {
+		t.Fatalf("refusal frame does not decode as an Envelope: %v (%q)", jerr, data)
+	}
+	if env.Type != "error" || env.Error == nil {
+		t.Fatalf("refusal frame is not an error envelope: %+v", env)
+	}
+	if env.Error.Code != RefusalAgentRevoked {
+		t.Fatalf("refusal code = %q, want %q", env.Error.Code, RefusalAgentRevoked)
+	}
+	// And it is closed after being told: a refusal that leaves the socket live
+	// is the "orphaned, not terminated" shape P31-29 measured for revoke.
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, cerr := conn.ReadMessage()
+	conn.SetReadDeadline(time.Time{})
+	if cerr == nil {
+		t.Fatal("revoked direct agent was told why but the socket stayed open — a refusal is terminal")
 	}
 	time.Sleep(100 * time.Millisecond) // let the arrival goroutine finish
 	if p2104RegistryHas(srv, bare) {
