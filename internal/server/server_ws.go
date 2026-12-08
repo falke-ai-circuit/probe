@@ -324,10 +324,29 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					// NOT a parse failure to be retried: the peer holds the
 					// keys the record names and its registration did not open
 					// under them. Name the refusal locally and close.
+					//
+					// P31-122S (F2b): the refusal goes through sendAgentFrame,
+					// NOT writeForwardRefusal(…, true). `true` sealed under the
+					// FLEET key for a peer this branch has just PROVED cannot
+					// open under its L3 keys — and that peer, holding a live
+					// record, opens L3 FIRST with no fleet fallback
+					// (agent.go openInboundFrame). A fleet-sealed frame reaches
+					// it as an L3 seq fault and fails the link, so the refusal
+					// killed the connection it existed to inform. sendAgentFrame
+					// is the one author of the key decision: with a record
+					// present it seals under that record, which is the key the
+					// peer derived and therefore the only frame it can open.
 					log.Printf("[server] sealed session %s: registration did not open under its L3 keys — refused, never parsed as cleartext: %v", sealedFor, derr)
 					s.noteSealHandshake(sealRefusalOther)
-					s.writeForwardRefusal(conn, nil, RefusalAgentSecPinMismatch,
-						fmt.Errorf("sealed session %q: the registration frame did not authenticate under the session's L3 keys", sealedFor), true)
+					if werr := s.sendAgentFrame(sealedFor, conn, protocol.Envelope{
+						Type: "error",
+						Error: &protocol.ErrorInfo{
+							Code:    RefusalAgentSecPinMismatch,
+							Message: fmt.Sprintf("sealed session %q: the registration frame did not authenticate under the session's L3 keys", sealedFor),
+						},
+					}); werr != nil {
+						log.Printf("[server] sealed session %s: refusal not delivered: %v", sealedFor, werr)
+					}
 					conn.Close()
 					return
 				}

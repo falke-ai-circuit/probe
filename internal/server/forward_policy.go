@@ -234,12 +234,12 @@ type RelayAllowlist interface {
 // forwarded upstream. It is a mirror, not a registration: it never carries a
 // write path and never answers a command.
 type MirroredAgent struct {
-	AgentID       string `json:"agent_id"`
-	Via           string `json:"via"`
-	Relayed       bool   `json:"relayed"`
-	Policy        string `json:"policy,omitempty"`
-	UpstreamLive  bool   `json:"upstream_live"`
-	ForwardedAt   string `json:"forwarded_at,omitempty"`
+	AgentID        string   `json:"agent_id"`
+	Via            string   `json:"via"`
+	Relayed        bool     `json:"relayed"`
+	Policy         string   `json:"policy,omitempty"`
+	UpstreamLive   bool     `json:"upstream_live"`
+	ForwardedAt    string   `json:"forwarded_at,omitempty"`
 	ChainTraversed []string `json:"chain_traversed,omitempty"`
 }
 
@@ -856,52 +856,157 @@ func (s *Server) refuseRelayRegistration(conn *websocket.Conn, magic byte, err e
 // guarded — and is therefore a release, not a second teardown path with its
 // own rules.
 func (s *Server) refuseRelayChannel(session *relaySession, channelID uint32, err error) {
-	s.notifyRelayChannelRefused(session, channelID, err, s.agentRefusalForChannel(session, channelID, err))
+	forAgent, arm := s.agentRefusalBytesForChannel(session, channelID, err)
+	if arm != refusalArmNone {
+		log.Printf("[server] relay %s channel %d: refusal sealed for the agent under the %s key",
+			session.relayID, channelID, arm)
+	}
+	s.notifyRelayChannelRefused(session, channelID, err, forAgent)
 	s.releaseRefusedRelayChannel(session, channelID)
 }
 
-// agentRefusalForChannel builds the refusal envelope the AGENT should read, or
-// nil when this channel's client holds no key and a sealed frame would only be
-// dropped by it.
-//
-// P31-122 (A3): the dual decision has the same shape as the direct leg's, but
-// the evidence is different. On the direct transport the peer PROVED its key by
-// opening a frame. Here the server may hold no key for the channel at all (a
-// blind hop, P31-23A), so "is the posture active" is not enough: sealing a
-// refusal for a client that arrived in cleartext — the shipped `--e2e=false`
-// shape, and every pre-upgrade relay — would hand it bytes it cannot open and
-// turn a named refusal into `message authentication failed`.
-//
-// The channel is treated as key-holding when EITHER fact holds:
-//   - it completed a sealed handshake (composedID != ""), so L3 keys exist; or
-//   - its traffic arrived sealed (sealedTraffic), so the client demonstrably
-//     sealed with the fleet key even though this hop cannot read it.
-//
-// Both false = cleartext client = plaintext refusal, exactly as before.
-func (s *Server) agentRefusalForChannel(session *relaySession, channelID uint32, err error) *protocol.Envelope {
-	if s.e2eMgr == nil || !s.e2eMgr.IsActive() {
-		return nil
+// refusalArm names which key produced a channel's agent-ward refusal bytes. The
+// vocabulary is closed and reported in the log, because "the refusal was
+// sealed" is not a fact — WHICH key sealed it is the fact that decides whether
+// the peer it addresses can read it.
+type refusalArm int
+
+const (
+	// refusalArmNone — no agent-ward bytes. The peer holds no key this hop can
+	// name (a cleartext client), so the relay's plaintext envelope is the
+	// answer, exactly as before P31-122.
+	refusalArmNone refusalArm = iota
+	// refusalArmL3 — sealed under the channel's live L3 record. The peer
+	// negotiated the payload session and opens L3 FIRST with no fleet
+	// fallback, so this is the only key it can read.
+	refusalArmL3
+	// refusalArmFleet — sealed under the posture (fleet) key. The peer
+	// demonstrably seals but has no L3 record, so the fleet key is the one it
+	// holds.
+	refusalArmFleet
+	// refusalArmL3NoRecord — the channel completed a sealed handshake
+	// (composedID != "") but this hop no longer holds the record. The peer
+	// still opens L3 first, so a fleet-sealed frame is unreadable AND a
+	// cleartext one is a link fault; nothing correct can be authored here, so
+	// nothing is. Logged, never guessed.
+	refusalArmL3NoRecord
+)
+
+func (a refusalArm) String() string {
+	switch a {
+	case refusalArmL3:
+		return "l3"
+	case refusalArmFleet:
+		return "fleet"
+	case refusalArmL3NoRecord:
+		return "l3-no-record"
 	}
+	return "none"
+}
+
+// agentRefusalBytesForChannel builds the bytes the AGENT should read for this
+// channel's refusal, or nil when this channel's client holds no key and a
+// sealed frame would only be dropped by it.
+//
+// P31-122S (F1) — THE ARM ORDER IS THE FIX. This function used to answer
+// "posture active AND (composedID != "" OR sealedTraffic)" and then hand the
+// envelope to a writer that sealed it under the FLEET key unconditionally.
+// `composedID() != ""` was read as "can open a fleet frame", and it means the
+// opposite: the channel completed a sealed handshake, so a live L3 record
+// exists and the peer opens L3 FIRST with NO fleet fallback
+// (internal/agent/agent.go openInboundFrame, pinned by
+// TestP3167_NoFleetFallbackAfterRecord). The fleet-sealed bytes reached that
+// peer, its L3FrameSeq read the AEAD header as a sequence number, the ledger
+// rejected it, and the agent TORE THE LINK DOWN before selecting a key — the
+// refusal was the thing that killed the connection it existed to inform.
+//
+// So the L3 record is asked FIRST and wins outright, before the posture is even
+// consulted: an L3 session is not a posture, and a record can be live on an
+// E2E-INACTIVE server (p3151's negotiating rig) where a plaintext envelope is
+// just as fatal — the agent still reads those bytes as an L3 frame. Only a
+// channel with NO record falls through to the posture/fleet arm, where
+// `sealedTraffic` remains the evidence that the client seals at all.
+//
+// The key decision has ONE author: sealAgentFrameFor, the same helper
+// sendAgentFrame uses. This function decides WHICH PEER; that one decides which
+// key.
+func (s *Server) agentRefusalBytesForChannel(session *relaySession, channelID uint32, err error) ([]byte, refusalArm) {
 	if session == nil {
-		return nil
+		return nil, refusalArmNone
 	}
 	session.channelsMu.RLock()
 	vc := session.channels[channelID]
 	session.channelsMu.RUnlock()
-	if vc == nil {
-		return nil
+	return s.agentRefusalBytesForVC(session, vc, err)
+}
+
+// agentRefusalBytesForVC is the author itself, taking the channel rather than
+// looking it up — because the REVOKE path has already removed the channel from
+// session.channels by the time it notifies (revoke_enforcement.go deletes the
+// entry, then writes the frame). A lookup-keyed author sees nil there and
+// answers "this peer holds no key", which is how a revoked L3-live peer was
+// left with a plaintext frame it reads as a seq fault. The caller that HOLDS
+// the vc is the caller that can still name its key.
+func (s *Server) agentRefusalBytesForVC(session *relaySession, vc *virtualConn, err error) ([]byte, refusalArm) {
+	if session == nil || vc == nil {
+		return nil, refusalArmNone
 	}
-	if vc.composedID() == "" && !vc.sealedTraffic() {
-		return nil
-	}
+
 	code, _ := isForwardRefusal(err)
 	if code == "" {
 		code = RefusalPolicyDenied
 	}
-	return &protocol.Envelope{
+	env := protocol.Envelope{
 		Type:  "error",
 		Error: &protocol.ErrorInfo{Code: code, Message: err.Error()},
 	}
+
+	// THE L3 ARM — asked first, and never falls back to the fleet key.
+	if composed := vc.composedID(); composed != "" {
+		rec := s.l3Session(composed)
+		if rec == nil {
+			// Degrade, never guess: the peer opens L3 first, so both a
+			// fleet-sealed frame and a cleartext one are wrong for it. Say so
+			// once, loudly, and let the relay's plaintext control frame be the
+			// (readable-by-nobody) answer rather than a frame that kills the link.
+			log.Printf("[server] relay %s channel %d: refusal NOT sealed — the channel completed a sealed handshake (%q) but this hop holds no record for it; sealing under the fleet key would be a frame its L3-first reader treats as a seq fault",
+				session.relayID, vc.channelID, composed)
+			return nil, refusalArmL3NoRecord
+		}
+		var payload []byte
+		arm := refusalArmNone
+		if serr := s.sealAgentFrameFor(rec, func(mt int, sealed []byte) error {
+			if mt == websocket.BinaryMessage {
+				payload, arm = sealed, refusalArmL3
+			}
+			return nil
+		}, env, nil); serr != nil {
+			log.Printf("[server] relay %s channel %d: refusal not sealed under its L3 record, refusing to send a frame the agent would drop or fail the link over: %v",
+				session.relayID, vc.channelID, serr)
+			return nil, refusalArmL3NoRecord
+		}
+		return payload, arm
+	}
+
+	// THE POSTURE ARM — a peer with no record that demonstrated the fleet key.
+	if s.e2eMgr == nil || !s.e2eMgr.IsActive() {
+		return nil, refusalArmNone
+	}
+	if !vc.sealedTraffic() {
+		return nil, refusalArmNone
+	}
+	payload, arm := []byte(nil), refusalArmNone
+	if serr := s.sealAgentFrameFor(nil, func(mt int, sealed []byte) error {
+		if mt == websocket.BinaryMessage {
+			payload, arm = sealed, refusalArmFleet
+		}
+		return nil
+	}, env, nil); serr != nil {
+		log.Printf("[server] relay %s channel %d: refusal not sealed, refusing to send a plaintext frame the agent would drop: %v",
+			session.relayID, vc.channelID, serr)
+		return nil, refusalArmNone
+	}
+	return payload, arm
 }
 
 // notifyRelayChannelRefused writes the one forward_refused control frame for a
@@ -911,15 +1016,21 @@ func (s *Server) agentRefusalForChannel(session *relaySession, channelID uint32,
 // releases the slot.
 //
 // P31-122 (A3): the frame also carries `payload_b64` — the refusal ENVELOPE,
-// already sealed under the active posture — whenever `forAgent` is non-nil. The
-// relay cannot derive the key (it holds no fleet material, and after a
-// credential rotation its own token is a per-node secret that is not the key),
-// so the bytes the AGENT will read are authored HERE, by the party that already
-// decrypted that agent's frame. The relay's job is to carry them verbatim: an
-// unsealed envelope written by the relay was decrypted by a posture-active
-// agent, failed its GCM tag, and was dropped in the read loop before
-// policyRefusalLine — the same defect as the direct leg, one hop further out.
-func (s *Server) notifyRelayChannelRefused(session *relaySession, channelID uint32, err error, forAgent *protocol.Envelope) {
+// sealed for the peer — whenever the caller has bytes. The relay cannot derive
+// the key (it holds no fleet material, and a credential rotation makes its own
+// token a per-node secret that is not the key), so the bytes the AGENT will
+// read are authored HERE, by the party that already decrypted that agent's
+// frame.
+//
+// P31-122S (F1): this function NO LONGER SEALS. It used to take an envelope and
+// call encryptAgentFrame — the fleet key, unconditionally — which is how a
+// relayed L3-live peer was handed a fleet-sealed frame whose AEAD header its
+// L3-first reader parsed as a seq number, failing the link. The key decision now
+// belongs to sealAgentFrameFor (via agentRefusalBytesForChannel); this function
+// carries the resulting bytes verbatim, so there is exactly one author of "which
+// key" on both legs. `forAgent` nil/empty means the peer holds no key this hop
+// can name and the relay's plaintext envelope is the answer.
+func (s *Server) notifyRelayChannelRefused(session *relaySession, channelID uint32, err error, forAgent []byte) {
 	if session == nil || session.conn == nil {
 		return
 	}
@@ -936,16 +1047,8 @@ func (s *Server) notifyRelayChannelRefused(session *relaySession, channelID uint
 	// The sealed bytes travel as an opaque string: the control frame is relay
 	// framing (never E2E-sealed, by construction), so the ciphertext rides
 	// inside it instead of replacing it.
-	if forAgent != nil {
-		if mt, payload, serr := s.encryptAgentFrame(*forAgent); serr == nil {
-			if mt == websocket.BinaryMessage {
-				msg["payload_b64"] = base64.StdEncoding.EncodeToString(payload)
-			}
-		} else {
-			log.Printf("[server] relay %s: refusal for channel %d not sealed, refusing to send a plaintext frame the agent would drop: %v",
-				session.relayID, channelID, serr)
-			return
-		}
+	if len(forAgent) > 0 {
+		msg["payload_b64"] = base64.StdEncoding.EncodeToString(forAgent)
 	}
 	payload, _ := json.Marshal(msg)
 	session.writeMu.Lock()

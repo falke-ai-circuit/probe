@@ -78,7 +78,7 @@ type sealedL3Session struct {
 	// built L3AAD("<name>", …), every relayed frame would fail its GCM tag,
 	// and the symptom would be "L3 does not work on relays" with no refusal
 	// that names the cause. Empty is never stored: it defaults to agentID.
-	aadID string
+	aadID   string
 	at      time.Time
 	kdfName string
 	keys    *session.L3RoleKeys
@@ -502,6 +502,51 @@ func (s *Server) sendAgentFrame(agentID string, conn Conn, env protocol.Envelope
 	if err != nil {
 		return err
 	}
+	return s.sealAgentFrameFor(rec, func(mt int, payload []byte) error {
+		return s.writeAgentFrameLocked(agentID, conn, mt, payload)
+	}, env, plain)
+}
+
+// sealAgentFrameFor is the ONE agent-ward KEY DECISION, expressed as a deliver
+// callback instead of a socket, so a caller that must carry the bytes somewhere
+// other than a direct write (the relay leg's forward_refused control frame)
+// asks the same author instead of re-deciding.
+//
+// P31-122S (F1, the relay-leg wrong-key seal). The relay leg used to author the
+// agent's copy with encryptAgentFrame — the FLEET key, unconditionally — while
+// admitting the channel on `composedID() != ""`. That is the wrong key for
+// exactly the peer the composed id describes: a peer with a live L3 record
+// opens L3 FIRST and has no fleet fallback (agent.go openInboundFrame, pinned
+// by TestP3167_NoFleetFallbackAfterRecord). Measured at 5766688: the
+// fleet-sealed refusal reached such an agent, its L3FrameSeq read the AEAD
+// header as a sequence number, the ledger rejected it, and the agent tore the
+// link down before selecting a key — the refusal was the thing that killed the
+// connection. `rec != nil` therefore means SEAL UNDER THE RECORD, and there is
+// no path here that falls back to the fleet key for a record-holding peer.
+//
+// The lock discipline is sendAgentFrame's and is why this is a callback rather
+// than a byte-returning helper: allocate-seq → seal → deliver happens under
+// rec.outMu, because the property the ledger checks is the ORDER OF BYTES on
+// the socket. A caller that sealed here and delivered later could hand a later
+// seq the earlier slot.
+//
+// rec == nil is the fleet arm — a peer with no record, which the posture seals
+// or writes plaintext exactly as before. plain is the caller's already-marshalled
+// envelope (sendAgentFrame marshals before deciding); nil marshals it here.
+func (s *Server) sealAgentFrameFor(rec *sealedL3Session, deliver func(msgType int, payload []byte) error, env protocol.Envelope, plain []byte) error {
+	if rec == nil {
+		mt, payload, err := s.encryptAgentFrame(env)
+		if err != nil {
+			return err
+		}
+		return deliver(mt, payload)
+	}
+	if plain == nil {
+		var err error
+		if plain, err = json.Marshal(env); err != nil {
+			return err
+		}
+	}
 	rec.outMu.Lock()
 	defer rec.outMu.Unlock()
 	rec.outSeq++
@@ -510,6 +555,6 @@ func (s *Server) sendAgentFrame(agentID string, conn Conn, env protocol.Envelope
 	if err != nil {
 		return err
 	}
-	// Written while the lock is still held: see the doc comment.
-	return s.writeAgentFrameLocked(agentID, conn, websocket.BinaryMessage, sealed)
+	// Delivered while the lock is still held: see the doc comment.
+	return deliver(websocket.BinaryMessage, sealed)
 }
