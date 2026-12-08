@@ -73,9 +73,17 @@ func TestP2811_RefusedArrivalKeepsLiveConnMutex(t *testing.T) {
 	if rerr != nil {
 		t.Fatalf("second dial got no refusal frame: %v (was it admitted instead of refused?)", rerr)
 	}
+	// P31-122: this rig runs with the posture ACTIVE, so the refusal arrives
+	// SEALED — that is the fix under test, not a wire change to work around.
+	// The client half is the same decrypt the production read loop performs;
+	// asserting plaintext here would re-assert the defect.
+	plain, derr := dup.mgr.Decrypt(msg)
+	if derr != nil {
+		t.Fatalf("second dial's refusal did not open under the fleet key: %v (raw %q)", derr, msg)
+	}
 	var env protocol.Envelope
-	if uerr := json.Unmarshal(msg, &env); uerr != nil || env.Type != "error" || env.Error == nil {
-		t.Fatalf("second dial was not refused at arrival: %q (%v)", msg, uerr)
+	if uerr := json.Unmarshal(plain, &env); uerr != nil || env.Type != "error" || env.Error == nil {
+		t.Fatalf("second dial was not refused at arrival: %q (%v)", plain, uerr)
 	}
 	t.Logf("second dial refused at arrival: code=%s reason=%s", env.Error.Code, env.Error.Message)
 	// The refusal frame is written before conn.Close(), so the branch has

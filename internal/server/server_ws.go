@@ -456,7 +456,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// pre-registration refusals pass nil: this socket is not in s.conns and no
 	// delivery goroutine holds it.
 	if s.denyDecision("", agentID) {
-		log.Printf("[server] server: revoked agent %s attempted to connect — refusing (%s) and closing", agentID, RefusalAgentRevoked)
+		log.Printf("[server] server: revoked agent %s attempted to connect — rejecting (%s)", agentID, RefusalAgentRevoked)
 		ferr := &ForwardRefusalError{
 			Code:    RefusalAgentRevoked,
 			AgentID: agentID,
