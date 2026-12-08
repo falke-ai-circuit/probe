@@ -268,15 +268,21 @@ func TestP3180_ShapeDoorDropsRecord(t *testing.T) {
 //
 // The registration opens cleanly, declares no name, and a deny list is in force.
 // MEASURED: the refusal that answers is ADMISSION POINT 1 (FORWARD_AGENT_REVOKED,
-// "sealed and a deny list is in force"), not the :988 nameless branch — a hop
-// with no key for the channel cannot open a sealed frame to discover that it
-// declares nothing. The record stranded there is the one P31-79 Q12/Q13 saw.
+// "sealed ... an un-nameable arrival"), not the :988 nameless branch — a sealed
+// frame that OPENS and declares nothing yields no name, so the deny question has
+// nothing to ask. The record stranded there is the one P31-79 Q12/Q13 saw.
 //
-// On this posture an honest peer's REGISTRATION can never be admitted — that is
-// the F3 closure, not a defect, and this cell asserts the refusal still stands.
-// The lockout is therefore measured at the EXCHANGE: on the unfixed tree the
-// honest peer's fresh-socket handshake is refused RELAY_CHANNEL_ALREADY_SEALED by
-// the orphan; with the fix it completes.
+// P31-125 changed WHICH arrivals reach this refusal, not the refusal: a frame
+// whose open yields a NAME is now deny-checked by that name (and admitted when
+// clean), while a frame yielding no name is still refused blind. This cell's
+// registration declares nothing, so it still lands here — the door is intact.
+//
+// On this posture the honest peer's REGISTRATION is now expected to be
+// ADMITTED: its name is clean and the deny list names somebody else. P31-125
+// measured that refusing it was the canary blocker (one unrelated revocation
+// refused every sealed relayed client). The lockout is still measured at the
+// EXCHANGE: on the unfixed tree the honest peer's fresh-socket handshake is
+// refused RELAY_CHANNEL_ALREADY_SEALED by the orphan; with the fix it completes.
 func TestP3180_NamelessDoorDropsRecord(t *testing.T) {
 	srv, wsURL, conn, peer := p3180Rig(t, true)
 	p3164OpenChannel(t, conn, srv, p3180Relay, p3180ChanA)
@@ -304,8 +310,8 @@ func TestP3180_NamelessDoorDropsRecord(t *testing.T) {
 	if code != RefusalAgentRevoked {
 		t.Fatalf("WRONG ARM: expected the sealed blind-admission refusal (%s) on this posture, got %q — this cell did not measure the door it names", RefusalAgentRevoked, code)
 	}
-	if !strings.Contains(reason, "deny list is in force") {
-		t.Fatalf("WRONG ARM: reason %q does not name the deny list", reason)
+	if !strings.Contains(reason, "un-nameable arrival") {
+		t.Fatalf("WRONG ARM: reason %q is not the blind-admission refusal — a frame declaring nothing must not be cleared by a name it does not carry", reason)
 	}
 
 	// A — the record must not outlive the refusal.
@@ -314,17 +320,17 @@ func TestP3180_NamelessDoorDropsRecord(t *testing.T) {
 	}
 
 	// C — a name that was never locked still negotiates (the drop did not tear
-	// the link down). Admission is refused for it too, by the same posture.
+	// the link down).
 	p3180CleanNameNegotiates(t, srv, conn, peer)
 
 	// A — the lockout is measured at the EXCHANGE on this posture.
 	keysOK, code2, admitted := p3180HonestPeerReconnect(t, srv, wsURL, peer, filed, p3180ChanB)
-	t.Logf("A: honest fresh-socket reconnect: exchangeKeys=%v code=%q registeredAndAdmitted=%v (admission is refused by the F3 posture by design)", keysOK, code2, admitted)
+	t.Logf("A: honest fresh-socket reconnect: exchangeKeys=%v code=%q registeredAndAdmitted=%v (a CLEAN name is admitted — P31-125)", keysOK, code2, admitted)
 	if !keysOK {
 		t.Errorf("LOCKOUT: an honest peer could not even negotiate %q on a fresh socket after the nameless refusal (code=%q) — the orphan locked the name out of this link", p3180X, code2)
 	}
-	if admitted {
-		t.Errorf("CURE-BY-ADMITTING: an honest peer's registration was ADMITTED while a deny list is in force — the F3 closure was weakened to dodge the lock")
+	if !admitted {
+		t.Errorf("OVER-BLOCK: an honest peer's registration was refused while the deny list named only an unrelated agent (code=%q) — P31-125's canary blocker", code2)
 	}
 }
 

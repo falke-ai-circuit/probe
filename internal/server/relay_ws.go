@@ -795,40 +795,45 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 		}
 
 		if !frame.Cleartext && vc.agentID == "" {
-			// ADMISSION POINT 1 — the deny question's new home. A channel the
-			// hop cannot name cannot be cleared against a name-keyed deny
-			// list, so while one is in force the answer is the same one
-			// denyDecision gives an un-nameable peer: DENIED. This runs BEFORE
-			// either disposition below, so nothing the F3 closure refuses can
-			// be carried or terminated here; the path can only refuse more.
-			if s.revocationsInForce() {
-				// P31-80 — THE LIVE NAMELESS DOOR. P31-79 §E named
-				// relay_ws.go:988 as the second of the two pre-binding
-				// refusal sites, but measurement shows :988 is UNREACHABLE
-				// for a negotiated channel: a sealed registration is refused
-				// HERE first, because the frame cannot be opened by a hop
-				// that has no key for it, so the shape branch below never
-				// sees it. The orphan P31-79 measured in Q12/Q13 is this
-				// site's: the exchange installed a record, this refusal
-				// releases the channel, and nothing dropped the record — so
-				// the honest peer's next handshake on this link answers
-				// RELAY_CHANNEL_ALREADY_SEALED for the process life.
-				//
-				// THE SAME IDIOM as the binding arm, and the same ownership
-				// token: a channel that never negotiated has no composed id
-				// and this is a no-op; a channel that did drops only its own
-				// record.
-				if filed := vc.composedID(); filed != "" {
-					if s.dropL3SessionOwnedBy(filed, vc) {
-						s.dropSealedSession(filed)
-					}
-				}
-				s.refuseRelayChannel(session, chanID, blindAdmissionRefusal(session.relayID, chanID))
-				log.Printf("[server] relayed channel relay/%s/ch%d REFUSED: %s (sealed and a deny list is in force — an un-nameable arrival cannot be cleared)",
-					session.relayID, chanID, RefusalAgentRevoked)
-				continue
-			}
-
+			// ADMISSION POINT 1 — the deny question's home, and it is asked
+			// with the NAME THE FRAME YIELDS (P31-125).
+			//
+			// Until this unit the answer here was "DENIED — this hop cannot
+			// name the peer". That was true of the hop's own parse
+			// (readRelayedFrame consults no key) and FALSE of this server: the
+			// endpoint arm below opens exactly these frames, with the fleet key
+			// as the v0 floor for a peer that negotiated nothing, and the name
+			// it recovers is the name registration composes. The canary on
+			// v1.20.9 measured the cost of asking the wrong question: with ONE
+			// unrelated revocation on the list, every sealed relayed client was
+			// refused FORWARD_AGENT_REVOKED while v1.20.6 admitted the same
+			// client in the same posture.
+			//
+			// So the open happens FIRST, once, and the deny question is asked
+			// with its answer: denyDecision(composed, name) — the ONE deny
+			// authority — refuses only when the name is actually on the list,
+			// and the refusal it produces names the agent and the matched name.
+			//
+			// WHAT DOES NOT CHANGE, and must not:
+			//   - an arrival whose open yields no name is still refused blind
+			//     (blindAdmissionRefusal below): relayedOpenNoKey /
+			//     relayedOpenNotEnvelope / relayedOpenFault, or a frame that
+			//     decodes into an AgentInfo declaring nothing. That is the
+			//     honest fail-closed case and it is not loosened;
+			//   - a CARRIED channel is never opened here. A hop that forwards
+			//     bytes holds no key for them (P31-23A, P31-51), so it cannot
+			//     name the peer and the blind answer stands — the same answer
+			//     p3123a's deny cell requires;
+			//   - E2E_KEY_REQUIRED for a plaintext registration is decided above
+			//     this branch and is untouched;
+			//   - an agent that IS on the deny list is still refused, now by
+			//     name instead of for being un-nameable.
+			//
+			// ONE FRAME, ONE OPEN — the L3 ledger's own rule. The open below IS
+			// the open the endpoint arm would make; that arm reads this result
+			// rather than decrypting the same payload twice, because a second
+			// open would re-commit a seq the first one already committed and
+			// fault the channel.
 			principal := blindChannelPrincipal(session.relayID, chanID)
 
 			// DISPOSITION — READ, NOT RE-DERIVED (P31-74 / P31-68 B1).
@@ -849,6 +854,82 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 			// asked yet (a cleartext frame that names nothing) is asked here,
 			// once, under the name it carries.
 			carry := s.relayedChannelCarries(session, vc, chanID, carryName)
+
+			// P31-125 — the single open, hoisted above the deny question. A
+			// carried channel keeps its blindness: no key is consulted for
+			// bytes this hop forwards.
+			var opened relayedFrame
+			openedVerdict := relayedOpenNoKey
+			var openedErr error
+			if !carry {
+				opened, openedVerdict, openedErr = s.openRelayedEndpointFrame(payload, vc.composedID(), principal)
+			}
+
+			if s.revocationsInForce() {
+				// WHICH NAME THE DENY QUESTION IS ASKED WITH. relayedFrameAgentName
+				// reports "" unless the frame is a readable AgentInfo, which is
+				// exactly the "no name to clear" case below.
+				name := ""
+				if openedVerdict == relayedOpenOK {
+					name = relayedFrameAgentName(opened)
+				}
+				composed := vc.composedID()
+				if name != "" && composed == "" {
+					// No exchange ran, so no record key exists yet: the id this
+					// admission will build IS this composition, and asking under
+					// it keeps the answer scoped to THIS link. A bare "" would be
+					// the direct transport's spelling and would consult another
+					// link's composed entries (the cross-link widening
+					// agent_identities.go:29-39 forbids).
+					composed = relayedL3ID(session.relayID, name)
+				}
+
+				// P31-80 — THE LIVE NAMELESS DOOR. P31-79 §E named
+				// relay_ws.go:988 as the second of the two pre-binding
+				// refusal sites, but measurement shows :988 is UNREACHABLE
+				// for a negotiated channel: a sealed registration whose open
+				// yields no name is refused HERE first, so the shape branch
+				// below never sees it. The orphan P31-79 measured in Q12/Q13
+				// is this site's: the exchange installed a record, this
+				// refusal releases the channel, and nothing dropped the
+				// record — so the honest peer's next handshake on this link
+				// answers RELAY_CHANNEL_ALREADY_SEALED for the process life.
+				//
+				// THE SAME IDIOM as the binding arm, and the same ownership
+				// token: a channel that never negotiated has no composed id
+				// and this is a no-op; a channel that did drops only its own
+				// record.
+				if filed := vc.composedID(); filed != "" {
+					if s.dropL3SessionOwnedBy(filed, vc) {
+						s.dropSealedSession(filed)
+					}
+				}
+				if name != "" {
+					// THE FRAME YIELDED A NAME, so the deny question is
+					// answerable and only its answer may refuse. A clean name
+					// falls through to the admission below with the SAME
+					// opened frame — this is the canary's cell B: a deny list
+					// naming someone else must not refuse an innocent peer.
+					if s.denyDecision(composed, name) {
+						s.refuseRelayChannel(session, chanID, revokeRefusal(composed, name))
+						log.Printf("[server] relayed agent %s REFUSED: revoked at admission (link %s channel %d, matched bare name %q)",
+							composed, session.relayID, chanID, name)
+						continue
+					}
+				} else {
+					// NO NAME FROM THE OPEN: relayedOpenNoKey /
+					// relayedOpenNotEnvelope / relayedOpenFault, an AgentInfo
+					// declaring nothing, or a carried channel this hop holds
+					// no key for. Unchanged, and deliberately not loosened:
+					// an un-nameable arrival is still refused blind
+					// (P31-33/P31-35, p3123a's deny cell, gate action 2).
+					s.refuseRelayChannel(session, chanID, blindAdmissionRefusal(session.relayID, chanID))
+					log.Printf("[server] relayed channel relay/%s/ch%d REFUSED: %s (sealed, no readable name, and a deny list is in force — an un-nameable arrival cannot be cleared)",
+						session.relayID, chanID, RefusalAgentRevoked)
+					continue
+				}
+			}
+
 			if !carry {
 				// ---- ENDPOINT: this server terminates the channel ----------
 				// P31-61 — the SAME dispatch the direct arrival path runs
@@ -857,12 +938,18 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 				// fault fails the CHANNEL, and the fleet-key open survives
 				// only as the v0 floor for a peer that negotiated nothing.
 				// P31-64: the composed id is asked FIRST when this channel completed
-			// a handshake. It is the key the exchange installed, and the frame
-			// that carries the registration is sealed under it — the principal
-			// (relay/<link>/ch<n>) can never own that record, so asking only the
-			// principal would fall back to the fleet token and refuse the very
-			// registration the exchange just negotiated.
-			f, verdict, derr := s.openRelayedEndpointFrame(payload, vc.composedID(), principal)
+				// a handshake. It is the key the exchange installed, and the frame
+				// that carries the registration is sealed under it — the principal
+				// (relay/<link>/ch<n>) can never own that record, so asking only the
+				// principal would fall back to the fleet token and refuse the very
+				// registration the exchange just negotiated.
+				//
+				// P31-125 — THIS IS THE SAME OPEN, READ NOT REPEATED. The
+				// dispatch ran once above (the deny question needs its answer);
+				// opening the payload a second time would re-commit a seq the
+				// first open already committed and fault a healthy channel.
+				f, verdict, derr := opened, openedVerdict, openedErr
+
 				switch verdict {
 				case relayedOpenFault:
 					// The ledger is unrecoverable: every later honest frame
