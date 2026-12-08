@@ -884,7 +884,8 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					composed = relayedL3ID(session.relayID, name)
 				}
 
-				// P31-80 — THE LIVE NAMELESS DOOR. P31-79 §E named
+				// P31-80 — THE LIVE NAMELESS DOOR, AND THE DENY DOOR BESIDE IT.
+				// P31-79 §E named
 				// relay_ws.go:988 as the second of the two pre-binding
 				// refusal sites, but measurement shows :988 is UNREACHABLE
 				// for a negotiated channel: a sealed registration whose open
@@ -895,22 +896,40 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 				// record — so the honest peer's next handshake on this link
 				// answers RELAY_CHANNEL_ALREADY_SEALED for the process life.
 				//
+				// THE DROP IS A REFUSAL'S TEARDOWN, SO IT LIVES INSIDE THE
+				// ARM THAT REFUSES (P31-126). It used to sit ONCE,
+				// unconditionally, above the name branch — and so ran on the
+				// CLEAN-name path too, which refuses nothing: the peer was
+				// admitted with the L3 record its own exchange had just
+				// installed already deleted. Every later L3 frame on that
+				// channel then failed to open ("undecryptable frame at the
+				// endpoint — dropped"), and under --payload-seal=require the
+				// floor refused the honest peer PEER_ADMITTED_DENIED for
+				// "did not negotiate payload_seal v1" one statement after
+				// this block deleted the record that says it did. Same rule
+				// the downgrade arm at the top of this loop already states:
+				// an unconditional copy above the condition would drop a
+				// live channel's record.
+				//
 				// THE SAME IDIOM as the binding arm, and the same ownership
 				// token: a channel that never negotiated has no composed id
 				// and this is a no-op; a channel that did drops only its own
 				// record.
-				if filed := vc.composedID(); filed != "" {
-					if s.dropL3SessionOwnedBy(filed, vc) {
-						s.dropSealedSession(filed)
-					}
-				}
 				if name != "" {
 					// THE FRAME YIELDED A NAME, so the deny question is
 					// answerable and only its answer may refuse. A clean name
 					// falls through to the admission below with the SAME
 					// opened frame — this is the canary's cell B: a deny list
 					// naming someone else must not refuse an innocent peer.
+					// NOTHING BELONGS ABOVE THIS `if`, on either side of it:
+					// the record survives to serve the admission when the
+					// answer is clean.
 					if s.denyDecision(composed, name) {
+						if filed := vc.composedID(); filed != "" {
+							if s.dropL3SessionOwnedBy(filed, vc) {
+								s.dropSealedSession(filed)
+							}
+						}
 						s.refuseRelayChannel(session, chanID, revokeRefusal(composed, name))
 						log.Printf("[server] relayed agent %s REFUSED: revoked at admission (link %s channel %d, matched bare name %q)",
 							composed, session.relayID, chanID, name)
@@ -923,6 +942,20 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					// no key for. Unchanged, and deliberately not loosened:
 					// an un-nameable arrival is still refused blind
 					// (P31-33/P31-35, p3123a's deny cell, gate action 2).
+					//
+					// P31-126 — THE SECOND REFUSAL ARM, AND ITS OWN DROP. The
+					// teardown belongs to the refusal, so this arm carries a
+					// copy rather than inheriting one hoisted above the branch:
+					// the blind refusal is exactly the case P31-80 measured,
+					// and a refusal that released the channel without dropping
+					// the record would answer RELAY_CHANNEL_ALREADY_SEALED on
+					// every later handshake for this name, for the process
+					// life.
+					if filed := vc.composedID(); filed != "" {
+						if s.dropL3SessionOwnedBy(filed, vc) {
+							s.dropSealedSession(filed)
+						}
+					}
 					s.refuseRelayChannel(session, chanID, blindAdmissionRefusal(session.relayID, chanID))
 					log.Printf("[server] relayed channel relay/%s/ch%d REFUSED: %s (sealed, no readable name, and a deny list is in force — an un-nameable arrival cannot be cleared)",
 						session.relayID, chanID, RefusalAgentRevoked)
