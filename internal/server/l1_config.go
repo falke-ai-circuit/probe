@@ -19,6 +19,7 @@ package server
 
 import (
 	"log"
+	"sort"
 	"strings"
 
 	"github.com/falke-ai-circuit/probe/internal/relay"
@@ -67,4 +68,104 @@ func (pm *peerManager) l1ConfigFor(rec defaultPeerRecord) l1RelayConfig {
 		srv.pinPeerIdentity(rec.ID, peerFP)
 	}
 	return out
+}
+
+// l1ForwardMaterial resolves the L1 material for THIS server's forward uplink
+// (P31-40). It is the forwarder's twin of l1ConfigFor, and it exists because
+// the forward link is a SECOND dialer: the peer backend dials a peer for its own
+// reasons, the forward policy dials the upstream it carries clients into, and
+// before this function only the first one could seal — so a server running
+// --uplink-sec=require spoke plaintext on its own outbound leg while refusing
+// plaintext on its inbound one. The flag was enforced on one side only.
+//
+// The rule is l1ConfigFor's, restated for the record shape the forwarder has:
+//
+//	allow-plaintext (default)  an EMPTY config, and the caller's early return is
+//	                           the byte-identical guarantee: no identity is
+//	                           loaded, no key file is opened, no pin is
+//	                           consulted, no marker is sent.
+//	require                    this server's K1, its own id as from_id, and the
+//	                           peer id + pin resolved from the configured peer
+//	                           whose Upstream is the address this link dials.
+//
+// WHY THE PEER IS FOUND BY UPSTREAM ADDRESS. The forward target is an address
+// set by adoption (peers.go applyPeerUplink copies peer.Upstream into it), so
+// the address is the only value the two paths share. A target with no matching
+// peer record has no to_id to name, and the handshake refuses it by name rather
+// than dialling with an empty to_id — the honest failure, and the same outcome
+// the relay reports when its own record names no peer.
+//
+// Nothing here loads a key under the default: the posture check is first and it
+// returns before any store is touched.
+func (s *Server) l1ForwardMaterial() relay.L1DialerConfig {
+	if s == nil || !s.uplinkSecRequires() {
+		// The default path: no posture, no material, no disk. This early return
+		// IS the byte-identical guarantee A2 asserts on the wire.
+		return relay.L1DialerConfig{}
+	}
+	out := relay.L1DialerConfig{}
+	if id := s.ownServerID(); strings.TrimSpace(id) != "" {
+		out.FromID = id
+	}
+	if peerID, pin := s.forwardPeerIdentity(); peerID != "" {
+		out.ToID = peerID
+		out.ToPin = pin
+	}
+	ident, err := s.serverK1Identity()
+	if err != nil {
+		log.Printf("[l1] forward uplink: cannot resolve this server's K1 identity: %v — the sealed dial will be refused by name", err)
+		return out
+	}
+	out.Identity = &ident
+	return out
+}
+
+// forwardPeerIdentity names the peer this server's forward target points at,
+// and the pin in force for it.
+//
+// The lookup is by ADDRESS because that is the only value the forward policy
+// and the peer records share (adoption copies peer.Upstream into forwardURL).
+// Both spellings are normalised through normalizeUpstreamURL, so a configured
+// "host:7701" and a record's "ws://host:7701/ws" match — a raw string compare
+// would answer "no peer" for a link that has one, and the handshake would then
+// refuse a dial that could have sealed.
+//
+// An ambiguous answer (two enabled records naming one address) is NOT guessed
+// at: it returns the first by id order, because both records name a peer this
+// server has configured and either is a truthful to_id. A wrong to_id is
+// refused by the listener, which is the check that exists for it.
+func (s *Server) forwardPeerIdentity() (peerID, pin string) {
+	target := normalizeUpstreamURL(s.forwardTargetNow())
+	if target == "" {
+		return "", ""
+	}
+	st := s.inventory()
+	st.load()
+	st.mu.Lock()
+	ids := make([]string, 0, len(st.doc.DefaultPeers))
+	for id, rec := range st.doc.DefaultPeers {
+		if rec == nil || !rec.Enabled {
+			continue
+		}
+		if normalizeUpstreamURL(rec.Upstream) != target {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	st.mu.Unlock()
+	// Sorted for determinism: two records on one address must answer the same
+	// way on every dial, or a link's to_id changes between reconnects.
+	sort.Strings(ids)
+	if len(ids) == 0 {
+		return "", ""
+	}
+	p, _ := s.peerIdentityPin(ids[0])
+	return ids[0], p
+}
+
+// forwardTargetNow reads the configured forward address under its own lock.
+func (s *Server) forwardTargetNow() string {
+	s.forwardMu.RLock()
+	defer s.forwardMu.RUnlock()
+	return s.forwardURL
 }

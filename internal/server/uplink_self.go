@@ -45,6 +45,13 @@ type uplinkReading struct {
 	Version     string        // the upstream's version, when it declared one
 	To          string        // graph node id the edge points at
 	Name        string        // graph node label
+	// SecState is what this link ACTUALLY negotiated, in the closed
+	// "sealed"/"plaintext" vocabulary every peer surface uses (P31-40). Read
+	// from the forwarder's own post-dial record, never inferred from the
+	// posture: a `require` server whose dial failed stays plaintext here, and a
+	// link that never dialled negotiated nothing — which the codebase reports
+	// as plaintext, never as sealed-by-default (secStateOf's rule).
+	SecState string
 }
 
 // selfUplinks returns every uplink THIS server dials, read from the objects
@@ -104,9 +111,11 @@ func (s *Server) forwarderUplinkReading() (uplinkReading, bool) {
 	}
 
 	up, connectedAt, peer, lastErr, url := f.selfUplinkReading()
+	secState, _, _ := f.upstreamSecReading()
 	r.Upstream = url
 	r.ConnectedAt = connectedAt
 	r.Peer = peer
+	r.SecState = secState
 	if peer != nil {
 		r.Version = peer.Version
 	}

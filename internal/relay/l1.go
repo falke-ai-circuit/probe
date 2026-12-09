@@ -32,6 +32,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -96,30 +97,62 @@ const l1FrameMagic = 0x42
 // l1SealedValue is the label the dialer records for a completed negotiation.
 const l1SealedValue = "sealed"
 
-// runL1DialerHandshake performs §5.1 steps 0-4 as A, on an upgraded socket,
-// before any registration is sent.
+// L1DialerConfig is the material §5.1's dialing side needs. It is a struct
+// rather than a *Relay because there are TWO dialers in this tree — the relay's
+// own uplink (this file) and the server's forward link (P31-40) — and a second
+// hand-rolled copy of the exchange is how the two ends drift into a transcript
+// field ordered differently on one side.
+type L1DialerConfig struct {
+	// Identity is this end's K1 (Ed25519). Nil or empty is a named refusal,
+	// never a plaintext dial.
+	Identity *session.Identity
+	// FromID is the id this end speaks as; ToID is the id it believes it is
+	// reaching (the listener refuses a mismatch — that is the redirect check).
+	FromID string
+	ToID   string
+	// ToPin is the peer's expected K1 fingerprint. Empty means pin-at-first-
+	// contact, not trust.
+	ToPin string
+	// Token is the credential in force for this link — K4, the secret the
+	// token bind is derived from. It never goes on the wire here.
+	Token string
+}
+
+// L1Sealed is a completed negotiation's public outcome: the peer's identity
+// fingerprint (public) and the transcript hash. The keys themselves stay with
+// the caller that will use them.
+type L1Sealed struct {
+	PeerFP     string
+	Transcript string
+}
+
+// RunL1DialerHandshake performs §5.1 steps 0-4 as A, on an upgraded socket,
+// before any registration is sent. It is the ONE implementation of the dialing
+// half: (*Relay).runL1DialerHandshake and the server's uplink forwarder both
+// call it, so a peer cannot be sealed to one caller and plaintext to the other.
 //
-// On success it returns nil and the caller proceeds to relay_register on the
-// same socket — the registration now travels on a link both ends have
-// authenticated. On failure it returns an error the caller must treat as
-// terminal: the link cannot be fixed by redialling.
-func (r *Relay) runL1DialerHandshake(conn *websocket.Conn) error {
-	ident := r.cfg.L1Identity
+// On success the caller proceeds to its registration on the same socket — the
+// registration now travels on a link both ends have authenticated. On failure
+// the returned error is a *L1Refusal and the caller must treat it as terminal:
+// the link cannot be fixed by redialling.
+func RunL1DialerHandshake(conn *websocket.Conn, cfg L1DialerConfig) (L1Sealed, error) {
+	var zero L1Sealed
+	ident := cfg.Identity
 	if ident == nil || len(ident.Priv) == 0 {
-		return &L1Refusal{
+		return zero, &L1Refusal{
 			Code: "PEER_SEC_REQUIRED",
 			Reason: "PEER_SEC_REQUIRED: --uplink-sec=require needs this server's K1 identity, " +
 				"and none was supplied to the relay — refusing rather than dialling unsealed",
 		}
 	}
-	fromID := strings.TrimSpace(r.cfg.L1FromID)
+	fromID := strings.TrimSpace(cfg.FromID)
 	if fromID == "" {
-		return &L1Refusal{Code: "PEER_SEC_REQUIRED",
+		return zero, &L1Refusal{Code: "PEER_SEC_REQUIRED",
 			Reason: "PEER_SEC_REQUIRED: this server has no resolved id (servers.json local.id); the handshake's from_id would be empty"}
 	}
-	toID := strings.TrimSpace(r.cfg.L1ToID)
+	toID := strings.TrimSpace(cfg.ToID)
 	if toID == "" {
-		return &L1Refusal{Code: "PEER_SEC_REQUIRED",
+		return zero, &L1Refusal{Code: "PEER_SEC_REQUIRED",
 			Reason: "PEER_SEC_REQUIRED: the peer record names no target id; to_id is what the listener checks to catch a redirect"}
 	}
 
@@ -129,13 +162,13 @@ func (r *Relay) runL1DialerHandshake(conn *websocket.Conn) error {
 	// below and the signature after it.
 	ephKey, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
-		return &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "generate ephemeral: " + err.Error()}
+		return zero, &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "generate ephemeral: " + err.Error()}
 	}
 	nonceA := make([]byte, session.L1KeyLen)
 	if _, err := rand.Read(nonceA); err != nil {
-		return &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "generate nonce: " + err.Error()}
+		return zero, &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "generate nonce: " + err.Error()}
 	}
-	tokenFP := TokenFingerprint(r.Token())
+	tokenFP := TokenFingerprint(cfg.Token)
 
 	// Step 1: hello.
 	if err := writeL1Control(conn, session.L1Hello{
@@ -148,7 +181,7 @@ func (r *Relay) runL1DialerHandshake(conn *websocket.Conn) error {
 		IdentityPub: base64.StdEncoding.EncodeToString(ident.Pub),
 		TokenFP:     tokenFP,
 	}); err != nil {
-		return err
+		return zero, err
 	}
 
 	// Step 2: B's accept. A v1.20.5 listener never sends one — it dropped our
@@ -156,31 +189,31 @@ func (r *Relay) runL1DialerHandshake(conn *websocket.Conn) error {
 	// closed on an old peer.
 	var accept session.L1Accept
 	if err := readL1Control(conn, &accept); err != nil {
-		return &L1Refusal{
+		return zero, &L1Refusal{
 			Code: "PEER_SEC_REQUIRED",
 			Reason: "PEER_SEC_REQUIRED: --uplink-sec=require and the peer did not answer the sealed handshake " +
 				"(a v1.20.5 listener ignores " + SecHeader + " and the hello); refusing rather than proceeding plaintext: " + err.Error(),
 		}
 	}
 	if accept.Type != session.L1FrameAccept {
-		return &L1Refusal{Code: "PEER_ADMITTED_DENIED",
+		return zero, &L1Refusal{Code: "PEER_ADMITTED_DENIED",
 			Reason: fmt.Sprintf("PEER_ADMITTED_DENIED: expected %s, got %q", session.L1FrameAccept, accept.Type)}
 	}
 	if accept.V != session.L1Version {
-		return &L1Refusal{Code: "PEER_ADMITTED_DENIED",
+		return zero, &L1Refusal{Code: "PEER_ADMITTED_DENIED",
 			Reason: fmt.Sprintf("PEER_ADMITTED_DENIED: peer answered v=%d, this release speaks v=%d", accept.V, session.L1Version)}
 	}
 	ephB, err := l1DecodeValue("eph", accept.Eph)
 	if err != nil {
-		return err
+		return zero, err
 	}
 	nonceB, err := l1DecodeValue("nonce", accept.Nonce)
 	if err != nil {
-		return err
+		return zero, err
 	}
 	peerPub, err := l1DecodeValue("identity_pub", accept.IdentityPub)
 	if err != nil {
-		return err
+		return zero, err
 	}
 
 	// The pin gate BEFORE any signature, and before we trust the ECDH peer at
@@ -188,8 +221,8 @@ func (r *Relay) runL1DialerHandshake(conn *websocket.Conn) error {
 	// dialer knows which peer it tried to reach, so there is no enumeration to
 	// protect against here; the LISTENER's wire answer stays collapsed.
 	presentedFP := session.PeerFingerprint(peerPub)
-	if want := strings.TrimSpace(r.cfg.L1ToPin); want != "" && want != presentedFP {
-		return &L1Refusal{
+	if want := strings.TrimSpace(cfg.ToPin); want != "" && want != presentedFP {
+		return zero, &L1Refusal{
 			Code: "PEER_KEY_CHANGED",
 			Reason: fmt.Sprintf("PEER_KEY_CHANGED: peer %q presented identity %s but the pin says %s — operator re-pin required",
 				toID, presentedFP, want),
@@ -208,7 +241,7 @@ func (r *Relay) runL1DialerHandshake(conn *websocket.Conn) error {
 		TokenFP: tokenFP,
 	})
 	if err != nil {
-		return &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "PEER_ADMITTED_DENIED: " + err.Error()}
+		return zero, &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "PEER_ADMITTED_DENIED: " + err.Error()}
 	}
 
 	// Steps 3 and 4: A signs, then B signs. A's signature goes first because B
@@ -216,31 +249,31 @@ func (r *Relay) runL1DialerHandshake(conn *websocket.Conn) error {
 	// whatever it is handed is a signing oracle.
 	sigA, err := ident.SignL1(t)
 	if err != nil {
-		return &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "PEER_ADMITTED_DENIED: sign transcript: " + err.Error()}
+		return zero, &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "PEER_ADMITTED_DENIED: sign transcript: " + err.Error()}
 	}
 	if err := writeL1Control(conn, session.L1Finish{
 		Type: session.L1FrameFinish,
 		Sig:  base64.StdEncoding.EncodeToString(sigA),
 	}); err != nil {
-		return err
+		return zero, err
 	}
 
 	var ready session.L1Ready
 	if err := readL1Control(conn, &ready); err != nil {
-		return &L1Refusal{Code: "PEER_ADMITTED_DENIED",
+		return zero, &L1Refusal{Code: "PEER_ADMITTED_DENIED",
 			Reason: "PEER_ADMITTED_DENIED: no " + session.L1FrameReady + " from peer: " + err.Error()}
 	}
 	if ready.Type != session.L1FrameReady {
-		return &L1Refusal{Code: "PEER_ADMITTED_DENIED",
+		return zero, &L1Refusal{Code: "PEER_ADMITTED_DENIED",
 			Reason: fmt.Sprintf("PEER_ADMITTED_DENIED: expected %s, got %q", session.L1FrameReady, ready.Type)}
 	}
 	sigB, derr := base64.StdEncoding.DecodeString(ready.Sig)
 	if derr != nil || len(sigB) != 64 {
-		return &L1Refusal{Code: "PEER_ADMITTED_DENIED",
+		return zero, &L1Refusal{Code: "PEER_ADMITTED_DENIED",
 			Reason: "PEER_ADMITTED_DENIED: sig_b is not a 64-byte base64 signature"}
 	}
 	if verr := session.VerifyL1Signature(peerPub, t, sigB); verr != nil {
-		return &L1Refusal{Code: "PEER_ADMITTED_DENIED",
+		return zero, &L1Refusal{Code: "PEER_ADMITTED_DENIED",
 			Reason: "PEER_ADMITTED_DENIED: sig_b does not verify over T=" + t.Hex()[:16]}
 	}
 
@@ -248,37 +281,58 @@ func (r *Relay) runL1DialerHandshake(conn *websocket.Conn) error {
 	// is about to present in the Bearer header. §5.1's salt order is
 	// tk ‖ nonce_A ‖ nonce_B on BOTH sides; A holds the nonces in the opposite
 	// variables, so the order is written out rather than inferred.
-	tk, err := session.TokenBind(session.DefaultKDF(), []byte(r.Token()))
+	tk, err := session.TokenBind(session.DefaultKDF(), []byte(cfg.Token))
 	if err != nil {
-		return &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "PEER_ADMITTED_DENIED: token bind: " + err.Error()}
+		return zero, &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "PEER_ADMITTED_DENIED: token bind: " + err.Error()}
 	}
 	pubB, kerr := ecdh.X25519().NewPublicKey(ephB)
 	if kerr != nil {
-		return &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "PEER_ADMITTED_DENIED: eph_b is not an X25519 key"}
+		return zero, &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "PEER_ADMITTED_DENIED: eph_b is not an X25519 key"}
 	}
 	shared, serr := ephKey.ECDH(pubB)
 	if serr != nil {
-		return &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "PEER_ADMITTED_DENIED: ecdh: " + serr.Error()}
+		return zero, &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "PEER_ADMITTED_DENIED: ecdh: " + serr.Error()}
 	}
 	salt := append(append(append([]byte{}, tk...), nonceA...), nonceB...)
 	keys, kerr := session.DeriveL1Keys(session.DefaultKDF(), shared, salt, t)
 	if kerr != nil {
-		return &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "PEER_ADMITTED_DENIED: " + kerr.Error()}
+		return zero, &L1Refusal{Code: "PEER_ADMITTED_DENIED", Reason: "PEER_ADMITTED_DENIED: " + kerr.Error()}
 	}
 
-	// Report the outcome to whoever owns the peer record, so the pin and the
-	// state land on a surface an operator can read (§5.3).
+	// Report the outcome to the caller, which owns the peer record: the pin and
+	// the state land on a surface an operator can read (§5.3). This function
+	// holds no Relay, so it cannot write them itself — the relay's wrapper and
+	// the server's forwarder each record on the surface they own.
+	log.Printf("[l1] uplink SEALED to %s (kdf=%s, T=%s, peer_fp=%s)",
+		toID, keys.KDFName(), t.Hex()[:16], presentedFP)
+	return L1Sealed{PeerFP: presentedFP, Transcript: t.Hex()}, nil
+}
+
+// runL1DialerHandshake is the relay's own uplink dial: RunL1DialerHandshake on
+// this relay's config, then the relay's status surfaces (its uplink fields and
+// the L1SealedFunc hook the peer manager records the pin through).
+func (r *Relay) runL1DialerHandshake(conn *websocket.Conn) error {
+	sealed, err := RunL1DialerHandshake(conn, L1DialerConfig{
+		Identity: r.cfg.L1Identity,
+		FromID:   r.cfg.L1FromID,
+		ToID:     r.cfg.L1ToID,
+		ToPin:    r.cfg.L1ToPin,
+		Token:    r.Token(),
+	})
+	if err != nil {
+		return err
+	}
+
 	r.statusMu.Lock()
 	r.uplink.secState = l1SealedValue
-	r.uplink.secPeerFP = presentedFP
-	r.uplink.secTranscript = t.Hex()
+	r.uplink.secPeerFP = sealed.PeerFP
+	r.uplink.secTranscript = sealed.Transcript
 	r.statusMu.Unlock()
 
 	if fn := r.cfg.L1SealedFunc; fn != nil {
-		fn(presentedFP, t.Hex())
+		fn(sealed.PeerFP, sealed.Transcript)
 	}
-	log.Printf("[l1] uplink SEALED to %s (kdf=%s, T=%s, peer_fp=%s, transport=%s)",
-		toID, keys.KDFName(), t.Hex()[:16], presentedFP, upstreamURLForLog(r))
+	log.Printf("[l1] uplink SEALED to %s via %s (peer_fp=%s)", strings.TrimSpace(r.cfg.L1ToID), upstreamURLForLog(r), sealed.PeerFP)
 	return nil
 }
 
@@ -330,8 +384,17 @@ func readL1Control(conn *websocket.Conn, v interface{}) error {
 // EMPTY under allow-plaintext, which is what keeps the default's wire
 // byte-identical to v1.20.5.
 func (r *Relay) l1DialHeaders() http.Header {
+	return L1DialHeaders(r.UplinkSecRequires())
+}
+
+// L1DialHeaders is §5.1 step 0 for ANY dialer. Empty under allow-plaintext —
+// nothing added to the upgrade — so a caller that skips the handshake also
+// sends no marker, and the two halves cannot disagree about what "plaintext"
+// means on the wire. The server's uplink forwarder (P31-40) uses this rather
+// than spelling the header itself.
+func L1DialHeaders(require bool) http.Header {
 	h := http.Header{}
-	if r.UplinkSecRequires() {
+	if require {
 		h.Set(SecHeader, fmt.Sprintf("%d", session.L1Version))
 	}
 	return h
@@ -341,7 +404,13 @@ func (r *Relay) l1DialHeaders() http.Header {
 // listener that makes its decision in a mux/middleware (before the header is
 // read) can still see the marker; the header and the query carry one value.
 func (r *Relay) l1MarkURL(raw string) string {
-	if !r.UplinkSecRequires() {
+	return L1MarkURL(raw, r.UplinkSecRequires())
+}
+
+// L1MarkURL is the query half of step 0 for any dialer, with the same rule as
+// L1DialHeaders: unchanged under allow-plaintext.
+func L1MarkURL(raw string, require bool) string {
+	if !require {
 		return raw
 	}
 	sep := "?"
@@ -349,6 +418,17 @@ func (r *Relay) l1MarkURL(raw string) string {
 		sep = "&"
 	}
 	return raw + sep + SecQuery + "=" + fmt.Sprintf("%d", session.L1Version)
+}
+
+// L1CodeOf returns the named code an L1 dialer refusal carries, or "" when the
+// error is not one. Exported so the server's forwarder can fail closed with the
+// SAME name the relay reports instead of inventing a second spelling.
+func L1CodeOf(err error) string {
+	var ref *L1Refusal
+	if errors.As(err, &ref) {
+		return ref.Code
+	}
+	return ""
 }
 
 // upstreamURLForLog names the transport without a credential.

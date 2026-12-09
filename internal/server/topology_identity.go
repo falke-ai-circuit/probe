@@ -179,6 +179,11 @@ type TopologyEdge struct {
 	// address does. Emitted only on `type:"uplink"` edges; absent everywhere
 	// else, so no other edge changes shape.
 	Upstream string `json:"upstream,omitempty"`
+	// P31-40: what the link behind this edge ACTUALLY negotiated —
+	// "sealed" or "plaintext". Emitted only on `type:"uplink"` edges, and only
+	// when the reading has a value, so no other edge changes shape and an
+	// unnegotiated edge stays silent rather than claiming a posture.
+	SecState string `json:"sec_state,omitempty"`
 }
 
 // identityClaim is what one registration asserts about the machine it runs on.

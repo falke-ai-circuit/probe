@@ -30,6 +30,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/falke-ai-circuit/probe/internal/relay"
 )
 
 // forwardRegTimeout bounds the wait for the upstream's answer to a
@@ -135,6 +137,24 @@ type UplinkForwarder struct {
 	upstreamConnectedAt string
 	upstreamPeer        *peerIdentity
 	upstreamErr         string
+	// P31-40: the L1 dialing half's material and the posture it runs under.
+	// l1Material is a FUNCTION, for the reason origin and denyList are: the
+	// posture, this server's own id, the peer's id and the pin are all read at
+	// DIAL time, so a link built before boot resolved a name (or before an
+	// operator re-pinned) seals against the values in force when it dials, not
+	// the ones that existed when it was constructed. nil (or a config with no
+	// identity) means this link cannot seal; under `require` that is a named
+	// refusal, never a plaintext dial.
+	//
+	// upstreamSecState is what the last completed dial ACTUALLY negotiated, in
+	// the same closed vocabulary every peer surface uses: "sealed" or
+	// "plaintext". Like the peer and the connect time it is RETAINED across a
+	// drop — it is a last known fact, not a prediction from the posture.
+	l1Material            func() relay.L1DialerConfig
+	onSealed              func(peerFP, transcript string)
+	upstreamSecState      string
+	upstreamSecPeerFP     string
+	upstreamSecTranscript string
 }
 
 // NewUplinkForwarder builds a forwarder for an upstream URL. linkID is this
@@ -177,6 +197,66 @@ func (f *UplinkForwarder) SetOwnerListen(listen string) { f.ownerListen = listen
 
 // LinkID is this hop's identity as the upstream will record it.
 func (f *UplinkForwarder) LinkID() string { return f.linkID }
+
+// SetL1Material supplies the L1 dialing half's inputs (P31-40). It is a
+// function rather than a value so the posture, ids and pin are read when the
+// dial happens — see the field comment. A nil function (or a config with no
+// identity) means this link cannot seal; the dial then refuses by name under
+// `require` instead of proceeding plaintext.
+func (f *UplinkForwarder) SetL1Material(fn func() relay.L1DialerConfig) {
+	f.mu.Lock()
+	f.l1Material = fn
+	f.mu.Unlock()
+}
+
+// SetOnSealed registers the callback a completed sealed dial reports through —
+// the forwarder's counterpart of relay.Config.L1SealedFunc. The server uses it
+// to pin the peer's K1 at first sealed contact, so the forward link pins on the
+// same durable record the listener path writes.
+func (f *UplinkForwarder) SetOnSealed(fn func(peerFP, transcript string)) {
+	f.mu.Lock()
+	f.onSealed = fn
+	f.mu.Unlock()
+}
+
+// onSealedNow reads the registered callback, or nil.
+func (f *UplinkForwarder) onSealedNow() func(peerFP, transcript string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.onSealed
+}
+
+// l1ConfigNow reads the L1 material for a dial, or the zero value when none was
+// supplied.
+func (f *UplinkForwarder) l1ConfigNow() relay.L1DialerConfig {
+	f.mu.Lock()
+	fn := f.l1Material
+	f.mu.Unlock()
+	if fn == nil {
+		return relay.L1DialerConfig{}
+	}
+	return fn()
+}
+
+// sealPosture is whether THIS dial must seal: the material names an identity.
+// A `require` server with no K1 is not "plaintext allowed" — the handshake's
+// own first check refuses it by name, which is the fail-closed answer.
+func (f *UplinkForwarder) sealPosture(cfg relay.L1DialerConfig) bool {
+	return cfg.Identity != nil && len(cfg.Identity.Priv) > 0
+}
+
+// upstreamSecReading reports what the last completed dial negotiated, in the
+// closed "sealed"/"plaintext" vocabulary (P31-40). It is what a subscriber
+// reads to answer "is this uplink sealed" without inferring it from the
+// posture — the distinction P31-08 built SecState for.
+func (f *UplinkForwarder) upstreamSecReading() (state, peerFP, transcript string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.upstreamSecState == "" {
+		return peerSecStatePlaintext, "", ""
+	}
+	return f.upstreamSecState, f.upstreamSecPeerFP, f.upstreamSecTranscript
+}
 
 // selfUplinkReading reports this forwarder's own link for the server's network
 // view (P30-20). It is the only object that knows both facts the operator came
@@ -414,14 +494,69 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 		return nil
 	}
 
+	// P31-40 — the L1 dialing half. The material is read HERE, at dial time.
+	//
+	// ONE OBJECT, ONE DECISION, and it is read once: cfg decides everything
+	// below. Under the shipped posture this server hands back an EMPTY config
+	// (no identity — l1_config.go's early return is the byte-identical
+	// guarantee), so `seal` is false, no marker header is set, the URL is not
+	// marked, no hello is sent and the dial is byte-for-byte what it was
+	// before this unit. That is acceptance A2, and it is a property of the
+	// wire rather than of a branch being taken.
+	//
+	// Under `require` the marker rides the upgrade and the handshake runs
+	// BEFORE relay_register; the registration then travels on the link both
+	// ends authenticated. Every failure path refuses with the relay's own
+	// named code (PEER_SEC_REQUIRED / PEER_ADMITTED_DENIED) and closes — there
+	// is no arm that falls back to a plaintext registration, because an
+	// operator told "require" who gets a plaintext link has been lied to.
+	l1cfg := f.l1ConfigNow()
+	// K4 is THIS link's credential, and there is exactly one of it: the value
+	// the Bearer header below carries. The listener derives its token bind from
+	// the credential it ADMITTED the socket with, so a second copy in the
+	// material would be a way for the two ends to bind different secrets — the
+	// measured shape of the first run of these cells, where the hello carried an
+	// empty token_fp and the listener refused the transcript before it existed.
+	// One value, one source: the forwarder's own token, read here.
+	l1cfg.Token = f.token
+	seal := f.sealPosture(l1cfg)
+
 	headers := map[string][]string{}
 	if f.token != "" {
 		headers["Authorization"] = []string{"Bearer " + f.token}
 	}
+	dialURL := f.upstreamURL
+	if seal {
+		for k, vs := range relay.L1DialHeaders(true) {
+			headers[k] = vs
+		}
+		dialURL = relay.L1MarkURL(dialURL, true)
+	}
 	dialer := *websocket.DefaultDialer
-	c, _, err := dialer.Dial(f.upstreamURL, headers)
+	c, _, err := dialer.Dial(dialURL, headers)
 	if err != nil {
 		return fmt.Errorf("forward: dial upstream %s: %w", f.upstreamURL, err)
+	}
+
+	// The handshake runs on the upgraded socket, before any registration frame.
+	var sealed relay.L1Sealed
+	if seal {
+		sealed, err = relay.RunL1DialerHandshake(c, l1cfg)
+		if err != nil {
+			c.Close()
+			code := relay.L1CodeOf(err)
+			if code == "" {
+				code = RefusalPeerSecRequired
+			}
+			// The named code reaches the caller as a ForwardRefusalError so
+			// the reconnect schedule treats it as terminal (a peer that cannot
+			// answer the handshake will not answer it on the next dial) and
+			// the operator reads the same name the relay reports.
+			return &ForwardRefusalError{
+				Code:   code,
+				Reason: fmt.Sprintf("forward: sealed handshake with %s failed: %v", f.upstreamURL, err),
+			}
+		}
 	}
 
 	reg := map[string]interface{}{
@@ -460,9 +595,9 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 	// here, and that name is what its own topology will show on the other end.
 	var hello *peerIdentity
 	var ctrl struct {
-		Type   string `json:"type"`
-		Code   string `json:"code"`
-		Reason string `json:"reason"`
+		Type   string        `json:"type"`
+		Code   string        `json:"code"`
+		Reason string        `json:"reason"`
 		Peer   *peerIdentity `json:"peer"`
 	}
 	if err := json.Unmarshal(body, &ctrl); err != nil || chanID != 0 {
@@ -490,6 +625,19 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 	f.upstreamErr = ""
 	f.upstreamConnectedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	f.upstreamPeer = hello
+	// P31-40: what THIS dial negotiated, stated as the fact it is. The
+	// handshake branch either completed (sealed) or never ran (plaintext);
+	// this is the same closed vocabulary every peer surface reads, so the two
+	// ends of one link cannot report different postures.
+	if seal {
+		f.upstreamSecState = peerSecStateSealed
+		f.upstreamSecPeerFP = sealed.PeerFP
+		f.upstreamSecTranscript = sealed.Transcript
+	} else {
+		f.upstreamSecState = peerSecStatePlaintext
+		f.upstreamSecPeerFP = ""
+		f.upstreamSecTranscript = ""
+	}
 	onCtrl := f.onControl
 	f.mu.Unlock()
 	go f.dispatch()

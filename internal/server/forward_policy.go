@@ -600,6 +600,25 @@ func (s *Server) uplinkForward() *UplinkForwarder {
 		// resolved this server's name still declares the live value. One
 		// spelling of the concept, both directions.
 		nf.SetOriginSource(s.ownServerID)
+		// P31-40: and the L1 dialing half. Without it this link spoke
+		// plaintext even on a server running --uplink-sec=require, because the
+		// flag was enforced only by the LISTENER arm — a `require` server that
+		// dialled OUT was unenforced on its own outbound leg. The material is
+		// a function so the posture, ids and pin are read when the dial
+		// happens, not when this link object was built.
+		//
+		// Under the shipped default l1ForwardMaterial returns an EMPTY config
+		// before touching any store, and connect() then dials byte-for-byte as
+		// it did before this unit (A2).
+		nf.SetL1Material(s.l1ForwardMaterial)
+		// And the pin the completed handshake establishes, on the same durable
+		// record the listener path writes: first sealed contact pins, exactly
+		// as it does for the peer backend's relay dial.
+		nf.SetOnSealed(func(peerFP, _ string) {
+			if peerID, _ := s.forwardPeerIdentity(); peerID != "" {
+				s.pinPeerIdentity(peerID, peerFP)
+			}
+		})
 		s.forwarder = nf
 	}
 	return s.forwarder

@@ -257,6 +257,7 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 			StateReason: u.StateReason,
 			ConnectedAt: u.ConnectedAt,
 			Peer:        u.Peer,
+			SecState:    u.SecState,
 		})
 	}
 
