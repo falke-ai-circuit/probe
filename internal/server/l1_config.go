@@ -113,7 +113,13 @@ func (s *Server) l1ForwardMaterial() relay.L1DialerConfig {
 	}
 	ident, err := s.serverK1Identity()
 	if err != nil {
-		log.Printf("[l1] forward uplink: cannot resolve this server's K1 identity: %v — the sealed dial will be refused by name", err)
+		// P31-140F: the wording states the consequence that actually happens.
+		// Before the fix the promise in this line was false — the forwarder
+		// gated its handshake on the identity, so "refused by name" was a dial
+		// that went out plaintext. The gate is the POSTURE now, this cfg's nil
+		// identity reaches the handshake, and the handshake's first check is
+		// the named refusal. Same sentence, now true.
+		log.Printf("[l1] forward uplink: cannot resolve this server's K1 identity: %v — refusing the dial with PEER_SEC_REQUIRED rather than registering plaintext", err)
 		return out
 	}
 	out.Identity = &ident

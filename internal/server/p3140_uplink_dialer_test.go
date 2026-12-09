@@ -563,3 +563,246 @@ func TestP3140_TwoServersSealedUplinkRoundTrip(t *testing.T) {
 	t.Logf("A5: A edge sec_state=%v state=%v upstream=%v; B peer sec_state=%s fp=%s",
 		edge["sec_state"], edge["state"], edge["upstream"], bRec.SecState, bRec.IdentityFP[:16])
 }
+
+// p3140CorruptK1 writes a 5-byte server_identity.key into the store directory.
+// This is the degraded state P31-140F is about: a short/truncated key file. The
+// store refuses it rather than minting over it (session.readSeed), so the server
+// has NO identity to seal with while its posture says it must seal.
+func p3140CorruptK1(t *testing.T, dir string) {
+	t.Helper()
+	path := filepath.Join(dir, session.ServerIdentityFileName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	if err := os.WriteFile(path, []byte("short"), 0o600); err != nil {
+		t.Fatalf("write corrupt %s: %v", path, err)
+	}
+}
+
+// frameCount reads the captured frame count without waiting.
+func (w *p3140Wire) frameCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.Frames)
+}
+
+// ---------------------------------------------------------------------------
+// B1 — the gate must be the POSTURE, not the material
+// ---------------------------------------------------------------------------
+
+// TestP3140_RequireCorruptK1RefusesByName — `--uplink-sec=require` with a
+// corrupt (5-byte) server_identity.key and an allow-plaintext peer must REFUSE
+// with the typed PEER_SEC_REQUIRED code, send ZERO relay_register frames, keep
+// the link down, and admit nothing on the peer.
+//
+// This is the cell that kills the fail-open. The defect measured at e15c277:
+// sealPosture() asked "did an identity load?" — the one state `require` exists
+// to refuse is exactly the state where no identity loads, so seal went false,
+// the handshake never ran, and connect() wrote relay_register on a plaintext
+// socket while the log claimed the dial "will be refused by name". Here the
+// same bytes must produce a named refusal and an empty wire.
+func TestP3140_RequireCorruptK1RefusesByName(t *testing.T) {
+	// Half 1 — a real allow-plaintext server as the peer: it must admit nothing.
+	b := p3140Boot(t, t.TempDir(), "srv-p3140-b1", UplinkSecAllowPlaintext)
+
+	aDir := t.TempDir()
+	p3140WritePeers(t, aDir, map[string]string{"srv-p3140-b1": b.url})
+	p3140CorruptK1(t, aDir)
+
+	a := p3140Boot(t, aDir, "srv-p3140-a1c", UplinkSecRequire)
+	f := p3140Dialer(t, a, b.url, "srv-p3140-a1c")
+
+	err := f.connect(p3140Chain(t, f))
+	if err == nil {
+		t.Fatal("connect returned nil with a corrupt K1 under --uplink-sec=require — the dial went out unsealed")
+	}
+	code, ok := isForwardRefusal(err)
+	if !ok {
+		t.Fatalf("failure is not a typed refusal: %v", err)
+	}
+	if code != RefusalPeerSecRequired {
+		t.Fatalf("refusal code = %q, want %q — the handshake's own first check is the named refusal", code, RefusalPeerSecRequired)
+	}
+	if up, _, _, _, _ := f.selfUplinkReading(); up {
+		t.Fatal("the forwarder reports its link UP after a corrupt-K1 refusal")
+	}
+
+	// Half 1's second assertion: B admitted nothing. A plaintext admission here
+	// is the exact measurement the gate took (peer srv-p3141-a, admission
+	// "admitted", sec_state "plaintext") and it must be impossible now.
+	st := b.srv.inventory()
+	st.load()
+	st.mu.Lock()
+	rec := st.doc.Peers["srv-p3140-a1c"]
+	var admission, secState string
+	if rec != nil {
+		admission, secState = rec.Admission, rec.SecState
+	}
+	st.mu.Unlock()
+	if rec != nil && admission == peerAdmissionAdmitted {
+		t.Fatalf("B ADMITTED the corrupt-K1 dialer: admission=%q sec_state=%q — a require server registered plaintext", admission, secState)
+	}
+
+	// Half 2 — a recording wire as the peer: the frame-level claim. Zero frames
+	// means no hello, no registration, nothing at all was written after the
+	// upgrade; the marker on the upgrade itself is still present, because the
+	// posture was never in doubt.
+	wire := p3140NewWire(t)
+	wDir := t.TempDir()
+	p3140WritePeers(t, wDir, map[string]string{"peer-cap": wire.url()})
+	p3140CorruptK1(t, wDir)
+	aw := p3140Boot(t, wDir, "srv-p3140-a1w", UplinkSecRequire)
+	fw := p3140Dialer(t, aw, wire.url(), "srv-p3140-a1w")
+
+	if err := fw.connect(p3140Chain(t, fw)); err == nil {
+		t.Fatal("connect returned nil against the recording wire with a corrupt K1")
+	} else if code, _ := isForwardRefusal(err); code != RefusalPeerSecRequired {
+		t.Fatalf("wire-half refusal code = %q, want %q", code, RefusalPeerSecRequired)
+	}
+
+	// Let any late write land, then assert the wire stayed empty.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && wire.frameCount() == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := wire.frameCount(); n != 0 {
+		wire.mu.Lock()
+		first := ""
+		if n > 0 {
+			first = p3140ControlType(t, wire.Frames[0])
+		}
+		total := len(wire.Frames)
+		wire.mu.Unlock()
+		t.Fatalf("the corrupt-K1 dial wrote %d frame(s) (first=%q of %d) — a require server must write NOTHING it cannot seal", n, first, total)
+	}
+	wire.mu.Lock()
+	marker := wire.Header.Get(relay.SecHeader)
+	wire.mu.Unlock()
+	if marker == "" {
+		t.Fatal("the upgrade carried no marker — the posture was read as plaintext, which is the defect this cell exists for")
+	}
+	t.Logf("B1: code=%s frames=%d marker=%s B_admission=%q B_sec_state=%q", code, wire.frameCount(), marker, admission, secState)
+}
+
+// TestP3140_RequireNoMatchingPeerRefuses — the gate's untested cell: a require
+// server whose forward target matches NO peer record has no to_id to name, and
+// the handshake refuses it by name rather than dialling with an empty to_id.
+// Zero frames on the wire, link down.
+func TestP3140_RequireNoMatchingPeerRefuses(t *testing.T) {
+	wire := p3140NewWire(t)
+	dir := t.TempDir()
+	// A peer record exists, but for a DIFFERENT upstream than the one dialled.
+	p3140WritePeers(t, dir, map[string]string{"peer-elsewhere": "ws://127.0.0.1:1/ws"})
+
+	a := p3140Boot(t, dir, "srv-p3140-a6", UplinkSecRequire)
+	if id, _ := a.srv.forwardPeerIdentity(); id != "" {
+		t.Fatalf("forwardPeerIdentity resolved %q for an address no record names — the fixture is wrong", id)
+	}
+	f := p3140Dialer(t, a, wire.url(), "srv-p3140-a6")
+
+	err := f.connect(p3140Chain(t, f))
+	if err == nil {
+		t.Fatal("connect returned nil with no matching peer record under `require` — an unnamed to_id reached the wire")
+	}
+	code, ok := isForwardRefusal(err)
+	if !ok {
+		t.Fatalf("failure is not a typed refusal: %v", err)
+	}
+	if code != RefusalPeerSecRequired {
+		t.Fatalf("refusal code = %q, want %q", code, RefusalPeerSecRequired)
+	}
+	if up, _, _, _, _ := f.selfUplinkReading(); up {
+		t.Fatal("the forwarder reports its link UP after a no-matching-peer refusal")
+	}
+	// The refusal is a to_id refusal: it happens BEFORE the hello, so the wire
+	// sees the upgrade and nothing else.
+	time.Sleep(300 * time.Millisecond)
+	if n := wire.frameCount(); n != 0 {
+		t.Fatalf("the no-matching-peer dial wrote %d frame(s) — the refusal must precede the hello", n)
+	}
+	t.Logf("B1b: code=%s frames=%d up=false", code, wire.frameCount())
+}
+
+// ---------------------------------------------------------------------------
+// B2 — the dialer-side pin must actually be written
+// ---------------------------------------------------------------------------
+
+// TestP3140_DialerSidePinAfterSealedDial — both ends `require`, the dial
+// completes sealed, and A's DURABLE peer record for B must carry the
+// fingerprint the handshake negotiated, readable back through peerIdentityPin.
+//
+// The defect measured at e15c277: SetOnSealed was registered and never invoked
+// (onSealedNow had zero callers, f.onSealed was never dereferenced), so A
+// negotiated B's fingerprint and threw it away — ToPin stayed empty forever and
+// the outbound leg was permanently trust-on-first-use. This cell asserts the
+// pin on the RECORD, not on the callback: a callback that fires into nothing
+// still passes a counter.
+func TestP3140_DialerSidePinAfterSealedDial(t *testing.T) {
+	const bID = "srv-p3140-b7"
+	b := p3140Boot(t, t.TempDir(), bID, UplinkSecRequire)
+	aDir := t.TempDir()
+	p3140WritePeers(t, aDir, map[string]string{bID: b.url})
+
+	a := p3140Boot(t, aDir, "srv-p3140-a7", UplinkSecRequire)
+	f := p3140Dialer(t, a, b.url, "srv-p3140-a7")
+
+	// Before the dial: no pin for B exists on A.
+	if pin, ok := a.srv.peerIdentityPin(bID); ok {
+		t.Fatalf("A already held pin %q for %s before any sealed contact — the fixture is wrong", pin, bID)
+	}
+
+	if err := f.connect(p3140Chain(t, f)); err != nil {
+		t.Fatalf("sealed dial failed: %v", err)
+	}
+	state, sealedFP, _ := f.upstreamSecReading()
+	if state != peerSecStateSealed || sealedFP == "" {
+		t.Fatalf("dial did not complete sealed: state=%q fp=%q", state, sealedFP)
+	}
+
+	// The durable record: observed peer row carries it...
+	deadline := time.Now().Add(5 * time.Second)
+	var got string
+	for time.Now().Before(deadline) {
+		st := a.srv.inventory()
+		st.load()
+		st.mu.Lock()
+		if rec := st.doc.Peers[bID]; rec != nil {
+			got = rec.IdentityFP
+		}
+		st.mu.Unlock()
+		if got != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got == "" {
+		t.Fatalf("A's peer record for %s carries no identity_fp after a sealed dial (negotiated %q) — the pin callback was never invoked", bID, sealedFP)
+	}
+	if got != sealedFP {
+		t.Fatalf("A pinned %q but negotiated %q", got, sealedFP)
+	}
+
+	// ...and the accessor the next dial reads answers with it.
+	pin, ok := a.srv.peerIdentityPin(bID)
+	if !ok || pin != sealedFP {
+		t.Fatalf("peerIdentityPin(%s) = (%q,%v), want (%q,true) — the next dial would still be trust-on-first-use", bID, pin, ok, sealedFP)
+	}
+
+	// ...and it is on DISK, not only in the in-memory doc: an operator reading
+	// servers.json must see the fingerprint. The write is a forced write, but
+	// the check is bounded rather than assumed.
+	raw := filepath.Join(aDir, "servers.json")
+	fpOnDisk := false
+	diskDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(diskDeadline) {
+		if bts, err := os.ReadFile(raw); err == nil && strings.Contains(string(bts), sealedFP) {
+			fpOnDisk = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !fpOnDisk {
+		t.Fatalf("servers.json at %s never carried the negotiated fp %q — the pin is not durable", raw, sealedFP)
+	}
+	t.Logf("B2: sealed fp=%s; A record identity_fp=%s; peerIdentityPin ok=%v; on disk=true", sealedFP, got, ok)
+}

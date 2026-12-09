@@ -151,7 +151,16 @@ type UplinkForwarder struct {
 	// "plaintext". Like the peer and the connect time it is RETAINED across a
 	// drop — it is a last known fact, not a prediction from the posture.
 	l1Material            func() relay.L1DialerConfig
-	onSealed              func(peerFP, transcript string)
+	// l1Posture answers "does THIS server demand a sealed uplink?" — the
+	// POSTURE, which is a different fact from whether the material loaded.
+	// P31-140F: the dial used to be gated on the material (an identity
+	// happening to be present), so a `require` server whose K1 could not be
+	// read dialled `require`-less and registered in plaintext. The gate is
+	// this function now, so the nil-identity case reaches the handshake's own
+	// first check and is refused by name. nil means "no posture declared" —
+	// the pre-P31-40 shape, which seals nothing.
+	l1Posture func() bool
+	onSealed  func(peerFP, transcript string)
 	upstreamSecState      string
 	upstreamSecPeerFP     string
 	upstreamSecTranscript string
@@ -209,6 +218,19 @@ func (f *UplinkForwarder) SetL1Material(fn func() relay.L1DialerConfig) {
 	f.mu.Unlock()
 }
 
+// SetL1Posture supplies the POSTURE this dial runs under — "this server
+// demands a sealed uplink" — read at dial time for the same reason the
+// material is. It is deliberately a SEPARATE input from SetL1Material:
+// P31-140F measured that gating the handshake on the material made a `require`
+// server fail OPEN, because the one state it must refuse (no readable K1) is
+// exactly the state in which the material has no identity. The posture is the
+// question; the material is only what answers it.
+func (f *UplinkForwarder) SetL1Posture(fn func() bool) {
+	f.mu.Lock()
+	f.l1Posture = fn
+	f.mu.Unlock()
+}
+
 // SetOnSealed registers the callback a completed sealed dial reports through —
 // the forwarder's counterpart of relay.Config.L1SealedFunc. The server uses it
 // to pin the peer's K1 at first sealed contact, so the forward link pins on the
@@ -217,13 +239,6 @@ func (f *UplinkForwarder) SetOnSealed(fn func(peerFP, transcript string)) {
 	f.mu.Lock()
 	f.onSealed = fn
 	f.mu.Unlock()
-}
-
-// onSealedNow reads the registered callback, or nil.
-func (f *UplinkForwarder) onSealedNow() func(peerFP, transcript string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.onSealed
 }
 
 // l1ConfigNow reads the L1 material for a dial, or the zero value when none was
@@ -238,11 +253,26 @@ func (f *UplinkForwarder) l1ConfigNow() relay.L1DialerConfig {
 	return fn()
 }
 
-// sealPosture is whether THIS dial must seal: the material names an identity.
-// A `require` server with no K1 is not "plaintext allowed" — the handshake's
-// own first check refuses it by name, which is the fail-closed answer.
-func (f *UplinkForwarder) sealPosture(cfg relay.L1DialerConfig) bool {
-	return cfg.Identity != nil && len(cfg.Identity.Priv) > 0
+// sealPosture is whether THIS dial must seal — the SERVER'S POSTURE, not the
+// material that answers it. P31-140F: this used to read `cfg.Identity != nil`,
+// which made the one state `require` exists to refuse (this server cannot load
+// its K1) the state that disabled the handshake entirely: seal=false, no
+// marker, and a plaintext relay_register. The handshake's own first check
+// (relay/l1.go:140, nil identity -> PEER_SEC_REQUIRED) was unreachable by
+// construction because it was gated on the very field that was nil.
+//
+// The gate is the posture now, so a `require` server with no readable K1 takes
+// the handshake path and is refused by that check — by name, and terminal. The
+// peer-backend dialer (relay/relay.go:424) has always worked this way; this is
+// the same rule, not a third one.
+//
+// A forwarder with no posture function (a test literal) seals nothing: nil is
+// the pre-P31-40 shape, and the shipped default stays byte-identical.
+func (f *UplinkForwarder) sealPosture() bool {
+	f.mu.Lock()
+	fn := f.l1Posture
+	f.mu.Unlock()
+	return fn != nil && fn()
 }
 
 // upstreamSecReading reports what the last completed dial negotiated, in the
@@ -496,13 +526,14 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 
 	// P31-40 — the L1 dialing half. The material is read HERE, at dial time.
 	//
-	// ONE OBJECT, ONE DECISION, and it is read once: cfg decides everything
-	// below. Under the shipped posture this server hands back an EMPTY config
-	// (no identity — l1_config.go's early return is the byte-identical
-	// guarantee), so `seal` is false, no marker header is set, the URL is not
-	// marked, no hello is sent and the dial is byte-for-byte what it was
-	// before this unit. That is acceptance A2, and it is a property of the
-	// wire rather than of a branch being taken.
+	// ONE OBJECT, ONE DECISION, and it is read once: cfg decides the MATERIAL
+	// below, the POSTURE decides whether a handshake runs at all. Under the
+	// shipped posture this server hands back an EMPTY config (no identity —
+	// l1_config.go's early return is the byte-identical guarantee) AND a false
+	// posture, so no marker header is set, the URL is not marked, no hello is
+	// sent and the dial is byte-for-byte what it was before this unit. That is
+	// acceptance A2, and it is a property of the wire rather than of a branch
+	// being taken.
 	//
 	// Under `require` the marker rides the upgrade and the handshake runs
 	// BEFORE relay_register; the registration then travels on the link both
@@ -510,6 +541,13 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 	// named code (PEER_SEC_REQUIRED / PEER_ADMITTED_DENIED) and closes — there
 	// is no arm that falls back to a plaintext registration, because an
 	// operator told "require" who gets a plaintext link has been lied to.
+	//
+	// P31-140F: the two facts are read SEPARATELY and on purpose. Gating on
+	// the material made the fail-closed state fail OPEN — an unreadable K1
+	// produced an identity-less cfg, `seal` went false, and the dial registered
+	// in plaintext on a server told `require`. The posture is the gate; the
+	// material only decides what the handshake has to work with, and a nil
+	// identity there is the handshake's own first refusal.
 	l1cfg := f.l1ConfigNow()
 	// K4 is THIS link's credential, and there is exactly one of it: the value
 	// the Bearer header below carries. The listener derives its token bind from
@@ -519,7 +557,7 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 	// empty token_fp and the listener refused the transcript before it existed.
 	// One value, one source: the forwarder's own token, read here.
 	l1cfg.Token = f.token
-	seal := f.sealPosture(l1cfg)
+	seal := f.sealPosture()
 
 	headers := map[string][]string{}
 	if f.token != "" {
@@ -639,7 +677,22 @@ func (f *UplinkForwarder) connect(chain Chain) error {
 		f.upstreamSecTranscript = ""
 	}
 	onCtrl := f.onControl
+	onSealed := f.onSealed
 	f.mu.Unlock()
+	// P31-140F — INVOKE THE PIN CALLBACK. It was registered and never called:
+	// SetOnSealed stored a function that nothing read back, so "pin at first
+	// sealed contact" held on the listener leg and was silently absent on this
+	// one — the outbound direction stayed trust-on-first-use forever, and an
+	// operator reading servers.json saw no fingerprint for the upstream.
+	//
+	// Called AFTER the lock is released and only on a completed sealed dial,
+	// because the callback writes the durable peer record (inventory locks) and
+	// must never see a half-stated posture. sealed.PeerFP is the fingerprint
+	// this end negotiated; the record it lands in is the same one the listener
+	// path writes, so the two directions pin identically.
+	if seal && onSealed != nil {
+		onSealed(sealed.PeerFP, sealed.Transcript)
+	}
 	go f.dispatch()
 	// P31-11: this link is up, so the deny list converges now — the same
 	// full-state sync the downstream path sends at registration. Dials AFTER

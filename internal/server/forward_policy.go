@@ -611,6 +611,15 @@ func (s *Server) uplinkForward() *UplinkForwarder {
 		// before touching any store, and connect() then dials byte-for-byte as
 		// it did before this unit (A2).
 		nf.SetL1Material(s.l1ForwardMaterial)
+		// P31-140F: and the POSTURE the material answers. These are two
+		// setters because they are two facts: the material says what this dial
+		// can seal WITH, the posture says whether it must seal AT ALL. Gating
+		// on the former made the fail-open case (no readable K1 under
+		// `require`) indistinguishable from the shipped default, so the dial
+		// registered plaintext on a server that had asked for sealing. The
+		// posture is read here as a function for the same reason the material
+		// is: it is the live flag, evaluated when the dial happens.
+		nf.SetL1Posture(s.uplinkSecRequires)
 		// And the pin the completed handshake establishes, on the same durable
 		// record the listener path writes: first sealed contact pins, exactly
 		// as it does for the peer backend's relay dial.
