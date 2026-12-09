@@ -536,8 +536,11 @@ func (s *Server) closeSessionsFor(agentID string) int {
 			// P31-29's "terminated server-side only / orphaned at the client"
 			// finding, and its measured `POST-REVOKE agent socket: i/o timeout`.
 			// The named code is the same one a reconnect would get.
-			forAgent, arm := s.agentRefusalBytesForVC(session, vc, revokeRefusal(vc.agentID, agentID))
-			if arm != refusalArmNone {
+			forAgent, arm, aerr := s.agentRefusalBytesForVC(session, vc, revokeRefusal(vc.agentID, agentID))
+			if aerr != nil {
+				log.Printf("[server] revoke: refusal for %s could not be authored (%s): %v", vc.agentID, arm, aerr)
+			}
+			if arm.sealed() {
 				log.Printf("[server] revoke: refusal for %s sealed under the %s key", vc.agentID, arm)
 			}
 			s.notifyRelayChannelRefused(session, vc.channelID, revokeRefusal(vc.agentID, agentID), forAgent)

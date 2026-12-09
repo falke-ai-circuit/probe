@@ -254,7 +254,10 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		plaintextHelloRefusals.refused(helloRefusalClass, r.RemoteAddr)
 		// P28-11 (O2): nil — pre-registration, so no agent id is parsed yet,
 		// this socket is not in s.conns, and no delivery goroutine holds it.
-		s.writeForwardRefusal(conn, nil, "E2E_KEY_REQUIRED", fmt.Errorf("server requires end-to-end encryption; agent sent a plaintext hello (E2E_KEY_REQUIRED)"), false)
+		// P31-128: the peer is unreadPeer — it has proved nothing and names no
+		// record, so the writer's table lands it on R2 → plaintext carrying the
+		// true code. Classification is by the TABLE, not by the old `false`.
+		s.writeForwardRefusal(conn, nil, unreadPeer{}, "E2E_KEY_REQUIRED", fmt.Errorf("server requires end-to-end encryption; agent sent a plaintext hello (E2E_KEY_REQUIRED)"))
 		conn.Close()
 		return
 	}
@@ -410,7 +413,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// name="relay/x/offender" registered here while "offender" was denied.
 	if reason, bad := relayShapeRefusal(info.Name); bad {
 		log.Printf("[server] direct agent %s REFUSED at arrival: %s (%s)", agentID, RefusalAgentNameShape, reason)
-		s.writeForwardRefusal(conn, nil, RefusalAgentNameShape, fmt.Errorf("%s: %s", RefusalAgentNameShape, reason), true)
+		s.writeForwardRefusal(conn, nil, directPeerFor(agentID, conn), RefusalAgentNameShape, fmt.Errorf("%s: %s", RefusalAgentNameShape, reason))
 		conn.Close()
 		return
 	}
@@ -441,7 +444,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if info.Name == "" && s.revocationsInForce() {
 		reason := "direct client declared no name — the server-minted a0-<hostname> id cannot be on the deny list; set a name on this client"
 		log.Printf("[server] direct agent %s REFUSED at arrival: %s (nameless, deny list in force)", agentID, RefusalAgentNameShape)
-		s.writeForwardRefusal(conn, nil, RefusalAgentNameShape, fmt.Errorf("%s: %s", RefusalAgentNameShape, reason), true)
+		s.writeForwardRefusal(conn, nil, directPeerFor(agentID, conn), RefusalAgentNameShape, fmt.Errorf("%s: %s", RefusalAgentNameShape, reason))
 		conn.Close()
 		return
 	}
@@ -500,7 +503,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if ferr := s.payloadSealFloorRefusal(agentID, conn); ferr != nil {
 		log.Printf("[agent-sec] payload seal REFUSED: %s under posture %s — %v",
 			agentID, s.PayloadSealPosture(), ferr)
-		s.writeForwardRefusal(conn, nil, RefusalAgentSecPinMismatch, ferr, true)
+		s.writeForwardRefusal(conn, nil, directPeerFor(agentID, conn), RefusalAgentSecPinMismatch, ferr)
 		conn.Close()
 		return
 	}
@@ -564,7 +567,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		// refusal goes out under writeMu too. Nobody holds it at this point:
 		// the arrival path arms before forwardArrival and never locks around
 		// the call (P28-11 O2).
-		s.writeForwardRefusal(conn, writeMu, code, ferr, true)
+		s.writeForwardRefusal(conn, writeMu, directPeerFor(agentID, conn), code, ferr)
 		conn.Close()
 		return
 	}

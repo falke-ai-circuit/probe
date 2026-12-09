@@ -711,12 +711,10 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 			// this id keeps its keys. The gate is the COMPOSED ID and not
 			// agentID == "": a registered channel owns its record under the same
 			// composed id and orphans it exactly the same way here.
-			if filed := vc.composedID(); filed != "" {
-				if s.dropL3SessionOwnedBy(filed, vc) {
-					s.dropSealedSession(filed)
-					log.Printf("[server] relay %s channel %d: plaintext frame refused — dropped the composed record %q it can no longer admit", session.relayID, chanID, filed)
-				}
-			}
+			// P31-128 §3 (U2): the record is dropped INSIDE refuseRelayChannel,
+			// AFTER the refusal is authored. This block used to run first, which
+			// is why the refusal for a sealed channel could not be sealed under
+			// the record it was answering — the keys were already gone.
 			s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 				Code:    "E2E_KEY_REQUIRED",
 				AgentID: blindChannelPrincipal(session.relayID, chanID),
@@ -925,11 +923,8 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					// the record survives to serve the admission when the
 					// answer is clean.
 					if s.denyDecision(composed, name) {
-						if filed := vc.composedID(); filed != "" {
-							if s.dropL3SessionOwnedBy(filed, vc) {
-								s.dropSealedSession(filed)
-							}
-						}
+						// P31-128 §3 (U2): drop happens in refuseRelayChannel,
+						// after authoring — see the note there.
 						s.refuseRelayChannel(session, chanID, revokeRefusal(composed, name))
 						log.Printf("[server] relayed agent %s REFUSED: revoked at admission (link %s channel %d, matched bare name %q)",
 							composed, session.relayID, chanID, name)
@@ -951,11 +946,8 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					// the record would answer RELAY_CHANNEL_ALREADY_SEALED on
 					// every later handshake for this name, for the process
 					// life.
-					if filed := vc.composedID(); filed != "" {
-						if s.dropL3SessionOwnedBy(filed, vc) {
-							s.dropSealedSession(filed)
-						}
-					}
+					// P31-128 §3 (U2): the record is dropped inside
+					// refuseRelayChannel, after the refusal is authored.
 					s.refuseRelayChannel(session, chanID, blindAdmissionRefusal(session.relayID, chanID))
 					log.Printf("[server] relayed channel relay/%s/ch%d REFUSED: %s (sealed, no readable name, and a deny list is in force — an un-nameable arrival cannot be cleared)",
 						session.relayID, chanID, RefusalAgentRevoked)
@@ -1086,12 +1078,8 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					// RELAY_CHANNEL_ALREADY_SEALED for the life of the process.
 					// Fourteen bytes the relay can mint, no key, no forgery.
 					// Measured at f1391d4 by TestP3182_NotEnvelopeDropsRecord.
-					if filed := vc.composedID(); filed != "" {
-						if s.dropL3SessionOwnedBy(filed, vc) {
-							s.dropSealedSession(filed)
-							log.Printf("[server] relay %s channel %d: non-envelope frame refused — dropped the composed record %q it can never admit", session.relayID, chanID, filed)
-						}
-					}
+					// P31-128 §3 (U2): the record is dropped inside
+					// refuseRelayChannel, after the refusal is authored.
 					s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 						Code:    "E2E_KEY_REQUIRED",
 						AgentID: principal,
@@ -1116,6 +1104,8 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 					_ = vc.WriteMessage(websocket.TextMessage, p)
 				}, payloadRaw)
 				if ferr != nil {
+					// P31-128 §3 (U2): authoring happens inside
+					// refuseRelayChannel, before it drops the record.
 					s.refuseRelayChannel(session, chanID, ferr)
 					log.Printf("[server] relayed channel %s refused: %v", principal, ferr)
 					continue
@@ -1257,11 +1247,8 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 						// cell can turn it RED — a control for it would be the
 						// fifth no-failure-mode control in this chain. Every door
 						// this unit closes has a cell that fails without its fix.
-						if filed := vc.composedID(); filed != "" {
-							if s.dropL3SessionOwnedBy(filed, vc) {
-								s.dropSealedSession(filed)
-							}
-						}
+						// P31-128 §3 (U2): the record is dropped inside
+						// refuseRelayChannel, after the refusal is authored.
 						reason := "relayed client declared no name — a server-minted id cannot be on the deny list; set a name on this client"
 						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 							Code:    RefusalAgentNameShape,
@@ -1283,11 +1270,8 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 						// RELAY_CHANNEL_ALREADY_SEALED for the process life.
 						// Same idiom as the binding arm; same ownership token,
 						// because it is the only over-drop guard here.
-						if filed := vc.composedID(); filed != "" {
-							if s.dropL3SessionOwnedBy(filed, vc) {
-								s.dropSealedSession(filed)
-							}
-						}
+						// P31-128 §3 (U2): the record is dropped inside
+						// refuseRelayChannel, after the refusal is authored.
 						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 							Code:    RefusalAgentNameShape,
 							AgentID: fmt.Sprintf("relay/%s/ch%d", session.relayID, chanID),
@@ -1335,10 +1319,9 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 						// implies a non-empty composed id. Composing it again
 						// here was the duplicate-question class this unit exists
 						// to end, reintroduced in miniature.
+						// P31-128 §3 (U2): the record is dropped inside
+						// refuseRelayChannel, after the refusal is authored.
 						filed := vc.composedID()
-						if s.dropL3SessionOwnedBy(filed, vc) {
-							s.dropSealedSession(filed)
-						}
 						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 							Code:    RefusalAgentSecPinMismatch,
 							AgentID: filed,
@@ -1387,9 +1370,8 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 						// off, assertion retained) left record(X)=true and the
 						// lockout. A safety net whose failure mode is the hole it
 						// covers is not a net; "refused" must mean no keys.
-						if s.dropL3SessionOwnedBy(filed, vc) {
-							s.dropSealedSession(filed)
-						}
+						// P31-128 §3 (U2): the record is dropped inside
+						// refuseRelayChannel, after the refusal is authored.
 						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
 							Code:    RefusalAgentSecPinMismatch,
 							AgentID: filed,
@@ -1433,12 +1415,8 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 						// admitInbound), so the composed id is the channel's only
 						// name and the ownership token is what keeps a replacement's
 						// record out of this channel's teardown.
-						if filed := vc.composedID(); filed != "" {
-							if s.dropL3SessionOwnedBy(filed, vc) {
-								s.dropSealedSession(filed)
-								log.Printf("[server] relay %s channel %d: route-verify refusal — dropped the composed record %q it can never admit", session.relayID, chanID, filed)
-							}
-						}
+						// P31-128 §3 (U2): the record is dropped inside
+						// refuseRelayChannel, after the refusal is authored.
 						s.refuseRelayChannel(session, chanID, ferr)
 						log.Printf("[server] relayed agent %s REFUSED: %s (route verify=%s, link %s channel %d)",
 							agentID, RefusalAgentRouteIDMismatch, s.RouteVerifyPosture(), session.relayID, chanID)
@@ -2325,14 +2303,26 @@ func (s *Server) processAgentMessage(session *relaySession, chanID uint32, agent
 			// P23-13: seal the pong like every other agent-ward write — an
 			// E2E-active agent decrypts everything inbound; handing it a
 			// plaintext TEXT pong would leave the relayed leg the only one
-			// where the posture is one-sided. Same seal as the direct leg's
-			// pong (server_ws.go). Inactive posture: plain JSON via WriteJSON.
-			if mt, payload, e2 := s.encryptAgentFrame(pong); e2 == nil {
+			// where the posture is one-sided. Inactive posture: plain JSON via
+			// WriteJSON.
+			//
+			// P31-128 §2.5 (U3) — ONE WRITER, BOTH FRAMES. This site used to
+			// call encryptAgentFrame directly, i.e. it decided the key itself
+			// and always took the FLEET branch of that helper: a channel with a
+			// live L3 record received a fleet-sealed pong, whose AEAD header its
+			// L3-first reader parses as a seq number. The peer_hello path above
+			// writes unsealed on the same channel, so before this line the two
+			// frames on one leg answered the key question differently. The pong
+			// now goes through the SAME writer as the refusal, so the arm is
+			// derived from the channel's facts and neither call site can name a
+			// key.
+			if _, werr := s.sealAgentWard(vc, pong, func(mt int, payload []byte) error {
 				if mt == websocket.TextMessage {
-					vc.WriteJSON(pong)
-				} else {
-					vc.WriteMessage(mt, payload)
+					return vc.WriteJSON(pong)
 				}
+				return vc.WriteMessage(mt, payload)
+			}); werr != nil {
+				log.Printf("[server] relayed pong for %s not delivered: %v", agentID, werr)
 			}
 		}
 		s.registry.Heartbeat(agentID)

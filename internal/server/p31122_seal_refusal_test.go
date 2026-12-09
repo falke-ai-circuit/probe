@@ -53,12 +53,19 @@ func p31122RefusalRig(t *testing.T, posture bool, peerSeals bool) (*Server, *web
 			return
 		}
 		defer conn.Close()
-		srv.writeForwardRefusal(conn, nil, RefusalAgentRevoked,
+		// P31-132 §4 — THE ONE FIXTURE ADAPTATION. The rig used to pass
+		// `peerSeals` as a literal bool, which the new writer does not accept:
+		// a call site may state PEER FACTS, never the key. `proven` carries the
+		// same fact the bool did (this peer demonstrated the posture key), and
+		// the rig installs no L3 record, so the writer's table lands these
+		// cases on exactly the arms the old literal produced: proven+active →
+		// fleet, inactive → plaintext, active+not proven → plaintext.
+		srv.writeForwardRefusal(conn, nil, directPeer{agentID: "p31122-rigged", transport: conn, proven: peerSeals}, RefusalAgentRevoked,
 			&ForwardRefusalError{
 				Code:    RefusalAgentRevoked,
 				AgentID: "p31122-rigged",
 				Reason:  "agent p31122-rigged is on the deny list — this endpoint refuses it",
-			}, peerSeals)
+			})
 		// Hold the socket briefly so the client can read before the close.
 		time.Sleep(150 * time.Millisecond)
 	})

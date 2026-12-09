@@ -716,16 +716,18 @@ func (s *Server) forwardArrival(agentID string, chain Chain, deliver func([]byte
 // has since registered under the id (server_ws.go refusal branch); the mutex a
 // refused arrival still holds is always the right one to write under, because
 // every writer for that socket resolved the same entry at arm time.
-// peerSeals says whether the peer behind conn has DEMONSTRATED the fleet key.
-// It is not the same question as "is the posture active", and conflating the
-// two breaks a path this unit must not break: a plaintext hello arriving at an
-// E2E-active server is refused E2E_KEY_REQUIRED precisely BECAUSE that client
-// holds no key, so sealing that frame would answer "message authentication
-// failed" to the operator instead of the code that says what to change. Every
-// other call site is post-decrypt — the peer's frame already opened under the
-// posture — so it passes true and the refusal travels sealed like the traffic
-// it is answering.
-func (s *Server) writeForwardRefusal(conn *websocket.Conn, mu *sync.Mutex, code string, err error, peerSeals bool) {
+// P31-128 (D3' corrected by P31-132): the peer REPLACES the old `peerSeals
+// bool`. A bool was a key choice wearing a testimony's clothes — the caller
+// stated the answer instead of stating the peer, which is U1. The writer
+// (sealAgentWard) derives the key from peer FACTS; this function only names the
+// socket, the lock, the code and the peer.
+//
+// The classification of the one call site that used to pass `false` is by the
+// TABLE and not by its old bool: a plaintext hello on an E2E-active server
+// holds no key and never negotiated a record, so it lands in R2 → plaintext
+// carrying E2E_KEY_REQUIRED, which is the byte-identical outcome the old
+// literal produced and the only frame that client can read.
+func (s *Server) writeForwardRefusal(conn *websocket.Conn, mu *sync.Mutex, peer agentWardPeer, code string, err error) {
 	if conn == nil {
 		return
 	}
@@ -733,26 +735,25 @@ func (s *Server) writeForwardRefusal(conn *websocket.Conn, mu *sync.Mutex, code 
 		Type:  "error",
 		Error: &protocol.ErrorInfo{Code: code, Message: err.Error()},
 	}
-	// P31-122 (A1): the DUAL branch has one author — encryptAgentFrame returns
-	// (BinaryMessage, sealed) under an active posture and (TextMessage, json)
-	// when it is inactive, so an unsealed-when-inactive regression cannot happen
-	// here without changing that helper. A seal failure is fail-closed: the
-	// socket is closing anyway, and writing the plaintext refusal would be the
-	// exact defect this unit exists to remove.
-	msgType, payload := websocket.TextMessage, refusalEnvelopePayload(code, err.Error())
-	if peerSeals {
-		mt, sealed, serr := s.encryptAgentFrame(env)
-		if serr != nil {
-			log.Printf("[server] refusal %s not written (frame could not be sealed): %v", code, serr)
-			return
+	// The mutex is taken INSIDE the deliver closure, not around it: the L3 arm
+	// enters sealAgentFrameFor, which holds rec.outMu across its deliver call,
+	// so the order must be outMu → socket-mu — the same order sendAgentFrame
+	// establishes. Locking mu out here would invert it (socket-mu → outMu) and
+	// put this refusal path in a cycle with every ordinary agent-ward command.
+	//
+	// Ordering is unchanged in every other respect: one frame, one write, and
+	// the socket's mutex still serialises it against the arrival's deliver
+	// closure and the pong path (P28-11 / P28-13).
+	arm, werr := s.sealAgentWard(peer, env, func(msgType int, payload []byte) error {
+		if mu != nil {
+			mu.Lock()
+			defer mu.Unlock()
 		}
-		msgType, payload = mt, sealed
+		return conn.WriteMessage(msgType, payload)
+	})
+	if werr != nil {
+		log.Printf("[server] refusal %s not written (arm=%s): %v", code, arm, werr)
 	}
-	if mu != nil {
-		mu.Lock()
-		defer mu.Unlock()
-	}
-	conn.WriteMessage(msgType, payload)
 }
 
 // refusalEnvelopePayload marshals a refusal as a protocol Envelope: Type
@@ -856,83 +857,72 @@ func (s *Server) refuseRelayRegistration(conn *websocket.Conn, magic byte, err e
 // guarded — and is therefore a release, not a second teardown path with its
 // own rules.
 func (s *Server) refuseRelayChannel(session *relaySession, channelID uint32, err error) {
-	forAgent, arm := s.agentRefusalBytesForChannel(session, channelID, err)
-	if arm != refusalArmNone {
+	// THE SEQUENCE HAS ONE OWNER: author → drop → notify → release.
+	//
+	// P31-128 §3 (U2). Each door used to drop the record FIRST and call this
+	// function second, by which time the record the peer negotiated was gone:
+	// the author fell through to the posture arm, the refusal carried no
+	// payload_b64, the relay wrote its own plaintext envelope, and an L3-first
+	// agent read those JSON bytes as an L3 frame and failed the link with no
+	// code. Authoring FIRST is the fix — the keys are ECDH output held in the
+	// record, so there is nothing to rederive once it is dropped.
+	forAgent, arm, aerr := s.agentRefusalBytesForChannel(session, channelID, err)
+	if aerr != nil {
+		log.Printf("[server] relay %s channel %d: refusal could not be authored (%s): %v",
+			session.relayID, channelID, arm, aerr)
+	}
+	if arm.sealed() {
 		log.Printf("[server] relay %s channel %d: refusal sealed for the agent under the %s key",
 			session.relayID, channelID, arm)
 	}
+	// THEN drop, under the record's own ownership token, so the refusal cannot
+	// orphan the record that would answer RELAY_CHANNEL_ALREADY_SEALED for the
+	// process life — and cannot strip a live replacement's keys either.
+	s.dropRefusedChannelRecord(session, channelID)
 	s.notifyRelayChannelRefused(session, channelID, err, forAgent)
 	s.releaseRefusedRelayChannel(session, channelID)
 }
 
-// refusalArm names which key produced a channel's agent-ward refusal bytes. The
-// vocabulary is closed and reported in the log, because "the refusal was
-// sealed" is not a fact — WHICH key sealed it is the fact that decides whether
-// the peer it addresses can read it.
-type refusalArm int
-
-const (
-	// refusalArmNone — no agent-ward bytes. The peer holds no key this hop can
-	// name (a cleartext client), so the relay's plaintext envelope is the
-	// answer, exactly as before P31-122.
-	refusalArmNone refusalArm = iota
-	// refusalArmL3 — sealed under the channel's live L3 record. The peer
-	// negotiated the payload session and opens L3 FIRST with no fleet
-	// fallback, so this is the only key it can read.
-	refusalArmL3
-	// refusalArmFleet — sealed under the posture (fleet) key. The peer
-	// demonstrably seals but has no L3 record, so the fleet key is the one it
-	// holds.
-	refusalArmFleet
-	// refusalArmL3NoRecord — the channel completed a sealed handshake
-	// (composedID != "") but this hop no longer holds the record. The peer
-	// still opens L3 first, so a fleet-sealed frame is unreadable AND a
-	// cleartext one is a link fault; nothing correct can be authored here, so
-	// nothing is. Logged, never guessed.
-	refusalArmL3NoRecord
-)
-
-func (a refusalArm) String() string {
-	switch a {
-	case refusalArmL3:
-		return "l3"
-	case refusalArmFleet:
-		return "fleet"
-	case refusalArmL3NoRecord:
-		return "l3-no-record"
+// dropRefusedChannelRecord forgets the record a REFUSED channel's exchange
+// installed, and its sealed label with it. It is the one owner of that step for
+// every door that refuses through refuseRelayChannel: the block used to be
+// copy-pasted at nine sites, and the copy order (drop, then refuse) was the bug.
+//
+// The ownership token is P28-14/P31-72's and is not touched: a live replacement
+// that already owns this composed id keeps its keys, and the sealed label is
+// dropped only when the L3 drop proved the record was ours.
+func (s *Server) dropRefusedChannelRecord(session *relaySession, channelID uint32) {
+	if session == nil {
+		return
 	}
-	return "none"
+	session.channelsMu.RLock()
+	vc := session.channels[channelID]
+	session.channelsMu.RUnlock()
+	if vc == nil {
+		return
+	}
+	filed := vc.composedID()
+	if filed == "" || !s.dropL3SessionOwnedBy(filed, vc) {
+		return
+	}
+	s.dropSealedSession(filed)
 }
 
 // agentRefusalBytesForChannel builds the bytes the AGENT should read for this
-// channel's refusal, or nil when this channel's client holds no key and a
-// sealed frame would only be dropped by it.
+// channel's refusal.
 //
-// P31-122S (F1) — THE ARM ORDER IS THE FIX. This function used to answer
-// "posture active AND (composedID != "" OR sealedTraffic)" and then hand the
-// envelope to a writer that sealed it under the FLEET key unconditionally.
-// `composedID() != ""` was read as "can open a fleet frame", and it means the
-// opposite: the channel completed a sealed handshake, so a live L3 record
-// exists and the peer opens L3 FIRST with NO fleet fallback
-// (internal/agent/agent.go openInboundFrame, pinned by
-// TestP3167_NoFleetFallbackAfterRecord). The fleet-sealed bytes reached that
-// peer, its L3FrameSeq read the AEAD header as a sequence number, the ledger
-// rejected it, and the agent TORE THE LINK DOWN before selecting a key — the
-// refusal was the thing that killed the connection it existed to inform.
+// P31-128 §2.4: the arm ORDER is the writer's now. This function only resolves
+// the PEER (the channel), and sealAgentWard decides which key — one author of
+// "which key" on both legs, and the relayed door can no longer re-decide it.
 //
-// So the L3 record is asked FIRST and wins outright, before the posture is even
-// consulted: an L3 session is not a posture, and a record can be live on an
-// E2E-INACTIVE server (p3151's negotiating rig) where a plaintext envelope is
-// just as fatal — the agent still reads those bytes as an L3 frame. Only a
-// channel with NO record falls through to the posture/fleet arm, where
-// `sealedTraffic` remains the evidence that the client seals at all.
-//
-// The key decision has ONE author: sealAgentFrameFor, the same helper
-// sendAgentFrame uses. This function decides WHICH PEER; that one decides which
-// key.
-func (s *Server) agentRefusalBytesForChannel(session *relaySession, channelID uint32, err error) ([]byte, refusalArm) {
+// The historical ordering fact is preserved rather than re-litigated: an L3
+// session is not a posture, and a record can be live on an E2E-INACTIVE server
+// (p3151's negotiating rig) where a plaintext envelope is just as fatal — the
+// agent still reads those bytes as an L3 frame. sealAgentWard's table encodes
+// that: R10 (live record) wins outright and never consults the posture.
+func (s *Server) agentRefusalBytesForChannel(session *relaySession, channelID uint32, err error) ([]byte, agentWardArm, error) {
 	if session == nil {
-		return nil, refusalArmNone
+		return nil, agentWardArmNone, &agentWardUnavailable{Why: "nil relay session — no channel to address"}
 	}
 	session.channelsMu.RLock()
 	vc := session.channels[channelID]
@@ -947,9 +937,12 @@ func (s *Server) agentRefusalBytesForChannel(session *relaySession, channelID ui
 // answers "this peer holds no key", which is how a revoked L3-live peer was
 // left with a plaintext frame it reads as a seq fault. The caller that HOLDS
 // the vc is the caller that can still name its key.
-func (s *Server) agentRefusalBytesForVC(session *relaySession, vc *virtualConn, err error) ([]byte, refusalArm) {
+//
+// The nil guard is BEFORE the peer is constructed: a nil *virtualConn would
+// panic on the first fact method (composedID takes secMu).
+func (s *Server) agentRefusalBytesForVC(session *relaySession, vc *virtualConn, err error) ([]byte, agentWardArm, error) {
 	if session == nil || vc == nil {
-		return nil, refusalArmNone
+		return nil, agentWardArmNone, &agentWardUnavailable{Why: "nil channel — no peer to address"}
 	}
 
 	code, _ := isForwardRefusal(err)
@@ -961,52 +954,15 @@ func (s *Server) agentRefusalBytesForVC(session *relaySession, vc *virtualConn, 
 		Error: &protocol.ErrorInfo{Code: code, Message: err.Error()},
 	}
 
-	// THE L3 ARM — asked first, and never falls back to the fleet key.
-	if composed := vc.composedID(); composed != "" {
-		rec := s.l3Session(composed)
-		if rec == nil {
-			// Degrade, never guess: the peer opens L3 first, so both a
-			// fleet-sealed frame and a cleartext one are wrong for it. Say so
-			// once, loudly, and let the relay's plaintext control frame be the
-			// (readable-by-nobody) answer rather than a frame that kills the link.
-			log.Printf("[server] relay %s channel %d: refusal NOT sealed — the channel completed a sealed handshake (%q) but this hop holds no record for it; sealing under the fleet key would be a frame its L3-first reader treats as a seq fault",
-				session.relayID, vc.channelID, composed)
-			return nil, refusalArmL3NoRecord
-		}
-		var payload []byte
-		arm := refusalArmNone
-		if serr := s.sealAgentFrameFor(rec, func(mt int, sealed []byte) error {
-			if mt == websocket.BinaryMessage {
-				payload, arm = sealed, refusalArmL3
-			}
-			return nil
-		}, env, nil); serr != nil {
-			log.Printf("[server] relay %s channel %d: refusal not sealed under its L3 record, refusing to send a frame the agent would drop or fail the link over: %v",
-				session.relayID, vc.channelID, serr)
-			return nil, refusalArmL3NoRecord
-		}
-		return payload, arm
-	}
-
-	// THE POSTURE ARM — a peer with no record that demonstrated the fleet key.
-	if s.e2eMgr == nil || !s.e2eMgr.IsActive() {
-		return nil, refusalArmNone
-	}
-	if !vc.sealedTraffic() {
-		return nil, refusalArmNone
-	}
-	payload, arm := []byte(nil), refusalArmNone
-	if serr := s.sealAgentFrameFor(nil, func(mt int, sealed []byte) error {
-		if mt == websocket.BinaryMessage {
-			payload, arm = sealed, refusalArmFleet
-		}
+	// The bytes are CAPTURED, not written: the relay carries them as
+	// payload_b64 inside its control frame, so a nil error from this closure is
+	// "captured", and the writer's arm is the report of which key produced them.
+	var payload []byte
+	arm, werr := s.sealAgentWard(vc, env, func(mt int, sealed []byte) error {
+		payload = sealed
 		return nil
-	}, env, nil); serr != nil {
-		log.Printf("[server] relay %s channel %d: refusal not sealed, refusing to send a plaintext frame the agent would drop: %v",
-			session.relayID, vc.channelID, serr)
-		return nil, refusalArmNone
-	}
-	return payload, arm
+	})
+	return payload, arm, werr
 }
 
 // notifyRelayChannelRefused writes the one forward_refused control frame for a

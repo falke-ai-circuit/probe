@@ -438,31 +438,6 @@ func isL3LinkFault(err error) bool {
 	return errors.As(err, &f)
 }
 
-// sealAgentFrameL3 is the outbound half. When the agent has a live L3 record
-// the frame is sealed under k_s2c_agent with origin=server; otherwise today's
-// posture path runs unchanged.
-//
-// The seq is allocated INSIDE the caller's write lock by advanceOutbound, not
-// here, because allocate-and-seal-and-write must be atomic per hop
-// (P31-12D §3.3 hazard 1): two goroutines taking the same `next` produce a
-// duplicate the peer kills the link over.
-func (s *Server) sealAgentFrameL3(agentID string, env protocol.Envelope, seq uint64) (int, []byte, error) {
-	rec := s.l3Session(agentID)
-	if rec == nil {
-		return s.encryptAgentFrame(env)
-	}
-	plain, err := json.Marshal(env)
-	if err != nil {
-		return websocket.BinaryMessage, nil, err
-	}
-	sealed, err := session.SealL3(rec.keys.ServerKey(), rec.aadID, rec.channelID, seq,
-		session.DirS2C, session.L3OriginServer, plain)
-	if err != nil {
-		return websocket.BinaryMessage, nil, err
-	}
-	return websocket.BinaryMessage, sealed, nil
-}
-
 // sendAgentFrame is the ONE agent-ward write, and it exists for the atomicity
 // P31-12D §3.3 names as the most likely way to ship a unit that passes its
 // tests and dies under load:
