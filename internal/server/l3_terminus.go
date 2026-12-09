@@ -452,34 +452,52 @@ func isL3LinkFault(err error) bool {
 //
 // The posture path is unchanged and unreordered (it has no seq): when no L3
 // record exists this is byte-identical to writeEncryptedJSON.
+// P31-131F: the KEY DECISION is not made here any more. It is sealAgentWard's
+// (agent_ward.go), on the peer's FACTS. This function's body used to open
+// `rec := s.l3Session(agentID)` — "some record exists for this id" — and seal
+// under it, which is a second resolver of the question agent_ward.go:225
+// answers. It is the wrong question for the peer standing on this socket
+// whenever the record's negotiating transport is not this one (the
+// update-promotion window, server_ws.go:65, and any record residue): the peer
+// opens L3 FIRST with no fleet fallback (agent.go openInboundFrame, pinned by
+// TestP3167_NoFleetFallbackAfterRecord), so a frame sealed under a record it
+// does not own is a tag failure that kills the link. l3SessionLiveFor is the
+// question, and l3OwnerOf maps the *directConn wrapper this path is handed back
+// onto the raw socket the record stores.
+//
+// proven: true is a measurement, not an opinion: with the posture active,
+// reaching any call site of this function requires the arrival's first frame to
+// have opened under the posture key — a plaintext TEXT hello is refused before
+// the record question is ever asked (server_ws.go:250-262). With the posture
+// inactive the fact is never consulted.
+//
+// The posture path is unchanged and unreordered (it has no seq): when no L3
+// record is live for this peer this is byte-identical to writeEncryptedJSON.
 func (s *Server) sendAgentFrame(agentID string, conn Conn, env protocol.Envelope) error {
-	rec := s.l3Session(agentID)
-	if rec == nil {
-		msgType, payload, err := s.encryptAgentFrame(env)
-		if err != nil {
-			return err
-		}
-		if msgType == websocket.TextMessage {
-			// E2E inactive: plain JSON envelope, written through WriteJSON so
-			// transport shims and test conns keep their reply hooks firing
-			// (P28-20's regression note).
-			return conn.WriteJSON(env)
-		}
-		// P31-56: the binary path goes through writeAgentFrameLocked, NOT a
-		// bare conn.WriteMessage. That helper is where writeMuProbe fires, and
-		// TestP2820 asserts every agent-ward binary write names the mutex
-		// guarding its socket — a write that skips it is an unreported
-		// unlocked writer as far as the probe (and so the cell) can tell.
-		return s.writeAgentFrameLocked(agentID, conn, msgType, payload)
-	}
-
-	plain, err := json.Marshal(env)
-	if err != nil {
-		return err
-	}
-	return s.sealAgentFrameFor(rec, func(mt int, payload []byte) error {
-		return s.writeAgentFrameLocked(agentID, conn, mt, payload)
-	}, env, plain)
+	// The deliver closure carries the two transport properties this path owns,
+	// and the writer calls it exactly once, inside rec.outMu on the L3 arm, so
+	// "allocate seq → seal → write under ONE lock per hop" is sealAgentFrameFor's
+	// and is not re-expressed here.
+	_, err := s.sealAgentWard(
+		directPeer{agentID: agentID, transport: conn, proven: true},
+		env,
+		func(msgType int, payload []byte) error {
+			if msgType == websocket.TextMessage {
+				// E2E inactive: plain JSON envelope, written through WriteJSON
+				// so transport shims and test conns keep their reply hooks
+				// firing (P28-20's regression note).
+				return conn.WriteJSON(env)
+			}
+			// P31-56: the binary path goes through writeAgentFrameLocked, NOT
+			// a bare conn.WriteMessage. That helper is where writeMuProbe
+			// fires, and TestP2820 asserts every agent-ward binary write names
+			// the mutex guarding its socket — a write that skips it is an
+			// unreported unlocked writer as far as the probe (and so the cell)
+			// can tell.
+			return s.writeAgentFrameLocked(agentID, conn, msgType, payload)
+		},
+	)
+	return err
 }
 
 // sealAgentFrameFor is the ONE agent-ward KEY DECISION, expressed as a deliver
