@@ -198,11 +198,14 @@ func TestP3125A_TokenlessBootNamesAuthOff(t *testing.T) {
 // Correction (a) to the record: the "agents, empty bearer" row in
 // TestP3125A_TokenlessRequireAPIAuthRefusesHTTP does NOT cover this hole. That
 // fixture never calls SetExtraTokens, so s.tokens is nil and the extras loop
-// (server_token.go:143) is never entered; the row's 401 comes from the primary
-// comparison and the rotated loop, both already guarded. The gate measured the
-// consequence: delete `t != ""` from the extras loop and all six pre-existing
-// cells stay GREEN. A guard whose removal turns nothing red is unpinned, which
-// is the whole reason this cell exists.
+// (server_token.go:143) runs zero iterations. Nor is the row answered by the
+// primary comparison — the fixture is tokenless, so `s.token != ""` is false
+// and that branch is skipped too. The 401 falls out of the tail of isValidToken
+// (`return false`: tokenless with the flag set leaves nothing that can match),
+// i.e. it never tests a comparison against an empty token at all. The gate
+// measured the consequence: delete `t != ""` from the extras loop and all six
+// pre-existing cells stay GREEN. A guard whose removal turns nothing red is
+// unpinned, which is the whole reason this cell exists.
 //
 // The shape that reaches the loop is the documented rollover one:
 // SetExtraTokens APPENDS the primary token unconditionally
