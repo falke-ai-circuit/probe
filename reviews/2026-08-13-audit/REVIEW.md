@@ -110,7 +110,7 @@ GET /api/v1/audit    : 401 (unauth)   ← correctly protected
 **Evidence:** Agent `gorproxmox` health response:
 ```json
 {
-  "last_error": "download failed: Get \"http://139.99.148.90:7701/download/...\": dial tcp 139.99.148.90:7701: i/o timeout",
+  "last_error": "download failed: Get \"http://139.99.209.235:7701/download/...\": dial tcp 139.99.209.235:7701: i/o timeout",
   "error_count": 2,
   "health_score": 0.8410440897066667
 }

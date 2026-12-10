@@ -7,7 +7,7 @@ Contents:
   README.md                    This file
 
 Configuration:
-  Server:       ws://139.99.148.90:80/ws  (Proxmox public IP, port 80 DNAT to probe server)
+  Server:       ws://139.99.209.235:80/ws  (Proxmox public IP, port 80 DNAT to probe server)
   Token:        falke-admin-2026
   Name:         vegas-c2022
   Mode:         silent (daemon)
@@ -32,7 +32,7 @@ Why zero-flag works:
 Installation on Vegas:
   1. Copy both files to vegas VM (any directory)
   2. Run probe-client-vegas-fud.exe
-  3. Binary reads probe-client-vegas.json and connects to ws://139.99.148.90:80/ws
+  3. Binary reads probe-client-vegas.json and connects to ws://139.99.209.235:80/ws
   4. Appears in probe server's /api/agents list as "vegas-c2022"
 
 Required action on vegas:

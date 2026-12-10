@@ -32,7 +32,7 @@ OUT_DIR="/opt/data/workspace-operative/probe/fud-recipes"
 
 # --- Parse args ---
 RENAME_TARGET=""  # empty = no rename
-SERVER_URL="ws://139.99.148.90:7701/ws"   # PUBLIC IP (Vegas has no Tailscale)
+SERVER_URL="ws://139.99.209.235:7701/ws"   # PUBLIC IP (Vegas has no Tailscale)
 AGENT_NAME="vegas-c2022"
 AUTH_TOKEN="falke-admin-2026"
 

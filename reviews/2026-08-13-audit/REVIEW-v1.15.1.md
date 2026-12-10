@@ -47,7 +47,7 @@ GET /api/v1/agents/gorproxmox/health
 → health_score: 0.8709 (up from 0.8410)  ✅ F4 partially working
 → error_count: 2 (still same error - old binary issue, not fix problem)
 → last_error: "download failed: ...v1.15.0-fud?...dial tcp: i/o timeout"
-   ↳ This is an OPS issue (DNAT for 139.99.148.90:7701 unreachable from agent), not a code bug
+   ↳ This is an OPS issue (DNAT for 139.99.209.235:7701 unreachable from agent), not a code bug
 ```
 
 ---
@@ -55,7 +55,7 @@ GET /api/v1/agents/gorproxmox/health
 ## What Still Doesn't Work (Outstanding Issues)
 
 ### F4 (partial) — DNAT routing for agent auto-updates
-The agent `gorproxmox` on CT100 tries to reach `139.99.148.90:7701` to download updates but the DNAT isn't reachable from the agent's network. This is an infrastructure/DNAT issue, not a code bug. Coder's fix for health_score degradation is working but the agent can't actually update without network fix.
+The agent `gorproxmox` on CT100 tries to reach `139.99.209.235:7701` to download updates but the DNAT isn't reachable from the agent's network. This is an infrastructure/DNAT issue, not a code bug. Coder's fix for health_score degradation is working but the agent can't actually update without network fix.
 
 **Recommended fix:** Check the Proxmox CT100 network config — the agent needs a route back to the probe's public-facing endpoint.
 
@@ -135,7 +135,7 @@ Operative completed:
 ## Recommended Next Actions
 
 1. **Fix F5/F9 properly** — add CSS grid `repeat(auto-fit, minmax(140px, 1fr))` to stat cards so they wrap to 2-3 columns at narrow widths
-2. **Fix DNAT for agent auto-updates** — ensure gorproxmox can reach 139.99.148.90:7701 for downloads
+2. **Fix DNAT for agent auto-updates** — ensure gorproxmox can reach 139.99.209.235:7701 for downloads
 3. **Force agent reconnection** — once network is fixed, gorproxmox should pull v1.15.1 and start reporting capabilities
 4. **Add agent capabilities to registration payload** — currently capabilities are only populated by health updates, not initial registration (which is why gorproxmox is null even with the fix)
 

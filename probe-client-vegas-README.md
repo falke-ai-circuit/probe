@@ -10,7 +10,7 @@ NOTE: True 0/75 requires EV code signing ($$$) or rewriting in non-Go language.
       be removed without changes beyond practical FUD work.
 
 Configuration (embedded at build time):
-  Server:       ws://139.99.148.90:80/ws  (Proxmox public IP)
+  Server:       ws://139.99.209.235:80/ws  (Proxmox public IP)
   Token:        falke-admin-2026
   Name:         vegas-c2022
   Mode:         silent (daemon)
