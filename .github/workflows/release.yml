@@ -19,7 +19,14 @@ jobs:
         uses: goreleaser/goreleaser-action@v5
         with:
           distribution: goreleaser
-          version: latest
+          # Pinned to the 2.x line, not `latest`: .goreleaser.yaml declares
+          # `version: 2`, and the 1.x line refuses that schema outright
+          # ("only configurations files on version: 1 are supported" —
+          # measured under goreleaser v1.26.2, the binary `latest` resolved to
+          # on the P16-04 run). `latest` makes the schema the config needs
+          # depend on whatever the action resolves that day; this pin makes
+          # the requirement explicit and stable.
+          version: '~> v2'
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

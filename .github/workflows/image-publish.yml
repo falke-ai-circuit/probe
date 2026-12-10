@@ -1,0 +1,256 @@
+name: Image Publish
+
+# A tag-path image workflow, reconciling what docker.yml already does with what
+# it cannot do. Measured, not assumed:
+#
+#   - docker.yml DOES publish the release image on a `v*` tag push: run
+#     48246701890 (tag v1.20.10 -> commit 4727552) is green, guards and push
+#     both, and ghcr.io/falke-ai-circuit/probe:v1.20.10 carries
+#     org.opencontainers.image.revision = 4727552070ced3b64b4e2878cba2a5df525a6ffe
+#     on linux/amd64 AND linux/arm64. So "images are produced outside the
+#     committed CI" is false for this tag, and this file does not claim to be
+#     the only producer.
+#
+#   - docker.yml cannot publish a commit WITHOUT a v<semver> tag, and that
+#     refusal is deliberate (P24-03 Guard B). It fires on every push to main:
+#     run 48552717871 at 69096fa is red at the guard step, with
+#     "GUARD-FAIL: Guard B: no tag 'v1.20.10' exists" — the guard script runs in
+#     the Guard A step, before that workflow's own `git fetch --tags`, and a
+#     depth-1 checkout has no tags to see. Correct gate, useless for a
+#     pre-tag proof.
+#
+# What this workflow therefore adds, and only this:
+#   1. the `sha-<short>` immutable companion tag, which docker.yml has never
+#      published (it writes the full sha, the semver and the tag name) — so the
+#      two workflows never write the same ref and a v* tag push cannot race;
+#   2. a dispatch lane that builds the same multiarch image and PROVES the
+#      manifest list locally, so the multiarch claim is testable on any commit
+#      without inventing a release tag for it;
+#   3. an explicit both-platforms gate on the produced index, which fails the
+#      job rather than trusting that --platform was honoured.
+#   docker.yml is left exactly as it is — see docs/ci/IMAGE-PUBLISH.md §2.
+#
+# Trigger shape:
+#   push of a `v*` tag  → build + push the sha-<short> companion tag.
+#   workflow_dispatch   → same build on any ref, NOT a publisher: exports the
+#                         OCI index locally so the multiarch build is provable
+#                         for a commit that has no tag. A non-tag ref can never
+#                         push, by construction (PUBLISH below).
+#   NOTE: workflow_dispatch is only offered by GitHub once this file exists on
+#   the DEFAULT branch (main). On a side branch the push trigger is the only
+#   reachable one.
+#
+# Every image is a MULTIARCH build (linux/amd64 + linux/arm64) in a single
+# manifest list. `latest` is never published: deploys pin an immutable tag.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/falke-ai-circuit/probe
+  # 'true' only on a tag push. Gates the push, the registry login and the
+  # post-push verification together, so the three can never diverge.
+  PUBLISH: ${{ startsWith(github.ref, 'refs/tags/') }}
+
+concurrency:
+  group: image-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Full history + tags: the tag/source assertions below resolve
+          # refs/tags/v<semver>, which a depth-1 clone cannot see.
+          fetch-depth: 0
+
+      - name: Read app version (internal/version)
+        id: appver
+        # The label and the binary version come from the source literal, never
+        # from the tag: a tag can disagree with the tree, and one value read
+        # once is what makes the image label, the banner and /health agree.
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's/^var Semver = "\([^"]*\)"$/\1/p' internal/version/version.go)
+          if ! printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::no Semver parsed from internal/version/version.go (got '$v')"
+            exit 1
+          fi
+          echo "semver=$v" >> "$GITHUB_OUTPUT"
+          echo "app Semver: $v"
+
+      - name: Assert tag, source and commit agree (tag pushes only)
+        if: env.PUBLISH == 'true'
+        # The v* tag being published must be v<semver> from the tree AND must
+        # resolve to the commit being built. Without this, a tag cut on the
+        # wrong commit publishes an image whose revision label is honest but
+        # whose tag name lies.
+        run: |
+          set -euo pipefail
+          want="refs/tags/v${{ steps.appver.outputs.semver }}"
+          if [ "$GITHUB_REF" != "$want" ]; then
+            echo "::error::pushed ref $GITHUB_REF is not the tag this tree implies ($want)"
+            exit 1
+          fi
+          tagged=$(git rev-list -n1 "$GITHUB_REF")
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF resolves to $tagged, building $GITHUB_SHA"
+            exit 1
+          fi
+          echo "tag/source/commit agree: $GITHUB_REF -> $tagged"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Exactly one tag, immutable: the short commit (sha-4f2a1c9). No `latest`,
+      # no semver re-spelling, and deliberately NOT the `v*` tag name —
+      # docker.yml already writes `<full-sha>`, `<semver>` and the tag name on a
+      # v* push (measured: run 48246701890 pushed v1.20.10). Two workflows
+      # writing the same ref is a race with no upside; this one writes the
+      # companion tag docker.yml has never produced.
+      - name: Compute tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: |
+            latest=false
+          tags: |
+            type=sha,prefix=sha-,format=short
+
+      # One buildx invocation, one manifest list. push is driven by PUBLISH so
+      # a dispatch exports type=oci instead — both paths run the same
+      # --platform set, which is what makes "multiarch always" true of the
+      # pipeline rather than of one branch of it.
+      - name: Build (linux/amd64 + linux/arm64)
+        id: build
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          LABELS: ${{ steps.meta.outputs.labels }}
+          SEMVER: ${{ steps.appver.outputs.semver }}
+        run: |
+          set -euo pipefail
+          args=(--platform linux/amd64,linux/arm64
+                --build-arg "GIT_SHA=${GITHUB_SHA}"
+                --build-arg "VERSION=${SEMVER}"
+                --cache-from type=gha
+                --cache-to type=gha,mode=max
+                --metadata-file "$RUNNER_TEMP/build-meta.json")
+          while IFS= read -r t; do
+            [ -n "$t" ] && args+=(--tag "$t")
+          done <<< "$TAGS"
+          while IFS= read -r l; do
+            [ -n "$l" ] && args+=(--label "$l")
+          done <<< "$LABELS"
+          args+=(--label "org.opencontainers.image.version=${SEMVER}")
+          # revision is stamped by the Dockerfile from GIT_SHA above; assert the
+          # wiring here so a Dockerfile edit that drops the label cannot ship.
+          grep -q 'org.opencontainers.image.revision="${GIT_SHA}"' Dockerfile \
+            || { echo "::error::Dockerfile no longer stamps image.revision from GIT_SHA"; exit 1; }
+          if [ "$PUBLISH" = "true" ]; then
+            args+=(--push)
+            echo "publishing: $TAGS"
+          else
+            args+=(--output "type=oci,dest=$RUNNER_TEMP/image.tar")
+            echo "::notice::ref $GITHUB_REF is not a v* tag — built and exported locally, nothing pushed"
+          fi
+          docker buildx build "${args[@]}" .
+          python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print("digest",d.get("containerimage.digest",""));open(sys.argv[1]+".digest","w").write(d.get("containerimage.digest",""))' "$RUNNER_TEMP/build-meta.json"
+          echo "digest=$(cat "$RUNNER_TEMP/build-meta.json.digest")" >> "$GITHUB_OUTPUT"
+
+      # The build's own output is the evidence: both platforms must be present
+      # in the thing that was produced, or the step fails.
+      #
+      # Two shapes must be handled, because they are NOT the same document
+      # (measured on this tree, P31-147 — see docs/ci/IMAGE-PUBLISH.md §5):
+      #   push path      : `imagetools inspect --raw` returns the manifest list
+      #                    itself; its entries carry `platform`.
+      #   dispatch path  : `type=oci` writes tar index.json as a ONE-entry
+      #                    wrapper whose single entry (no `platform`) has a
+      #                    digest pointing at the real manifest list blob. A
+      #                    single-arch dispatch build instead writes index.json
+      #                    with the linux/amd64 entry inline. So "index.json has
+      #                    no platform entries" means wrapper, not single-arch —
+      #                    a verifier that stops at index.json reports a false
+      #                    FAIL on a correct multiarch build.
+      - name: Verify both platforms are in the published index
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          PUBLISH: ${{ env.PUBLISH }}
+        run: |
+          set -euo pipefail
+          SRC_TAR=""
+          if [ "$PUBLISH" = "true" ]; then
+            ref=$(printf '%s\n' "$TAGS" | head -1)
+            docker buildx imagetools inspect "$ref" --raw > "$RUNNER_TEMP/index.json"
+          else
+            SRC_TAR="$RUNNER_TEMP/image.tar"
+            tar -xOf "$SRC_TAR" index.json > "$RUNNER_TEMP/index.json"
+          fi
+          python3 - "$RUNNER_TEMP/index.json" "$SRC_TAR" <<'PY'
+          import json, sys, tarfile
+
+          idx_path, tar_path = sys.argv[1], sys.argv[2]
+          idx = json.load(open(idx_path))
+
+          def platforms(node):
+              return sorted(
+                  f"{m['platform']['os']}/{m['platform']['architecture']}"
+                  for m in node.get("manifests", [])
+                  if m.get("platform", {}).get("architecture") not in (None, "unknown")
+              )
+
+          plats = platforms(idx)
+          if not plats and tar_path:
+              # wrapper shape: the single entry's blob IS the manifest list
+              entries = idx.get("manifests", [])
+              if len(entries) != 1:
+                  sys.exit(f"::error::index.json has {len(entries)} entries and no platforms")
+              digest = entries[0]["digest"]
+              tf = tarfile.open(tar_path)
+              nested = json.load(tf.extractfile("blobs/sha256/" + digest.split(":", 1)[1]))
+              plats = platforms(nested)
+              print(f"index.json is a wrapper; nested manifest list has "
+                    f"{len(nested.get('manifests', []))} entries")
+          print("platforms in index:", plats)
+          missing = [p for p in ("linux/amd64", "linux/arm64") if p not in plats]
+          if missing:
+              sys.exit(f"::error::index is missing {missing} — not multiarch")
+          PY
+
+      - name: Record image digest
+        run: |
+          {
+            echo "### PROBE image"
+            echo ""
+            echo "- digest: \`${{ steps.build.outputs.digest }}\`"
+            echo "- revision label: \`${{ github.sha }}\`"
+            echo "- app version: \`${{ steps.appver.outputs.semver }}\` (from internal/version/version.go)"
+            echo "- platforms: linux/amd64, linux/arm64 (single manifest list)"
+            echo "- pushed: \`${{ env.PUBLISH }}\` (false on workflow_dispatch of a non-tag ref)"
+            echo "- tags:"
+            printf '%s\n' '${{ steps.meta.outputs.tags }}' | sed 's/^/  - /'
+          } >> "$GITHUB_STEP_SUMMARY"

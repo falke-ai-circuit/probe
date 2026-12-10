@@ -1,0 +1,61 @@
+# GoReleaser config for the Release workflow (.github/workflows/release.yml).
+#
+# release.yml has always run `goreleaser release --clean`, but no config was ever
+# committed on this line: the tag's Release job failed by construction (runs
+# 45839556703, and every v1.20.x tag since — the v1.19.2 branch carried this
+# config at fda1dac/1401fe7 and it was never merged forward). Without a config the
+# Release job is dead weight that turns every tag red, so the one job that is
+# supposed to attach release binaries produced nothing.
+#
+# Scope: the image is published by image-publish.yml, not here. This config
+# ships the same binary the Dockerfile's builder stage produces (cmd/probe, CGO
+# off) for linux amd64 + arm64, so a tag yields the server binary as well as the
+# container. If binary releases are ever dropped, delete release.yml and this
+# file together.
+#
+# Schema note: version 2 is the schema of goreleaser 2.x (2.20.6 at time of
+# writing; goreleaser-action@v5 with version '~> v2'). The 1.x line rejected
+# `version: 2` ("only configurations files on version: 1 are supported") which is
+# why the v1.19.2 branch pinned version 1 — that pin would be rejected by 2.x, so
+# the same fix cannot be copied forward verbatim.
+version: 2
+
+project_name: probe
+
+before:
+  hooks:
+    - go mod download
+
+builds:
+  - id: probe
+    main: ./cmd/probe/
+    binary: probe
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    # Same -X linkage the Dockerfile and Makefile check-version-artifact use, so
+    # the released binary's banner reports the tag's version.
+    ldflags:
+      - -s -w -X github.com/falke-ai-circuit/probe/internal/version.Semver={{ .Version }}
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^ci:"
+
+release:
+  draft: false
