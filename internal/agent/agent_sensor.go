@@ -58,6 +58,17 @@ func (r *sensorRegistry) Get(name string) (Sensor, bool) {
 	return s, ok
 }
 
+// HasSensor reports whether name is a sensor registered at package init.
+// This is the catalog the server checks an operator-supplied sensor name
+// against before it stores an assignment (internal/server/sensor_assignments.go
+// handleV1EnableSensor): a name no agent serves would be a stored assignment
+// that can never be read. Registration is conditional (see sensors_exploit.go),
+// so callers must ask the registry rather than keep their own list.
+func HasSensor(name string) bool {
+	_, ok := agentSensors.Get(name)
+	return ok
+}
+
 // List returns all registered sensors as a sorted slice of metadata.
 func (r *sensorRegistry) List() []protocol.SensorInfo {
 	r.mu.RLock()

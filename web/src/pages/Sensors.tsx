@@ -3,9 +3,10 @@ import { api } from '../api/client'
 import type { AgentRecord, SensorInfo, SensorAssignment } from '../api/types'
 import { StatusBadge } from '../components/StatusBadge'
 
-// Built-in catalog (server keeps a copy but we ship it client-side too for
-// the enable/disable flow). The server is the source of truth — values
-// here are metadata for the UI; the server validates sensor names.
+// Built-in catalog, shipped client-side for the enable/disable flow (labels,
+// categories, arg prompts). The server does not read this list: it checks the
+// name against its own sensor registry and refuses an unknown one with 400 —
+// internal/server/sensor_assignments.go handleV1EnableSensor.
 const SENSOR_CATALOG: SensorInfo[] = [
   { name: 'process_detail', category: 'process', description: 'Agent process info: pid, uid, gid, hostname, working dir, executable, args/env counts' },
   { name: 'runtime_metrics', category: 'process', description: 'Go runtime: go_version, GOOS, GOARCH, NumCPU, NumGoroutine, GOMAXPROCS' },

@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"sync"
+
+	"github.com/falke-ai-circuit/probe/internal/agent"
 )
 // v1WrapSensorHandler wraps a handler that takes agentID + sensorName
 // path parameters. Mirrors v1WrapFlowHandler and v1WrapAgentHandler.
@@ -88,7 +90,11 @@ func (m *SensorAssignmentManager) Set(a *SensorAssignment) error {
 	return m.saveLocked()
 }
 
-// EnableSensor sets one sensor to enabled for an agent.
+// EnableSensor sets one sensor to enabled for an agent. It stores the name
+// as given: the catalog check lives in the HTTP handler
+// (handleV1EnableSensor), not here, so a name that has left the catalog can
+// still be disabled later (DisableSensor is deliberately unchecked too — see
+// that handler's comment).
 func (m *SensorAssignmentManager) EnableSensor(agentID, sensorName string, args map[string]string) error {
 	a := m.Get(agentID)
 	a.Sensors[sensorName] = SensorState{Enabled: true, Args: args}
@@ -201,13 +207,24 @@ func (s *Server) handleV1SetAgentSensors(w http.ResponseWriter, r *http.Request,
 	_, _ = w.Write([]byte(fmt.Sprintf(`{"ok":true,"data":%s}`, string(bodyBytes))))
 }
 
-// handleV1EnableSensor enables a single sensor for an agent.
+// handleV1EnableSensor enables a single sensor for an agent. The name comes
+// from the URL path (already decoded by net/http: `disk%2Fio` arrives as
+// `disk/io`), so it is caller-supplied and must be checked against the agent
+// sensor registry before it is stored. A name the registry does not know is
+// refused with 400 and the offending name in the body — storing it would
+// create an assignment no agent can read.
 func (s *Server) handleV1EnableSensor(w http.ResponseWriter, r *http.Request, agentID, sensorName string) {
 	if _, ok := s.v1CheckAuth(w, r, "exec"); !ok {
 		return
 	}
 	if s.sensorAssign == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "sensor assignment not available"})
+		return
+	}
+	if !agent.HasSensor(sensorName) {
+		writeErrorDetail(w, http.StatusBadRequest, "BAD_REQUEST",
+			fmt.Sprintf("unknown sensor %q", sensorName),
+			map[string]interface{}{"sensor": sensorName})
 		return
 	}
 	body, _ := io.ReadAll(r.Body)
@@ -233,7 +250,13 @@ func (s *Server) handleV1EnableSensor(w http.ResponseWriter, r *http.Request, ag
 	writeJSON(w, http.StatusOK, map[string]string{"enabled": "true", "sensor": sensorName, "agent_id": agentID})
 }
 
-// handleV1DisableSensor disables a single sensor for an agent.
+// handleV1DisableSensor disables a single sensor for an agent. Disable is
+// deliberately NOT catalog-checked, unlike enable: it writes an enabled=false
+// tombstone for whatever key is named, so an assignment that was stored while
+// its sensor was in the catalog — and whose sensor has since left the catalog
+// (registration is conditional, e.g. exploit_coverage) — can still be turned
+// off instead of being stranded enabled forever. It therefore cannot fail on
+// an unknown name with a 5xx; the write is idempotent.
 func (s *Server) handleV1DisableSensor(w http.ResponseWriter, r *http.Request, agentID, sensorName string) {
 	if _, ok := s.v1CheckAuth(w, r, "exec"); !ok {
 		return
