@@ -304,8 +304,8 @@ type peerRecord struct {
 	// P31-04 rule, never an input to one. Nothing in the registration path
 	// reads it; TestP3108_AdmissionFieldIsNotAnInput proves that by revoking a
 	// record on disk and watching the same peer register normally.
-	Admission  string `json:"admission,omitempty"`  // pending | admitted | revoked
-	Direction  string `json:"direction,omitempty"`  // inbound | outbound | both
+	Admission  string `json:"admission,omitempty"` // pending | admitted | revoked
+	Direction  string `json:"direction,omitempty"` // inbound | outbound | both
 	AdmittedAt string `json:"admitted_at,omitempty"`
 	// SecState names what the link actually carried, never what it is expected
 	// to carry: "plaintext" for a link that negotiated no L1 handshake (which
@@ -357,11 +357,11 @@ type defaultPeerRecord struct {
 	// forwardURL/forwardToken are wired from this record's Upstream+token.
 	// Default false: a peer without the flag never changes the chain-root
 	// behaviour (A3 back-compat).
-	Uplink      bool   `json:"uplink"`
-	Listen      string `json:"listen"`
-	MaxAgents   int    `json:"max_agents"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	Uplink    bool   `json:"uplink"`
+	Listen    string `json:"listen"`
+	MaxAgents int    `json:"max_agents"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
 	// P31-12 (§5.3 D14): the pin this operator recorded for the peer's K1 —
 	// pasted from the peer's own /api/v1/servers local row, no secret. Additive
 	// and omitempty: a record that never pinned anything writes nothing, and an
@@ -396,6 +396,26 @@ type serversStore struct {
 	// must know whether a mint reached disk (ensureLocalIDLocked) can ask
 	// instead of guessing from a log line. Cleared at the start of each write.
 	lastWriteErr error
+
+	// P31-168: DISK IS NOT PART OF THE ACK PATH.
+	//
+	// writeFileAtomic is temp+fsync+rename+dir fsync. Measured at 57486a3 with
+	// the whole repo's test binaries running: one transition write took ~4.8s
+	// on this host, and because it ran while st.mu was held, every reader and
+	// the registration ACK behind it waited that long. Two cells that wait on
+	// that ACK with a wall-clock deadline (TestP2313_OneHopRelayedAgentAlive,
+	// 5s for the relay's listener; TestP2202_PeerUpDownRetainedAndBackUp, 2s
+	// for peer_hello) went red under load and green alone.
+	//
+	// So a state transition marks the document dirty and SIGNALS a single
+	// background writer; the transition that the peer is told about is the
+	// in-memory one, which is what every reader of /api/v1/servers sees
+	// anyway. writeMu serializes the file writes themselves — the flusher
+	// takes its snapshot under st.mu, releases st.mu, then writes, so a slow
+	// disk never sits inside the lock readers need.
+	writeMu   sync.Mutex
+	flushOnce sync.Once
+	flushCh   chan struct{}
 }
 
 // inventory returns the process-wide inventory store, creating it on first
@@ -589,17 +609,57 @@ func (st *serversStore) localID() string {
 // elapsed, or unconditionally when force is set (a state transition).
 func (st *serversStore) flush(force bool) {
 	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.writeLocked(force)
+	raw, ok := st.snapshotLocked(force)
+	st.mu.Unlock()
+	if !ok {
+		return
+	}
+	// P31-168: I/O outside st.mu. This runs on the /api/v1/servers read path,
+	// so holding the document lock across fsync made a slow disk look like a
+	// stalled server to the reader that was polling for a transition.
+	st.writeMu.Lock()
+	err := writeFileAtomic(st.path, raw, 0o600)
+	st.writeMu.Unlock()
+	st.mu.Lock()
+	st.lastWriteErr = err
+	if err != nil {
+		st.dirty = true
+	}
+	st.mu.Unlock()
+	if err != nil {
+		log.Printf("[servers] servers.json write: %v", err)
+	}
 }
 
 func (st *serversStore) writeLocked(force bool) {
 	st.lastWriteErr = nil
-	if !st.dirty && !force {
+	raw, ok := st.snapshotLocked(force)
+	if !ok {
 		return
 	}
+	// P31-168: the file write is serialized by writeMu and the encode above is
+	// the only part that needs the document lock. Callers still hold st.mu here
+	// (the *_Locked contract), so the I/O below is done through the flusher
+	// path only when a caller asks for it — see flushAsync.
+	st.writeMu.Lock()
+	err := writeFileAtomic(st.path, raw, 0o600)
+	st.writeMu.Unlock()
+	st.lastWriteErr = err
+	if err != nil {
+		log.Printf("[servers] servers.json write: %v", err)
+		st.dirty = true
+	}
+}
+
+// snapshotLocked renders the document to publish and marks it clean. Caller
+// holds st.mu. It returns nil when there is nothing to write (not dirty, or
+// the coalescing floor has not elapsed and force is false).
+func (st *serversStore) snapshotLocked(force bool) ([]byte, bool) {
+	if !st.dirty && !force {
+		return nil, false
+	}
 	if !force && time.Since(st.last) < st.floor {
-		return
+		return nil, false
 	}
 	if st.doc.Version < defaultPeersDocVersion && len(st.doc.DefaultPeers) > 0 {
 		st.doc.Version = defaultPeersDocVersion
@@ -609,15 +669,54 @@ func (st *serversStore) writeLocked(force bool) {
 	if err != nil {
 		log.Printf("[servers] servers.json marshal: %v", err)
 		st.lastWriteErr = err
-		return
-	}
-	if err := writeFileAtomic(st.path, raw, 0o600); err != nil {
-		log.Printf("[servers] servers.json write: %v", err)
-		st.lastWriteErr = err
-		return
+		return nil, false
 	}
 	st.last = time.Now()
 	st.dirty = false
+	return raw, true
+}
+
+// flushAsync asks the single background writer to publish the document.
+//
+// P31-168: this is what a STATE TRANSITION uses instead of writeLocked, so the
+// peer's acknowledgement (peer_hello, or the down row an operator is already
+// reading in memory) never waits on fsync. Caller holds st.mu; the writer
+// goroutine starts here and immediately blocks on st.mu until the caller
+// unlocks, so the first snapshot it takes contains this transition.
+func (st *serversStore) flushAsync() {
+	st.flushOnce.Do(func() {
+		st.flushCh = make(chan struct{}, 1)
+		go st.flushLoop(st.flushCh)
+	})
+	select {
+	case st.flushCh <- struct{}{}:
+	default: // a write is already queued; it will publish this state too
+	}
+}
+
+// flushLoop drains signals and writes the newest document, taking the snapshot
+// under st.mu and doing the encode/fsync outside it.
+func (st *serversStore) flushLoop(ch chan struct{}) {
+	for range ch {
+		st.mu.Lock()
+		raw, ok := st.snapshotLocked(true)
+		st.mu.Unlock()
+		if !ok {
+			continue
+		}
+		st.writeMu.Lock()
+		err := writeFileAtomic(st.path, raw, 0o600)
+		st.writeMu.Unlock()
+		st.mu.Lock()
+		st.lastWriteErr = err
+		if err != nil {
+			st.dirty = true
+		}
+		st.mu.Unlock()
+		if err != nil {
+			log.Printf("[servers] servers.json write: %v", err)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -927,7 +1026,10 @@ func (s *Server) peerRegistered(session *relaySession) {
 	st.doc.Peers[pid] = rec
 	st.evictLocked()
 	st.dirty = true
-	st.writeLocked(true) // a state transition is flushed at once
+	// P31-168: the transition the peer is told about is this in-memory one.
+	// The durable write is queued on the single background writer, so
+	// peer_hello is not gated on fsync.
+	st.flushAsync()
 	st.mu.Unlock()
 
 	log.Printf("[servers] peer up id=%s link=%s listen=%s", pid, session.relayID, rec.ListenAddrRaw)
@@ -1066,7 +1168,9 @@ func (s *Server) peerLost(session *relaySession, reason string) {
 	rec.MaxAgents = nil
 	st.evictLocked()
 	st.dirty = true
-	st.writeLocked(true)
+	// P31-168: same rule as peerRegistered — the down row is visible in memory
+	// (which is what /api/v1/servers reads) before the durable write is queued.
+	st.flushAsync()
 	st.mu.Unlock()
 
 	log.Printf("[servers] peer down id=%s link=%s reason=%s last_seen=%s", pid, session.relayID, reason, rec.LastSeen)
@@ -1153,7 +1257,7 @@ func (st *serversStore) evictLocked() {
 		return
 	}
 	type aged struct {
-		id   string
+		id    string
 		since time.Time
 	}
 	down := []aged{}
