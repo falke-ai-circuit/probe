@@ -461,8 +461,10 @@ export const api = {
       `/flows/${id}/unassign`,
       { method: 'POST', body: JSON.stringify({ agent_id: agentID }) }
     ),
+  // P31-157: a relayed agent's id is a path (relay/fwd-srv-073dd2f8/balrog-win),
+  // so the id segment must be encoded or the router sees four segments -> 404.
   listAgentFlows: (agentID: string) =>
-    apiFetch<FlowRecord[]>(`/agents/${agentID}/flows`),
+    apiFetch<FlowRecord[]>(`/agents/${encodeURIComponent(agentID)}/flows`),
   listFlowRuns: (flowID?: string) =>
     apiFetch<FlowRun[]>(`/flow-runs${flowID ? `?flow_id=${flowID}` : ''}`),
   listFlowTemplates: () => apiFetch<FlowTemplate[]>('/flow-templates'),
@@ -481,26 +483,30 @@ export const api = {
     if (opts?.limit) params.set('limit', String(opts.limit))
     const qs = params.toString()
     return apiFetch<SurveyEvent[]>(
-      `/agents/${agentID}/survey${qs ? `?${qs}` : ''}`
+      `/agents/${encodeURIComponent(agentID)}/survey${qs ? `?${qs}` : ''}`
     )
   },
 
-  // Sensor subsystem (v1.14.0) — agent-side catalog + assignment
+  // Sensor subsystem (v1.14.0) — agent-side catalog + assignment.
+  // P31-157: the id segment is encoded like every other /agents/ site; `name`
+  // is encoded too — catalog names are plain identifiers today, so encoding is
+  // a no-op on them, and it stops a namespaced name ("disk/io") from splitting
+  // the segment. The server validates names regardless.
   getAgentSensors: (agentID: string) =>
-    apiFetch<SensorAssignment>(`/agents/${agentID}/sensors`),
+    apiFetch<SensorAssignment>(`/agents/${encodeURIComponent(agentID)}/sensors`),
   setAgentSensors: (agentID: string, assignment: Partial<SensorAssignment>) =>
-    apiFetch<SensorAssignment>(`/agents/${agentID}/sensors`, {
+    apiFetch<SensorAssignment>(`/agents/${encodeURIComponent(agentID)}/sensors`, {
       method: 'PUT',
       body: JSON.stringify(assignment),
     }),
   enableSensor: (agentID: string, name: string, args?: Record<string, string>) =>
     apiFetch<{ enabled: string; sensor: string; agent_id: string }>(
-      `/agents/${agentID}/sensors/${name}/enable`,
+      `/agents/${encodeURIComponent(agentID)}/sensors/${encodeURIComponent(name)}/enable`,
       { method: 'POST', body: JSON.stringify({ args: args || {} }) }
     ),
   disableSensor: (agentID: string, name: string) =>
     apiFetch<{ enabled: string; sensor: string; agent_id: string }>(
-      `/agents/${agentID}/sensors/${name}/disable`,
+      `/agents/${encodeURIComponent(agentID)}/sensors/${encodeURIComponent(name)}/disable`,
       { method: 'POST' }
     ),
 
