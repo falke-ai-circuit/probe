@@ -30,8 +30,15 @@ type oldAgent struct {
 	hashed  int
 }
 
-func (o *oldAgent) WriteMessage(int, []byte) error { return nil }
-func (o *oldAgent) Close() error                   { return nil }
+func (o *oldAgent) WriteMessage(mt int, data []byte) error {
+	env, err := openShimAgentFrame(o.srv, mt, data)
+	if err != nil {
+		return err
+	}
+	return o.handle(env)
+}
+
+func (o *oldAgent) Close() error { return nil }
 
 func (o *oldAgent) WriteJSON(v interface{}) error {
 	raw, _ := json.Marshal(v)
@@ -39,6 +46,12 @@ func (o *oldAgent) WriteJSON(v interface{}) error {
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil
 	}
+	return o.handle(env)
+}
+
+// handle answers one frame whatever wrote it (text or sealed binary — P31-166
+// agent_shim_test.go).
+func (o *oldAgent) handle(env protocol.Envelope) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	var res interface{}

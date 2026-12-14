@@ -131,6 +131,19 @@ type uplinkState struct {
 	secTranscript string
 }
 
+// upstreamPeerSnapshot returns the identity the upstream last introduced
+// itself with, or nil before it has. A copy, so the caller cannot hold the
+// status mutex or mutate the retained value.
+func (r *Relay) upstreamPeerSnapshot() *PeerHello {
+	r.statusMu.Lock()
+	defer r.statusMu.Unlock()
+	if r.uplink.peer == nil {
+		return nil
+	}
+	cp := *r.uplink.peer
+	return &cp
+}
+
 func (r *Relay) recordPeerHello(peer *PeerHello) {
 	if peer == nil {
 		return

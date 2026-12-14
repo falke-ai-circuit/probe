@@ -122,6 +122,18 @@ func p2107Session(srv *Server, relayID string) *relaySession {
 	return srv.relays[relayID]
 }
 
+// p2107ListenerUp reports whether a relay's downstream listener answers its
+// health probe. The relay registers upstream BEFORE it binds the listener, so
+// this is the only readiness signal a dial can rely on.
+func p2107ListenerUp(port int) bool {
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/health", port))
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
 // p2107Wait polls until cond is true or the budget expires, then fails naming
 // the observable it was waiting for.
 func p2107Wait(t *testing.T, budget time.Duration, what string, cond func() bool) {
@@ -322,14 +334,22 @@ func TestP2107_RotationReformsOneNodeOnly(t *testing.T) {
 	portA := p2106FreePort(t)
 	portB := p2106FreePort(t)
 
-	relayA := relay.New(relay.Config{UpstreamURL: wsURL, ListenAddr: fmt.Sprintf("127.0.0.1:%d", portA), Token: "test-token", RelayID: "relay-a", MaxAgents: 10, AllowAnyDownstream: true})
-	relayB := relay.New(relay.Config{UpstreamURL: wsURL, ListenAddr: fmt.Sprintf("127.0.0.1:%d", portB), Token: "test-token", RelayID: "relay-b", MaxAgents: 10, AllowAnyDownstream: true})
+	relayA := relay.New(relay.Config{UpstreamURL: wsURL, ListenAddr: fmt.Sprintf("127.0.0.1:%d", portA), Token: "test-token", RelayID: "relay-a", MaxAgents: 10, AllowAnyDownstream: true, HostID: "host-a"})
+	relayB := relay.New(relay.Config{UpstreamURL: wsURL, ListenAddr: fmt.Sprintf("127.0.0.1:%d", portB), Token: "test-token", RelayID: "relay-b", MaxAgents: 10, AllowAnyDownstream: true, HostID: "host-b"})
 	go func() { _ = relayA.Run() }()
 	go func() { _ = relayB.Run() }()
 	t.Cleanup(func() { relayA.Stop(); relayB.Stop() })
 
 	p2107Wait(t, 10*time.Second, "both relays registered", func() bool {
 		return p2107Session(srv, "relay-a") != nil && p2107Session(srv, "relay-b") != nil
+	})
+
+	// P31-166: registration precedes the downstream listener in relay.Run, so a
+	// session in the registry does not mean the port accepts yet. Wait for the
+	// listener itself; otherwise this cell measures a startup race and reports
+	// "connection refused" as a rotation defect.
+	p2107Wait(t, 10*time.Second, "both downstream listeners accepting", func() bool {
+		return p2107ListenerUp(portA) && p2107ListenerUp(portB)
 	})
 
 	// Two downstream agents, one behind each relay, on their own sockets.

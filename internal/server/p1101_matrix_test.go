@@ -155,6 +155,17 @@ func TestBuildMatrix(t *testing.T) {
 func TestBuildMatrixMissingTargetFailsLoud(t *testing.T) {
 	bm := NewBuilderManager("", t.TempDir())
 
+	// P31-166 — hermetic toolchain: buildTarget stats cmd.Path before it runs
+	// anything, and the manager's default is one deployment's absolute path.
+	// The cell under test is the MISSING ARTIFACT, not the missing compiler,
+	// so point the manager at a file that exists: with the runner stubbed, the
+	// stat is the only thing the host can decide here.
+	goBin := filepath.Join(t.TempDir(), "go")
+	if err := os.WriteFile(goBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("fixture toolchain: %v", err)
+	}
+	bm.SetGoBinPath(goBin)
+
 	orig := buildRunner
 	buildRunner = func(*exec.Cmd) ([]byte, error) {
 		return []byte("looks fine"), nil // exit 0, writes nothing

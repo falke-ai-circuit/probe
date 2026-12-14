@@ -121,6 +121,15 @@ type Config struct {
 	MaxAgents   int    // max concurrent downstream agents (default 100)
 	MaxPerIP    int    // max connections per IP (default 10)
 	RelayID     string // relay identifier (auto-generated if empty)
+	// HostID is the host identity this relay DECLARES to its upstream for
+	// topology dedup (P30-01). Empty means os.Hostname() — the honest default,
+	// because the value is a claim about the box, not a fleet credential. Set
+	// it when the hostname is not the identity that distinguishes the node:
+	// several relay daemons under one hostname (containers, CI rigs, two
+	// listeners on one box). An upstream admits ONE uplink per host id
+	// (P30-17), so two relays that must both appear must not declare the same
+	// host.
+	HostID string
 	// P19-01: admit downstream agents without any shared token. The default
 	// flips: an empty AgentTokens now refuses to run unless this is set.
 	AllowAnyDownstream bool
@@ -433,7 +442,12 @@ func (r *Relay) adoptUpstream(idx int, conn *websocket.Conn) error {
 	// already lists this host under another id (a peer registration) can
 	// prove the two are one box instead of drawing it twice. Hostname is the
 	// honest source: it is a claim about the box, not a fleet credential.
-	hostID, _ := os.Hostname()
+	// P31-166: HostID lets a deployment say which box this is when the
+	// hostname cannot — the value is the same claim, made explicitly.
+	hostID := strings.TrimSpace(r.cfg.HostID)
+	if hostID == "" {
+		hostID, _ = os.Hostname()
+	}
 	reg := ControlMessage{
 		Type:    "relay_register",
 		RelayID: relayID,
@@ -992,6 +1006,24 @@ func (r *Relay) handleNestedRelay(conn *websocket.Conn, ctrl *ControlMessage, ip
 		listenAddr = ctrl.Metadata.ListenAddr
 	}
 	r.nestedUp(nestedRelayID, listenAddr)
+
+	// P31-166 — ANSWER THE REGISTRATION. The dialing side sends relay_register
+	// and then waits ONE control frame on channel 0 (refusalAnswerTimeout, 5s);
+	// nothing here ever wrote one, so a nested relay died on its own dial
+	// timeout while this side counted the link up and carried its channels —
+	// measured by TestP2108_TwoHopChain. The answer names the peer the nested
+	// relay is actually joining (our upstream's identity, once it introduced
+	// itself); before that it names this relay, so acceptance never depends on
+	// which of the two introductions happened to land first.
+	hello := r.upstreamPeerSnapshot()
+	if hello == nil {
+		hello = &PeerHello{ID: r.cfg.RelayID, Name: r.cfg.RelayID, Version: version.Wire()}
+	}
+	if frame, err := MakeControlFrame(r.magic, ControlMessage{Type: "peer_hello", Peer: hello}); err == nil {
+		_ = conn.WriteMessage(websocket.BinaryMessage, frame)
+	} else {
+		log.Printf("[relay] nested relay %s: could not author the registration answer: %v", nestedRelayID, err)
+	}
 
 	// We treat the nested relay as a sub-multiplexer. Messages from the nested
 	// relay are framed with the nested relay's magic + channel IDs. We need to

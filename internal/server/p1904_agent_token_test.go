@@ -42,14 +42,28 @@ type p1904rotateAgent struct {
 	sent int
 }
 
-func (f *p1904rotateAgent) WriteMessage(int, []byte) error { return nil }
-func (f *p1904rotateAgent) Close() error                   { return nil }
+func (f *p1904rotateAgent) WriteMessage(mt int, data []byte) error {
+	env, err := openShimAgentFrame(f.srv, mt, data)
+	if err != nil {
+		return err
+	}
+	return f.handle(env)
+}
+
+func (f *p1904rotateAgent) Close() error { return nil }
+
 func (f *p1904rotateAgent) WriteJSON(v interface{}) error {
 	raw, _ := json.Marshal(v)
 	var env protocol.Envelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return err
 	}
+	return f.handle(env)
+}
+
+// handle records the rotate envelope whatever wrote it (text or sealed binary —
+// P31-166 agent_shim_test.go).
+func (f *p1904rotateAgent) handle(env protocol.Envelope) error {
 	if env.Type == protocol.TypeAuthRefresh || env.Type == protocol.TypeTokenRotate {
 		f.mu.Lock()
 		f.sent++

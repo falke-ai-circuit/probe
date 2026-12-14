@@ -108,6 +108,11 @@ func p2108StartRelay(t *testing.T, upstreamURL, relayID string) (*relay.Relay, s
 
 		// P19-01: this rig pins chain identity, not downstream admission.
 		AllowAnyDownstream: true,
+
+		// P31-166: the two-hop cells run both relays on one host, and an
+		// upstream admits one uplink per declared host id (P30-17). Each relay
+		// names the box it stands for, so the chain is drawn as two nodes.
+		HostID: "host-" + relayID,
 	})
 	go func() {
 		if err := r.Run(); err != nil && !strings.Contains(err.Error(), "Server closed") {

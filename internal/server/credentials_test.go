@@ -42,8 +42,15 @@ type fakeAgent struct {
 	jobLog string
 }
 
-func (f *fakeAgent) WriteMessage(int, []byte) error { return nil }
-func (f *fakeAgent) Close() error                   { return nil }
+func (f *fakeAgent) WriteMessage(mt int, data []byte) error {
+	env, err := openShimAgentFrame(f.srv, mt, data)
+	if err != nil {
+		return err
+	}
+	return f.handle(env)
+}
+
+func (f *fakeAgent) Close() error { return nil }
 
 func (f *fakeAgent) WriteJSON(v interface{}) error {
 	raw, _ := json.Marshal(v)
@@ -51,6 +58,12 @@ func (f *fakeAgent) WriteJSON(v interface{}) error {
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return err
 	}
+	return f.handle(env)
+}
+
+// handle is the agent's half of one frame, whatever wrote it (text or sealed
+// binary — P31-166 agent_shim_test.go).
+func (f *fakeAgent) handle(env protocol.Envelope) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch env.Type {

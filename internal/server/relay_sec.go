@@ -504,6 +504,26 @@ func (s *Server) runRelayedHandshake(sess *relaySession, vc *virtualConn, hello 
 		sealedKey: composed,
 		recordL3: func(hf secHelloFrame, keys *session.L3RoleKeys) error {
 			_, err := s.recordRelayedL3Session(sess.relayID, hf, keys, vc)
+			if err == nil {
+				// P31-166 — PUBLISH THE PHASE WHEN THE RECORD LANDS, NOT WHEN
+				// THE EXCHANGE RETURNS. "sealed-pending-registration" means the
+				// finish verified and the L3 record is installed, and that is
+				// exactly the state here. Leaving it unpublished until
+				// negotiateSealedHandshakeOver returns left a window in which
+				// the record existed and the phase still said "handshaking":
+				// the peer, whose sec_sealed ack is written at the END of that
+				// function, could send its registration inside the window and
+				// dispatchRelayedHandshake — seeing "handshaking" — tried to
+				// open it under the fleet key, failed, and DROPPED it. The
+				// peer was then never admitted while the record it negotiated
+				// stayed installed; TestP3180_ShapeDoorDropsRecord measures
+				// the drop (its registration never reaches the shape arm).
+				vc.secMu.Lock()
+				vc.secComposed = composed
+				vc.secBound = hf.AgentID
+				vc.secPhase = secPhaseSealedPendingRegistration
+				vc.secMu.Unlock()
+			}
 			return err
 		},
 		dropL3: func() { s.dropL3Session(composed) },
