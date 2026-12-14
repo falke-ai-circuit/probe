@@ -491,7 +491,10 @@ export const api = {
   // P31-157: the id segment is encoded like every other /agents/ site; `name`
   // is encoded too — catalog names are plain identifiers today, so encoding is
   // a no-op on them, and it stops a namespaced name ("disk/io") from splitting
-  // the segment. The server validates names regardless.
+  // the segment. Encoding is transport hygiene only, not a name check: the
+  // server stores the decoded segment as-is — internal/server/sensor_assignments.go
+  // SensorAssignmentManager.EnableSensor writes a.Sensors[sensorName] with no
+  // catalog lookup and no validation.
   getAgentSensors: (agentID: string) =>
     apiFetch<SensorAssignment>(`/agents/${encodeURIComponent(agentID)}/sensors`),
   setAgentSensors: (agentID: string, assignment: Partial<SensorAssignment>) =>
