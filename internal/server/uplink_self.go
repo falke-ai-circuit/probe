@@ -52,6 +52,16 @@ type uplinkReading struct {
 	// link that never dialled negotiated nothing — which the codebase reports
 	// as plaintext, never as sealed-by-default (secStateOf's rule).
 	SecState string
+	// Aliases are the OTHER ids this hop is addressable by on the graph this
+	// reading is about to feed (P31-153). One hop has two ids: the id its peer
+	// publishes for itself in peer_hello (To, the node the edge points at) and
+	// the id THIS server's link registers under upstream (`fwd-…`, the id a
+	// mirror edge's `from` names). Locally both ids describe one link, so the
+	// node assembled from this reading must carry the second as an alias — the
+	// same shape the merge at api_v1_phase4.go:168 produces when both ids
+	// arrive as relay SESSIONS. Without it nothing on the local graph answers
+	// to the forwarder id, and every edge naming it dangles.
+	Aliases []string
 }
 
 // selfUplinks returns every uplink THIS server dials, read from the objects
@@ -81,9 +91,21 @@ func (s *Server) selfUplinks() []uplinkReading {
 			continue
 		}
 		if at, ok := index[key]; ok {
+			// P31-153: the reading that LOSES still names something — its own
+			// graph id, and whatever link id it carries — and one address seen
+			// twice is one hop under two ids. Discarding it whole is how the
+			// forwarder id vanished from the local node: the surviving reading
+			// was the peer's, whose `fwd-…` counterpart lived only in the
+			// dropped one's mirror records. The ids are carried over first, so
+			// they survive the live-wins swap below.
+			aliases := sortUnique(append(merged[at].Aliases, r.Aliases...))
+			if id := graphNodeID(r.To); id != "" && id != merged[at].To {
+				aliases = sortUnique(append(aliases, id))
+			}
 			if merged[at].State != "up" && r.State == "up" {
 				merged[at] = r
 			}
+			merged[at].Aliases = aliases
 			continue
 		}
 		index[key] = len(merged)
@@ -91,6 +113,20 @@ func (s *Server) selfUplinks() []uplinkReading {
 	}
 	sort.Slice(merged, func(i, j int) bool { return merged[i].Upstream < merged[j].Upstream })
 	return merged
+}
+
+// graphNodeID reports an id a peer actually registered under, or "" when the
+// value is only an address stand-in. uplinkNodeIdentity falls back to
+// "uplink:<url>" (and the legacy loopback read to "relay:<addr>") when no
+// peer_hello has ever arrived; those are labels for an unclaimed hop, not ids
+// any peer answers to. Publishing one as an alias would let an edge resolve to
+// a name no session ever held (P31-153).
+func graphNodeID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" || strings.HasPrefix(id, "uplink:") || strings.HasPrefix(id, "relay:") {
+		return ""
+	}
+	return id
 }
 
 // forwarderUplinkReading renders the forward policy's own link. ok=false means
@@ -126,6 +162,15 @@ func (s *Server) forwarderUplinkReading() (uplinkReading, bool) {
 		r.StateReason = lastErr
 	}
 	r.To, r.Name = uplinkNodeIdentity(r)
+	// P31-153: the link's OWN registration id is the hop's second name. The
+	// peer_hello above names the hop as its peer calls it; this names it as the
+	// upstream knows this server's link. Both are ids on the SAME link, so the
+	// node built from this reading carries this one as an alias. A link that
+	// never dialled keeps no link id claim here: the forwarder object exists
+	// but nothing was registered — absence stays absence.
+	if id := f.linkIdentity(); id != "" && id != r.To {
+		r.Aliases = sortUnique(append(r.Aliases, id))
+	}
 	return r, true
 }
 

@@ -288,6 +288,14 @@ func (f *UplinkForwarder) upstreamSecReading() (state, peerFP, transcript string
 	return f.upstreamSecState, f.upstreamSecPeerFP, f.upstreamSecTranscript
 }
 
+// linkIdentity is the id this link registers under at its upstream — the
+// SECOND name of one hop (P31-153). The peer_hello the same link receives
+// carries the first (the peer's own id); a mirror record's `via` carries this
+// one, and the graph has to know they name one link. Immutable after
+// construction (NewUplinkForwarder sets it once), so it is read without a lock:
+// no writer exists after the forwarder is published to the server.
+func (f *UplinkForwarder) linkIdentity() string { return f.linkID }
+
 // selfUplinkReading reports this forwarder's own link for the server's network
 // view (P30-20). It is the only object that knows both facts the operator came
 // to look at: the URL this process dials, and whether the socket is live right

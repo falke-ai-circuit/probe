@@ -204,12 +204,7 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 	// Add edges for relayed agents. This runs after every node exists so an
 	// edge can name the canonical parent of a merged node rather than the
 	// alias id (acceptance C: no edge names a node that is not in `nodes`).
-	aliasParent := make(map[string]string, len(nodes))
-	for _, n := range nodes {
-		for _, a := range n.Aliases {
-			aliasParent[a] = n.ID
-		}
-	}
+	aliasParent := aliasParents(nodes)
 	for i := range nodes {
 		for _, child := range nodes[i].Children {
 			parent := nodes[i].ID
@@ -235,11 +230,21 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 	//
 	// A server that dials NOTHING gets no edge — absence stays absence.
 	for _, u := range s.selfUplinks() {
-		known := make(map[string]bool, len(nodes))
-		for _, n := range nodes {
-			known[n.ID] = true
+		// P31-153: this is where the LOCAL relay node's aliases are assembled,
+		// and until this unit they were assembled nowhere — the node was built
+		// bare, so nothing on this graph answered to the id the same hop's
+		// forward link registers under (`fwd-…`). The reading carries that id
+		// (uplink_self.go: forwarderUplinkReading + the merge in selfUplinks),
+		// and publishing it here is the local twin of the merge at :168: one
+		// hop, two ids, the node owns one and aliases the other.
+		at := -1
+		for i := range nodes {
+			if nodes[i].ID == u.To {
+				at = i
+				break
+			}
 		}
-		if !known[u.To] {
+		if at < 0 {
 			nodes = append(nodes, TopologyNode{
 				ID:      u.To,
 				Type:    "relay",
@@ -247,6 +252,13 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 				Active:  u.State == "up",
 				Version: u.Version,
 			})
+			at = len(nodes) - 1
+		}
+		for _, a := range u.Aliases {
+			if a == "" || a == nodes[at].ID {
+				continue
+			}
+			nodes[at].Aliases = sortUnique(append(nodes[at].Aliases, a))
 		}
 		edges = append(edges, TopologyEdge{
 			From:        "server",
@@ -377,6 +389,11 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 			node.ForwardPolicy = policy
 		}
 		nodes = append(nodes, node)
+		// P31-153: keep the "already on the graph" map current — the mirror
+		// loop below asks it, and a map snapshotted before this append says a
+		// directly-registered agent is absent, which is how one agent that is
+		// also forwarded upstream got a second node.
+		knownNode[agentInfo.AgentID] = true
 		edges = append(edges, TopologyEdge{
 			From: "server",
 			To:   agentInfo.AgentID,
@@ -388,7 +405,34 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 	// server's UI as relayed=true with the link that carries it, and the edge
 	// is named relayed rather than direct. It has no connection and no write
 	// path: it renders state, it does not accept commands.
+	//
+	// P31-153: two rules, both already stated elsewhere in this handler —
+	// one host, one node (P30-01 / P30-16).
+	//
+	//   - An agent that is ALREADY on the graph (a direct registration, or a
+	//     child of a relay node) is visible with its true parent. The mirror
+	//     record is this server's bookkeeping of the link that carries it
+	//     upstream, not a second agent: measured on Radxa as nodes
+	//     [server, srv-5d0d34e2, balrog-win, balrog-win] for ONE agent that
+	//     connects here and is forwarded through one local relay hop.
+	//   - When the agent is NOT otherwise on the graph the mirror node is its
+	//     only representation, so its `from` must be a node id. The link id
+	//     folds through the alias map (the hop's node carries it — see the
+	//     uplink loop above), and if the link has never declared an id the edge
+	//     names this server, which is where the link is held: a mirror must not
+	//     invent a parent that is not in `nodes`.
+	aliasParent = aliasParents(nodes)
 	for _, m := range s.MirroredAgents() {
+		if knownNode[m.AgentID] {
+			continue
+		}
+		from := m.Via
+		if canon, ok := aliasParent[m.Via]; ok {
+			from = canon
+		}
+		if !knownNode[from] {
+			from = "server"
+		}
 		nodes = append(nodes, TopologyNode{
 			ID:      m.AgentID,
 			Type:    "agent",
@@ -397,8 +441,9 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 			Via:     m.Via,
 			Active:  m.UpstreamLive,
 		})
+		knownNode[m.AgentID] = true
 		edges = append(edges, TopologyEdge{
-			From: m.Via,
+			From: from,
 			To:   m.AgentID,
 			Type: "relayed",
 		})
@@ -412,6 +457,27 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 			"edges": edges,
 		},
 	})
+}
+
+// aliasParents indexes every node id a node answers to as an ALIAS onto the
+// node's canonical id, so an edge that names the alias can be drawn from the
+// node the operator reads (acceptance C: no edge names an id that is not in
+// `nodes`).
+//
+// It is called twice in handleV1Topology because the graph grows in stages: the
+// relay-child edges are emitted before this server's own uplink nodes exist, and
+// the mirror edges after (P31-153) — a map built once would miss the aliases the
+// uplink loop publishes.
+func aliasParents(nodes []TopologyNode) map[string]string {
+	out := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		for _, a := range n.Aliases {
+			if a != "" && a != n.ID {
+				out[a] = n.ID
+			}
+		}
+	}
+	return out
 }
 
 // mustMarshalRawV1 marshals a value to json.RawMessage (for API v1 handlers).
