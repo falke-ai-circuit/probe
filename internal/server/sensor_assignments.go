@@ -5,10 +5,31 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"sync"
 
 	"github.com/falke-ai-circuit/probe/internal/agent"
 )
+
+// unknownSensorNames is the ONE catalogue predicate for every write path: it
+// returns the entries of names that the server binary's sensor registry does
+// not know, sorted so the refusal body is deterministic. Both the single-sensor
+// enable path (handleV1EnableSensor) and the wholesale assignment PUT
+// (handleV1SetAgentSensors) refuse a request that names an unknown sensor:
+// storing one would create an assignment no agent can read. Disable is
+// deliberately exempt (see handleV1DisableSensor) — it must be able to write an
+// enabled=false tombstone for a name that has left the catalogue.
+func unknownSensorNames(names []string) []string {
+	var unknown []string
+	for _, name := range names {
+		if !agent.HasSensor(name) {
+			unknown = append(unknown, name)
+		}
+	}
+	sort.Strings(unknown)
+	return unknown
+}
+
 // v1WrapSensorHandler wraps a handler that takes agentID + sensorName
 // path parameters. Mirrors v1WrapFlowHandler and v1WrapAgentHandler.
 func (s *Server) v1WrapSensorHandler(action string, h func(http.ResponseWriter, *http.Request, string, string)) http.HandlerFunc {
@@ -91,8 +112,9 @@ func (m *SensorAssignmentManager) Set(a *SensorAssignment) error {
 }
 
 // EnableSensor sets one sensor to enabled for an agent. It stores the name
-// as given: the catalog check lives in the HTTP handler
-// (handleV1EnableSensor), not here, so a name that has left the catalog can
+// as given: the catalog check lives in the HTTP handlers
+// (handleV1EnableSensor for the single enable, handleV1SetAgentSensors for the
+// wholesale PUT), not here, so a name that has left the catalog can
 // still be disabled later (DisableSensor is deliberately unchecked too — see
 // that handler's comment).
 func (m *SensorAssignmentManager) EnableSensor(agentID, sensorName string, args map[string]string) error {
@@ -161,6 +183,17 @@ func (s *Server) handleV1GetAgentSensors(w http.ResponseWriter, r *http.Request,
 
 // handleV1SetAgentSensors replaces the sensor assignment for an agent.
 // Writes a raw JSON body for the same reason as handleV1GetAgentSensors.
+//
+// The replacement is all-or-nothing: every name in the body must exist in the
+// server's sensor registry, or the request is refused with 400 naming the
+// unknown entries and the stored assignment is left untouched. Validation is
+// cheap here because the write is already one atomic map replace
+// (SensorAssignmentManager.Set), so a per-name partial apply would have to
+// invent merge semantics the manager does not have and would leave the store
+// matching neither the body nor its previous state. A stale key that has left
+// the catalogue can still be dropped by omitting it from a later PUT. The
+// check is the same predicate the enable path uses (unknownSensorNames) — the
+// enable guard must not be reachable around via this wholesale route.
 func (s *Server) handleV1SetAgentSensors(w http.ResponseWriter, r *http.Request, agentID string) {
 	if _, ok := s.v1CheckAuth(w, r, "exec"); !ok {
 		return
@@ -188,6 +221,16 @@ func (s *Server) handleV1SetAgentSensors(w http.ResponseWriter, r *http.Request,
 		}
 	}
 	a.AgentID = agentID
+	names := make([]string, 0, len(a.Sensors))
+	for name := range a.Sensors {
+		names = append(names, name)
+	}
+	if unknown := unknownSensorNames(names); len(unknown) > 0 {
+		writeErrorDetail(w, http.StatusBadRequest, "BAD_REQUEST",
+			fmt.Sprintf("unknown sensor(s) %q", unknown),
+			map[string]interface{}{"sensors": unknown})
+		return
+	}
 	if err := s.sensorAssign.Set(&a); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -221,7 +264,7 @@ func (s *Server) handleV1EnableSensor(w http.ResponseWriter, r *http.Request, ag
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "sensor assignment not available"})
 		return
 	}
-	if !agent.HasSensor(sensorName) {
+	if unknown := unknownSensorNames([]string{sensorName}); len(unknown) > 0 {
 		writeErrorDetail(w, http.StatusBadRequest, "BAD_REQUEST",
 			fmt.Sprintf("unknown sensor %q", sensorName),
 			map[string]interface{}{"sensor": sensorName})

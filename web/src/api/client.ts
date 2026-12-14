@@ -492,9 +492,13 @@ export const api = {
   // is encoded too — catalog names are plain identifiers today, so encoding is
   // a no-op on them, and it stops a namespaced name ("disk/io") from splitting
   // the segment. Encoding is transport hygiene only, not a name check: the
-  // server stores the decoded segment as-is — internal/server/sensor_assignments.go
-  // SensorAssignmentManager.EnableSensor writes a.Sensors[sensorName] with no
-  // catalog lookup and no validation.
+  // server checks every name against its own sensor registry and refuses an
+  // unknown one with 400 before anything is stored — internal/server/
+  // sensor_assignments.go handleV1EnableSensor (:267) for a single enable, and
+  // handleV1SetAgentSensors (:228) for this wholesale PUT, whose body is
+  // all-or-nothing (one unknown key rejects the whole map). The manager's
+  // EnableSensor still writes verbatim by design: disable must be able to
+  // tombstone a name that has left the catalog.
   getAgentSensors: (agentID: string) =>
     apiFetch<SensorAssignment>(`/agents/${encodeURIComponent(agentID)}/sensors`),
   setAgentSensors: (agentID: string, assignment: Partial<SensorAssignment>) =>

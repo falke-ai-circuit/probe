@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -66,6 +67,39 @@ func wantSensorRefusal(t *testing.T, rec *httptest.ResponseRecorder, mustName st
 		t.Errorf("error message must name the offending sensor %q, got %q", mustName, resp.Error.Message)
 	}
 	return resp.Error
+}
+
+// sensorPut issues an authenticated PUT of a whole assignment, the way the
+// UI's setAgentSensors does (web/src/api/client.ts) — note that the client
+// sends the map unencoded: the keys are JSON object keys, not path segments.
+func sensorPut(t *testing.T, srv *Server, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest("PUT", path, strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer test-token")
+	r.Header.Set("Content-Type", "application/json")
+	srv.mux.ServeHTTP(rec, r)
+	return rec
+}
+
+// sensorStateSnapshot deep-copies an agent's stored assignment. A cell that
+// asserts "the stored map is unchanged" must compare a value, not a pointer:
+// Assignment.Get returns the live *SensorAssignment, so a shallow copy would
+// pass even if the handler mutated the map in place.
+func sensorStateSnapshot(t *testing.T, srv *Server, agentID string) map[string]SensorState {
+	t.Helper()
+	out := make(map[string]SensorState)
+	for name, st := range srv.sensorAssign.Get(agentID).Sensors {
+		cp := SensorState{Enabled: st.Enabled}
+		if st.Args != nil {
+			cp.Args = make(map[string]string, len(st.Args))
+			for k, v := range st.Args {
+				cp.Args[k] = v
+			}
+		}
+		out[name] = cp
+	}
+	return out
 }
 
 // Cell (a): a name the server does not know is refused with 400, the body
@@ -177,5 +211,103 @@ func TestP31159_SensorDisableStoredUnknownNameNo500(t *testing.T) {
 	}
 	if st.Enabled {
 		t.Errorf("%q still enabled after disable", name)
+	}
+}
+
+// Cell (e): the sibling wholesale PUT is a write path too. A body containing a
+// name the registry does not know is refused with 400 naming it, and the stored
+// assignment is byte-identical before and after — the refusal precedes Set, so
+// the good-and-bad map is never applied.
+func TestP31159_SensorAssignRejectsUnknownName(t *testing.T) {
+	srv := newSensorTestServer(t)
+	const agentID = "agent-e"
+	const junk = "definitely_not_a_sensor"
+
+	if err := srv.sensorAssign.Set(&SensorAssignment{
+		AgentID: agentID,
+		Sensors: map[string]SensorState{
+			"memory_stats": {Enabled: true, Args: map[string]string{"note": "seeded"}},
+		},
+	}); err != nil {
+		t.Fatalf("seed assignment: %v", err)
+	}
+	before := sensorStateSnapshot(t, srv, agentID)
+
+	rec := sensorPut(t, srv, "/api/v1/agents/"+agentID+"/sensors",
+		`{"sensors":{"`+junk+`":{"enabled":true}}}`)
+	wantSensorRefusal(t, rec, junk)
+
+	after := sensorStateSnapshot(t, srv, agentID)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("refused PUT mutated the store: before %v, after %v", before, after)
+	}
+	if _, wrote := after[junk]; wrote {
+		t.Fatalf("unknown sensor %q was stored by the wholesale PUT", junk)
+	}
+}
+
+// Cell (f): a wholesale PUT of catalog names is still accepted and the stored
+// map matches the body exactly (enabled flags and args).
+func TestP31159_SensorAssignAcceptsCatalogNames(t *testing.T) {
+	srv := newSensorTestServer(t)
+	const agentID = "agent-f"
+	want := map[string]SensorState{
+		"process_detail": {Enabled: true},
+		"disk_usage":     {Enabled: true, Args: map[string]string{"path": "/"}},
+	}
+	for name := range want {
+		if !agent.HasSensor(name) {
+			t.Fatalf("test premise: %q is not in the agent sensor registry", name)
+		}
+	}
+
+	rec := sensorPut(t, srv, "/api/v1/agents/"+agentID+"/sensors",
+		`{"sensors":{"process_detail":{"enabled":true},`+
+			`"disk_usage":{"enabled":true,"args":{"path":"/"}}}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	got := sensorStateSnapshot(t, srv, agentID)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("stored map does not match the body: got %v, want %v", got, want)
+	}
+}
+
+// Cell (g): a mixed body (one catalog name, one junk name) is all-or-nothing —
+// 400 naming only the offending name, and the catalog name in the same body is
+// NOT applied. This is the recorded decision for partial bodies: the route is a
+// wholesale replace (SensorAssignmentManager.Set), so a per-name partial apply
+// would leave the store matching neither the body nor its previous state.
+func TestP31159_SensorAssignMixedIsAllOrNothing(t *testing.T) {
+	srv := newSensorTestServer(t)
+	const agentID = "agent-g"
+	const good = "process_detail"
+	const junk = "definitely_not_a_sensor"
+
+	if agent.HasSensor(junk) {
+		t.Fatalf("test premise: %q is registered; the point is a name outside the catalog", junk)
+	}
+	if err := srv.sensorAssign.Set(&SensorAssignment{
+		AgentID: agentID,
+		Sensors: map[string]SensorState{"memory_stats": {Enabled: true}},
+	}); err != nil {
+		t.Fatalf("seed assignment: %v", err)
+	}
+	before := sensorStateSnapshot(t, srv, agentID)
+
+	rec := sensorPut(t, srv, "/api/v1/agents/"+agentID+"/sensors",
+		`{"sensors":{"`+good+`":{"enabled":true},"`+junk+`":{"enabled":true}}}`)
+	errObj := wantSensorRefusal(t, rec, junk)
+	if strings.Contains(errObj.Message, good) {
+		t.Errorf("refusal named a catalog sensor %q: %q", good, errObj.Message)
+	}
+
+	after := sensorStateSnapshot(t, srv, agentID)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("mixed body was partially applied: before %v, after %v", before, after)
+	}
+	if _, wrote := after[good]; wrote {
+		t.Fatalf("catalog name %q from a refused mixed body was stored: %v", good, after)
 	}
 }
