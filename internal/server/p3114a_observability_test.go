@@ -21,7 +21,10 @@ package server
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -113,6 +116,32 @@ func p3114Quiesce(t *testing.T, srv *Server, conns ...*websocket.Conn) {
 	// One settle pass: the unregister path persists the registry just after it
 	// drops the connection, and that write must land before the directory goes.
 	time.Sleep(30 * time.Millisecond)
+}
+
+// p3114QuietStoreDir waits until dir stops changing for `quiet`, bounded by
+// budget. It exists because a server's writes outlive its sockets: the arrival
+// goroutine persists the identity row it minted after the connection is gone,
+// and testing's TempDir cleanup then meets a file arriving mid-RemoveAll.
+func p3114QuietStoreDir(dir string, quiet, budget time.Duration) {
+	deadline := time.Now().Add(budget)
+	var last string
+	stableSince := time.Now()
+	for time.Now().Before(deadline) {
+		var b strings.Builder
+		_ = filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+			if err != nil || info == nil {
+				return nil
+			}
+			fmt.Fprintf(&b, "%s:%d:%d;", p, info.Size(), info.ModTime().UnixNano())
+			return nil
+		})
+		if snap := b.String(); snap != last {
+			last, stableSince = snap, time.Now()
+		} else if time.Since(stableSince) >= quiet {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -365,6 +394,12 @@ func TestP3114A_PinSourceIsAdoptionNotFirstContact(t *testing.T) {
 	defer func() {
 		p3114Quiesce(t, srv, conn, bareConn)
 		cleanup()
+		// P31-166: persisting is not finished when the sockets are. Under a
+		// full-repo run this cell failed at testing's TempDir cleanup —
+		// "unlinkat ...: directory not empty" — because an arrival goroutine
+		// was still writing the identity row it had just minted. Wait for the
+		// DIRECTORY to go quiet; TempDir's RemoveAll runs after this defer.
+		p3114QuietStoreDir(dir, 100*time.Millisecond, 3*time.Second)
 	}()
 	if err := srv.SetAgentSec(AgentSecDual); err != nil {
 		t.Fatalf("SetAgentSec(dual): %v", err)
