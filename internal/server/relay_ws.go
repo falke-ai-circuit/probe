@@ -2343,15 +2343,17 @@ func (s *Server) processAgentMessage(session *relaySession, chanID uint32, agent
 		// therefore answered NO_FRAME forever on a live stream while exec
 		// through the same id returned in tens of milliseconds.
 		//
-		// Same key, same value, same shape as the direct arm: the frame IS
-		// env.Result, and last_stream_frame holds it verbatim so /stream-frame
-		// re-wraps the frame's own JSON rather than an envelope around it.
+		// Same value, same shape as the direct arm — but keyed by the STREAM the
+		// frame names (P31-167), not by the agent: `last_stream_frame` is
+		// last-writer-wins, and a relayed agent is exactly where two streams are
+		// most likely to run at once. The agent-level key survives only as the
+		// single-stream fallback inside storeStreamFrame.
 		//
 		// This arm is also the T2 exclusion: a frame is not a message, so it
 		// must not reach the msg_<millis> write below. A case arm returns to
 		// the read loop, which is what keeps it out — the default branch is
 		// never reached for stream_data.
-		s.sessions.SetMemory(agentID, "last_stream_frame", string(env.Result))
+		s.storeStreamFrame(agentID, env.Result)
 
 	default:
 		// Check if this is a response to a pending request

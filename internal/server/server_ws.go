@@ -910,8 +910,10 @@ func (s *Server) handleMessages(agentID string, conn *directConn) {
 			s.handleAgentUpdateResult(agentID, env)
 
 		case protocol.TypeStreamData:
-			// Agent sent a screen stream frame. Store as latest frame for polling.
-			s.sessions.SetMemory(agentID, "last_stream_frame", string(env.Result))
+			// Agent sent a screen stream frame. Store it under the STREAM that
+			// produced it (P31-167: the frame carries its own stream id, so two
+			// concurrent streams on one agent keep their own frames).
+			s.storeStreamFrame(agentID, env.Result)
 
 		default:
 			// Check if this is a response to a pending request (exec, fs_read, etc.)

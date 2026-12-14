@@ -511,6 +511,10 @@ func (s *Server) registerV1Routes() {
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/stream-start", s.handleV1StreamStart)
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/stream-stop", s.handleV1StreamStop)
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/stream-frame", s.handleV1StreamFrame)
+	// P31-167: a frame belongs to a STREAM. The stream-less route above answers
+	// the one-live-stream case; this route names the stream, which is the only
+	// way to poll two concurrent streams on one agent.
+	s.mux.HandleFunc("GET /api/v1/agents/{id}/stream-frame/{stream_id}", s.handleV1StreamFrameForStream)
 
 	// Input (mouse/keyboard) (v1)
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/pointer-click", s.handleV1PointerClick)

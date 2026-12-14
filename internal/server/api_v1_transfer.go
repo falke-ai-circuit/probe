@@ -361,37 +361,117 @@ func (s *Server) handleV1StreamStop(w http.ResponseWriter, r *http.Request) {
 	if writeAgentRefusal(w, resp) {
 		return
 	}
+	// P31-167: the frame outlives the capture unless the stop retires it, and a
+	// stopped stream that still serves its last frame is a stale read dressed as
+	// a live one. Only a stop the agent acknowledged reaches this line, so a
+	// refused or timed-out stop leaves the frame readable.
+	s.retireStreamFrame(agentID, params.StreamID)
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// handleV1StreamFrame returns the latest stream frame for an agent.
+// handleV1StreamFrame returns the latest stream frame for an agent WITHOUT
+// naming a stream.
 // GET /api/v1/agents/{id}/stream-frame
 // Lightweight polling endpoint — agent pushes frames via WebSocket, server stores
-// the latest one. Frontend polls this at the desired FPS.
+// the latest one per stream. Frontend polls this at the desired FPS.
+//
+// P31-167: one agent can run more than one stream, so this route answers only
+// the unambiguous case — the agent's single live stream (or, for an agent with
+// no per-stream frame, the legacy agent-level key). With two or more live
+// streams it refuses by name rather than serving whichever wrote last, which is
+// the defect P31-164R F1 measured; the stream-naming route below is how a
+// caller polls two of them.
 func (s *Server) handleV1StreamFrame(w http.ResponseWriter, r *http.Request) {
 	agentID := r.PathValue("id")
 	if _, ok := s.v1CheckAuth(w, r, "capture"); !ok {
 		return
 	}
 	// §5.5 row 5 / §5.6: a GET with no body. What it must refuse is a QUERY
-	// parameter, because that is where an operator would put a selector.
+	// parameter, because that is where an operator would put a selector. The
+	// stream selector is a path segment (§5.6 refuses — see the route in
+	// registerRoutes), not a query key.
 	if r.URL.RawQuery != "" {
+		s.refuseStreamFrameQuery(w, r)
+		return
+	}
+	frameJSON, live := s.latestStreamFrame(agentID)
+	if frameJSON == "" {
+		if len(live) > 1 {
+			writeErrorDetail(w, http.StatusConflict, streamFrameAmbiguousCode,
+				"more than one stream is live for this agent; poll the stream by id",
+				map[string]interface{}{
+					"reason":  streamFrameAmbiguousCode,
+					"allowed": allowStreamFrame,
+					"streams": live,
+					"ran":     false,
+				})
+			return
+		}
+		writeError(w, http.StatusNotFound, "NO_FRAME", "no stream frame available")
+		return
+	}
+	s.writeStreamFrame(w, frameJSON)
+}
+
+// handleV1StreamFrameForStream returns the latest frame of ONE stream.
+// GET /api/v1/agents/{id}/stream-frame/{stream_id}
+//
+// The stream id is a path segment, not a query parameter: §5.6 keeps selectors
+// out of the GET's query string, and a stream id is exactly the selector this
+// read needs.
+func (s *Server) handleV1StreamFrameForStream(w http.ResponseWriter, r *http.Request) {
+	agentID := r.PathValue("id")
+	streamID := strings.TrimSpace(r.PathValue("stream_id"))
+	if _, ok := s.v1CheckAuth(w, r, "capture"); !ok {
+		return
+	}
+	if r.URL.RawQuery != "" {
+		s.refuseStreamFrameQuery(w, r)
+		return
+	}
+	if streamID == "" {
 		writeErrorDetail(w, http.StatusBadRequest, protocol.ErrInvalidParams,
-			"stream-frame accepts no query parameters; a frame belongs to the stream bound at stream-start",
+			"stream_id is required; a frame belongs to the stream that produced it",
 			map[string]interface{}{
-				"reason":  protocol.ReasonUnknownField,
-				"field":   strings.SplitN(r.URL.RawQuery, "=", 2)[0],
-				"allowed": allowStreamFrame,
+				"reason":  protocol.ReasonStreamIDRequired,
+				"field":   "stream_id",
 				"ran":     false,
 			})
 		return
 	}
-	frameJSON := s.sessions.GetMemory(agentID, "last_stream_frame")
+	frameJSON := s.sessions.GetMemory(agentID, streamFrameKey(streamID))
 	if frameJSON == "" {
-		writeError(w, http.StatusNotFound, "NO_FRAME", "no stream frame available")
+		// Typed, and it names the stream: a stopped stream answers this instead
+		// of the last frame captured before the stop (P31-167 C3).
+		writeErrorDetail(w, http.StatusNotFound, "NO_FRAME",
+			"no frame for stream "+streamID,
+			map[string]interface{}{
+				"reason":    "NO_FRAME",
+				"stream_id": streamID,
+				"ran":       false,
+			})
 		return
 	}
-	// Parse the stored frame JSON and re-wrap in API envelope
+	s.writeStreamFrame(w, frameJSON)
+}
+
+// refuseStreamFrameQuery is row 5's refusal, shared by both frame routes so the
+// stream-naming route cannot become the query-parameter hole the row closes.
+func (s *Server) refuseStreamFrameQuery(w http.ResponseWriter, r *http.Request) {
+	writeErrorDetail(w, http.StatusBadRequest, protocol.ErrInvalidParams,
+		"stream-frame accepts no query parameters; name the stream in the path",
+		map[string]interface{}{
+			"reason":  protocol.ReasonUnknownField,
+			"field":   strings.SplitN(r.URL.RawQuery, "=", 2)[0],
+			"allowed": allowStreamFrame,
+			"ran":     false,
+		})
+}
+
+// writeStreamFrame re-wraps a stored frame's own JSON in the API envelope. The
+// store holds the frame verbatim, so this is the shape the frame had on the
+// wire, not an envelope around it.
+func (s *Server) writeStreamFrame(w http.ResponseWriter, frameJSON string) {
 	var frameObj interface{}
 	if err := json.Unmarshal([]byte(frameJSON), &frameObj); err != nil {
 		writeError(w, http.StatusInternalServerError, "PARSE_ERROR", "failed to parse frame")

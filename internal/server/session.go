@@ -1,6 +1,7 @@
 package server
 
 import (
+	"strings"
 	"sync"
 )
 
@@ -104,6 +105,51 @@ func (sm *SessionManager) GetMemory(agentID, key string) string {
 		}
 	}
 	return ""
+}
+
+// DeleteMemory removes every entry for one key from an agent's session. It is
+// how a value that has become untrue is retired — a stopped stream's frame
+// (P31-167) — as opposed to overwritten, which would leave the old value
+// readable until the next write. Returns whether anything was removed.
+func (sm *SessionManager) DeleteMemory(agentID, key string) bool {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	ctx, ok := sm.sessions[agentID]
+	if !ok {
+		return false
+	}
+	kept := ctx.Memories[:0]
+	removed := false
+	for _, m := range ctx.Memories {
+		if m.Key == key {
+			removed = true
+			continue
+		}
+		kept = append(kept, m)
+	}
+	ctx.Memories = kept
+	return removed
+}
+
+// MemoriesWithPrefix returns the keys of an agent's session memory that start
+// with prefix, each mapped to its current (last-written) value. Callers use it
+// to ask a question about a FAMILY of keys — "which streams does this agent
+// hold a frame for" (P31-167) — under one lock, rather than reading keys one at
+// a time and racing a writer in between.
+func (sm *SessionManager) MemoriesWithPrefix(agentID, prefix string) map[string]string {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	out := map[string]string{}
+	ctx, ok := sm.sessions[agentID]
+	if !ok {
+		return out
+	}
+	for _, m := range ctx.Memories {
+		if strings.HasPrefix(m.Key, prefix) {
+			out[m.Key] = m.Value
+		}
+	}
+	return out
 }
 
 // AddSkill adds a skill to an agent's session.
