@@ -404,7 +404,7 @@ export function TopologyGraph({ data: externalData }: {
             ID: {selectedNode.id} | {selectedNode.relayed ? 'Relayed' : 'Direct'} | {selectedNode.version || '—'}
           </div>
           <button className="btn btn-sm" style={{ width: '100%', marginBottom: 12 }}
-            onClick={() => navigate(`/agents/${selectedNode.id}`)}>
+            onClick={() => navigate(`/agents/${encodeURIComponent(selectedNode.id)}`)}>
             Open Agent Detail →
           </button>
           <div style={{ borderTop: '1px solid #1a2a1a', paddingTop: 12 }}>
