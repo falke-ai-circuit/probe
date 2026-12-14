@@ -2332,6 +2332,27 @@ func (s *Server) processAgentMessage(session *relaySession, chanID uint32, agent
 		s.pongToPending(env)
 		s.registry.RecordPong(agentID)
 
+	case protocol.TypeStreamData:
+		// P31-162: the relayed leg's parity with the direct arm
+		// (server_ws.go:912-914). A relay forwards stream frames unfiltered
+		// (internal/relay/relay.go) but this switch had no arm for them, so a
+		// relayed frame fell through to default and was stored as a MESSAGE —
+		// session memory grew a msg_<millis> base64 JPEG per frame while
+		// last_stream_frame, the only key handleV1StreamFrame reads
+		// (api_v1_transfer.go:389), was never written. The relayed dispatch
+		// therefore answered NO_FRAME forever on a live stream while exec
+		// through the same id returned in tens of milliseconds.
+		//
+		// Same key, same value, same shape as the direct arm: the frame IS
+		// env.Result, and last_stream_frame holds it verbatim so /stream-frame
+		// re-wraps the frame's own JSON rather than an envelope around it.
+		//
+		// This arm is also the T2 exclusion: a frame is not a message, so it
+		// must not reach the msg_<millis> write below. A case arm returns to
+		// the read loop, which is what keeps it out — the default branch is
+		// never reached for stream_data.
+		s.sessions.SetMemory(agentID, "last_stream_frame", string(env.Result))
+
 	default:
 		// Check if this is a response to a pending request
 		s.pendingMu.Lock()
