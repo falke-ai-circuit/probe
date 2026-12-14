@@ -361,9 +361,22 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 	// an agent id, and the agent detail page resolves it. So the direct-agent
 	// node is dropped when the id is already on the graph, and every other
 	// direct agent is emitted exactly as before.
+	//
+	// P31-153: "on the graph" is the TREE, not the top-level array. A child
+	// of a relay node is a node the operator reads (Network.tsx flattens
+	// children, and acceptance C counts them), so a map built from top-level
+	// ids alone reports such an agent absent and the mirror loop below
+	// re-emits it as a second node with a second relayed parent. The comment
+	// on that loop states the rule — "a direct registration, or a child of a
+	// relay node" — and this loop is what makes the statement true.
 	knownNode := make(map[string]bool, len(nodes))
 	for _, n := range nodes {
 		knownNode[n.ID] = true
+		for _, c := range n.Children {
+			if c.ID != "" {
+				knownNode[c.ID] = true
+			}
+		}
 	}
 
 	for _, agentInfo := range agents {

@@ -164,3 +164,98 @@ func TestP3153_MirrorEdgeFoldsOntoTheRelayNode(t *testing.T) {
 
 	assertEdgesResolve(t, nodes, edges)
 }
+
+// TestP3153_RelayChildIsNotMirroredTwice is the third cell: the relay-CHILD
+// half of the rule the mirror loop states ("an agent that is ALREADY on the
+// graph — a direct registration, or a child of a relay node — is visible with
+// its true parent").
+//
+// A relay session radxa-e54c carries the agent as a CHILD, and this server also
+// holds a mirror record for that same agent (the bookkeeping of the forward
+// link that carries it upstream). A child lives in nodes[i].Children, not in
+// the top-level array, so a knownNode map built from top-level ids alone
+// reports the agent ABSENT and the mirror emits it a second time as a node of
+// its own. Measured on this shape before the guard:
+//
+//	node id=radxa-e54c  children=[balrog-win]
+//	node id=balrog-win  (the mirror)
+//	edge radxa-e54c->balrog-win    type=relayed
+//	edge srv-5d0d34e2->balrog-win  type=relayed
+//
+// Two representations and two parents for one agent. One host, one node: the
+// mirror record is bookkeeping, not a second agent, so it must add nothing to
+// a graph that already shows the agent under the relay that carries it. The
+// surviving representation is the CHILD entry, because that is the one that
+// names the agent's true parent (the relay session); the mirror never becomes
+// a box here.
+func TestP3153_RelayChildIsNotMirroredTwice(t *testing.T) {
+	srv, cleanup := newV1TestServer(t)
+	defer cleanup()
+
+	const (
+		relayID = "radxa-e54c"
+		agentID = "balrog-win"
+	)
+
+	// The relay session that carries the agent as a channel child.
+	rs := p3001AddSession(srv, relayID, &relayMetadata{Version: "v-test", HostID: "radxa-host-01"})
+	p3001AddChannel(rs, 7, agentID)
+
+	// The local forward hop AND the mirror record for the same agent — the
+	// reviewer's probe shape. withLocalAgent=false: the agent reaches this
+	// server through the relay, it is not registered here.
+	p3153ForwardingLocalRelay(t, srv, false)
+
+	nodes, edges := p3001Topology(t, srv)
+	for _, n := range nodes {
+		t.Logf("node id=%v type=%v children=%v", n["id"], n["type"], p3001ChildIDs(n))
+	}
+	for _, e := range edges {
+		t.Logf("edge %v->%v type=%v", e["from"], e["to"], e["type"])
+	}
+
+	topLevel := 0
+	for _, id := range p3001IDs(nodes) {
+		if id == agentID {
+			topLevel++
+		}
+	}
+	childEntries := 0
+	childParent := ""
+	for _, n := range nodes {
+		for _, cid := range p3001ChildIDs(n) {
+			if cid == agentID {
+				childEntries++
+				childParent, _ = n["id"].(string)
+			}
+		}
+	}
+	if reps := topLevel + childEntries; reps != 1 {
+		t.Fatalf("A3 FAILED: agent %q is represented %d times (top-level=%d child=%d), want 1 — the mirror record must not add a second box for an agent the graph already shows; nodes=%v",
+			agentID, reps, topLevel, childEntries, p3001IDs(nodes))
+	}
+	if topLevel != 0 || childEntries != 1 {
+		t.Fatalf("A3 FAILED: agent %q survives as top-level=%d child=%d, want the child entry only (its true parent is the relay that carries it)",
+			agentID, topLevel, childEntries)
+	}
+	if childParent != relayID {
+		t.Fatalf("A3 FAILED: agent %q hangs off %q, want the relay that carries it %q", agentID, childParent, relayID)
+	}
+
+	parents := 0
+	var from string
+	for _, e := range edges {
+		if to, _ := e["to"].(string); to == agentID {
+			parents++
+			from, _ = e["from"].(string)
+		}
+	}
+	if parents != 1 {
+		t.Fatalf("A3 FAILED: agent %q has %d parent edges, want 1 (the mirror added a second parent)", agentID, parents)
+	}
+	if from != relayID {
+		t.Fatalf("A3 FAILED: agent %q parent edge is from %q, want the relay %q", agentID, from, relayID)
+	}
+
+	assertEdgesResolve(t, nodes, edges)
+}
