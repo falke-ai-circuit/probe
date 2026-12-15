@@ -416,6 +416,15 @@ type serversStore struct {
 	writeMu   sync.Mutex
 	flushOnce sync.Once
 	flushCh   chan struct{}
+
+	// P31-168: SNAPSHOT ORDER IS WRITE ORDER. seq is bumped by every snapshot
+	// under st.mu; written is the highest seq that reached the file, guarded by
+	// writeMu. Without the pair, a snapshot taken before a delete could be
+	// written after the delete's own write and PUT THE ROW BACK on disk —
+	// measured at 3528e9a: TestP3018_DeleteIsDurableAcrossRestart. A snapshot
+	// older than what is already on disk is dropped, never written.
+	seq     uint64
+	written uint64
 }
 
 // inventory returns the process-wide inventory store, creating it on first
@@ -609,7 +618,7 @@ func (st *serversStore) localID() string {
 // elapsed, or unconditionally when force is set (a state transition).
 func (st *serversStore) flush(force bool) {
 	st.mu.Lock()
-	raw, ok := st.snapshotLocked(force)
+	raw, seq, ok := st.snapshotLocked(force)
 	st.mu.Unlock()
 	if !ok {
 		return
@@ -617,9 +626,7 @@ func (st *serversStore) flush(force bool) {
 	// P31-168: I/O outside st.mu. This runs on the /api/v1/servers read path,
 	// so holding the document lock across fsync made a slow disk look like a
 	// stalled server to the reader that was polling for a transition.
-	st.writeMu.Lock()
-	err := writeFileAtomic(st.path, raw, 0o600)
-	st.writeMu.Unlock()
+	err := st.publish(raw, seq)
 	st.mu.Lock()
 	st.lastWriteErr = err
 	if err != nil {
@@ -633,7 +640,7 @@ func (st *serversStore) flush(force bool) {
 
 func (st *serversStore) writeLocked(force bool) {
 	st.lastWriteErr = nil
-	raw, ok := st.snapshotLocked(force)
+	raw, seq, ok := st.snapshotLocked(force)
 	if !ok {
 		return
 	}
@@ -641,9 +648,7 @@ func (st *serversStore) writeLocked(force bool) {
 	// the only part that needs the document lock. Callers still hold st.mu here
 	// (the *_Locked contract), so the I/O below is done through the flusher
 	// path only when a caller asks for it — see flushAsync.
-	st.writeMu.Lock()
-	err := writeFileAtomic(st.path, raw, 0o600)
-	st.writeMu.Unlock()
+	err := st.publish(raw, seq)
 	st.lastWriteErr = err
 	if err != nil {
 		log.Printf("[servers] servers.json write: %v", err)
@@ -654,12 +659,12 @@ func (st *serversStore) writeLocked(force bool) {
 // snapshotLocked renders the document to publish and marks it clean. Caller
 // holds st.mu. It returns nil when there is nothing to write (not dirty, or
 // the coalescing floor has not elapsed and force is false).
-func (st *serversStore) snapshotLocked(force bool) ([]byte, bool) {
+func (st *serversStore) snapshotLocked(force bool) ([]byte, uint64, bool) {
 	if !st.dirty && !force {
-		return nil, false
+		return nil, 0, false
 	}
 	if !force && time.Since(st.last) < st.floor {
-		return nil, false
+		return nil, 0, false
 	}
 	if st.doc.Version < defaultPeersDocVersion && len(st.doc.DefaultPeers) > 0 {
 		st.doc.Version = defaultPeersDocVersion
@@ -669,11 +674,27 @@ func (st *serversStore) snapshotLocked(force bool) ([]byte, bool) {
 	if err != nil {
 		log.Printf("[servers] servers.json marshal: %v", err)
 		st.lastWriteErr = err
-		return nil, false
+		return nil, 0, false
 	}
 	st.last = time.Now()
 	st.dirty = false
-	return raw, true
+	st.seq++
+	return raw, st.seq, true
+}
+
+// publish writes one snapshot, dropping it if a newer one already landed.
+// writeMu serialises the encodes' arrival order with the file's.
+func (st *serversStore) publish(raw []byte, seq uint64) error {
+	st.writeMu.Lock()
+	defer st.writeMu.Unlock()
+	if seq < st.written {
+		return nil
+	}
+	err := writeFileAtomic(st.path, raw, 0o600)
+	if err == nil {
+		st.written = seq
+	}
+	return err
 }
 
 // flushAsync asks the single background writer to publish the document.
@@ -699,14 +720,12 @@ func (st *serversStore) flushAsync() {
 func (st *serversStore) flushLoop(ch chan struct{}) {
 	for range ch {
 		st.mu.Lock()
-		raw, ok := st.snapshotLocked(true)
+		raw, seq, ok := st.snapshotLocked(true)
 		st.mu.Unlock()
 		if !ok {
 			continue
 		}
-		st.writeMu.Lock()
-		err := writeFileAtomic(st.path, raw, 0o600)
-		st.writeMu.Unlock()
+		err := st.publish(raw, seq)
 		st.mu.Lock()
 		st.lastWriteErr = err
 		if err != nil {
