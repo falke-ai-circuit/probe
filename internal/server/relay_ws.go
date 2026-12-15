@@ -2388,6 +2388,78 @@ func (s *Server) processAgentMessage(session *relaySession, chanID uint32, agent
 		s.pongToPending(env)
 		s.registry.RecordPong(agentID)
 
+	// P31-165 — envelope parity: the relayed dispatcher mirrors the direct one
+	// (server_ws.go:847-910) for the five agent -> server replies/requests that
+	// had no arm here. Each arm carries the same registry/session effect as its
+	// direct counterpart; without the arm the frame fell to default and was
+	// stored as a msg_<millis> row with the effect never applied.
+
+	case protocol.TypeHealthResult:
+		// Direct counterpart server_ws.go:847-861: update resource usage and
+		// refresh the capability set from the reported HealthResult.
+		if env.Result != nil {
+			var hr protocol.HealthResult
+			if err := json.Unmarshal(env.Result, &hr); err == nil {
+				s.registry.UpdateHealth(agentID, ResourceInfo{
+					CPUPercent: hr.CPUPercent,
+					MemoryMB:   hr.MemoryMB,
+					DiskFreeMB: hr.DiskFreeMB,
+				})
+				if len(hr.Capabilities) > 0 {
+					s.registry.UpdateCapabilities(agentID, hr.Capabilities)
+				}
+			}
+		}
+
+	case protocol.TypeError:
+		// Direct counterpart server_ws.go:863-878: an error that answers a
+		// pending request goes to that caller first; otherwise it is recorded
+		// on the agent record (RecordError).
+		s.pendingMu.Lock()
+		if ch, ok := s.pendingReqs[env.ID]; ok {
+			delete(s.pendingReqs, env.ID)
+			s.pendingMu.Unlock()
+			ch <- env
+			return
+		}
+		s.pendingMu.Unlock()
+		if env.Error != nil {
+			s.registry.RecordError(agentID, env.Error.Message)
+		}
+
+	case protocol.TypeAuthRefreshResult, protocol.TypeTokenRotateResult:
+		// Direct counterpart server_ws.go:880-892: the agent confirmed it
+		// applied a rotated token. Record the event and schedule the next
+		// expiry relative to the new token.
+		var result protocol.TokenRotateResult
+		if env.Result != nil {
+			_ = json.Unmarshal(env.Result, &result)
+		}
+		log.Printf("[server] relayed agent %s rotated token (rotated=%v)", agentID, result.Rotated)
+		s.sessions.AddMemory(agentID, "token_rotated_at", time.Now().UTC().Format(time.RFC3339))
+		if s.tokenTTL > 0 {
+			s.SetTokenExpiry(agentID, time.Now().Add(s.tokenTTL))
+		}
+
+	case protocol.TypeAuthRequest, protocol.TypeTokenRefresh:
+		// Direct counterpart server_ws.go:894-905: the agent asked for a
+		// proactive token refresh; generate a new token and send it back.
+		newToken := generateToken()
+		if err := s.InitiateTokenRotation(agentID, newToken); err != nil {
+			log.Printf("[server] relayed proactive refresh failed for agent %s: %v", agentID, err)
+		} else {
+			log.Printf("[server] sent refreshed token to relayed agent %s", agentID)
+			if s.tokenTTL > 0 {
+				s.SetTokenExpiry(agentID, time.Now().Add(s.tokenTTL))
+			}
+		}
+
+	case protocol.TypeAgentUpdateResult:
+		// Direct counterpart server_ws.go:907-910: the agent confirmed it
+		// started the new binary; record the old PID so the post-update kill
+		// path can fire.
+		s.handleAgentUpdateResult(agentID, env)
+
 	case protocol.TypeStreamData:
 		// P31-162: the relayed leg's parity with the direct arm
 		// (server_ws.go:912-914). A relay forwards stream frames unfiltered
