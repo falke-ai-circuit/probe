@@ -428,7 +428,14 @@ func (s *Server) ReDeclareUpstream(addr, token, serverID string) (int, error) {
 	if old != nil {
 		go old.Close()
 	}
-	return s.reforwardCarriedLinks(old)
+	n, err := s.reforwardCarriedLinks(old)
+	// P31-161: the uplink is wired NOW. Clients that landed locally because no
+	// uplink existed at their arrival were never re-evaluated; reconcile them
+	// here so they are re-parented without a client reconnect.
+	if moved := s.reconcilePendingLandings(); moved > 0 {
+		log.Printf("[forward] uplink re-declared: %d locally-landed client(s) re-parented upstream", moved)
+	}
+	return n, err
 }
 
 // reforwardCarriedLinks re-registers every client whose owned link was built on
@@ -541,6 +548,13 @@ func (s *Server) SetUplinkForwardTarget(addr, token string) {
 		// A target change is a new link: stop the old one so the next
 		// forward dials the configured address rather than the stale one.
 		go f.Close()
+	}
+	// P31-161: this is the uplink coming up. Clients that landed locally under
+	// DecideForward rule 1 (no uplink at arrival) are re-evaluated here, so the
+	// decision flips and they are re-parented without a client reconnect. A
+	// server with no waiting landing does no work and does not dial.
+	if moved := s.reconcilePendingLandings(); moved > 0 {
+		log.Printf("[forward] uplink wired: %d locally-landed client(s) re-parented upstream", moved)
 	}
 }
 

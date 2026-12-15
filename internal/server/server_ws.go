@@ -572,6 +572,10 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if link != nil {
+		// P31-161: a forwarded arrival is not waiting for anything. Clear any
+		// earlier local-landing record for this id, so the reconcile does not
+		// try to forward an agent that already is.
+		s.forgetPendingLocalLanding(agentID)
 		log.Printf("[server] agent %s forwarded upstream via %s (policy enforced, mirrored; serving locally too)", agentID, link.Via)
 		// P22-06: dual registration — the client stays a live local row AND
 		// appears upstream as relay/<link>/<name>. The mirror hook in
@@ -609,6 +613,16 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		s.noteAgentCredential(agentID, s.classifyPresentedCredential(presented))
 		go s.handleMessages(agentID, dc)
 		return
+	}
+
+	// P31-161: the client landed locally and stays connected (this is the
+	// rule-1 landing: no uplink configured when DecideForward ran, so
+	// relay/relay_all terminated here). Record it as waiting so the uplink
+	// coming up later re-evaluates the decision and re-parents this client
+	// without a reconnect. A landing with an uplink present was a POLICY
+	// decision (`local`) — the live toggle owns that one, not this record.
+	if s.uplinkForward() == nil {
+		s.notePendingLocalLanding(agentID)
 	}
 
 	// Register agent
@@ -710,6 +724,9 @@ func (s *Server) handleMessages(agentID string, conn *directConn) {
 				s.forgetForwardLink(agentID)
 				s.dropMirrored(agentID)
 			}
+			// P31-161: a client that is gone is no longer waiting for an uplink;
+			// dropping the record lets the reconcile loop idle out.
+			s.forgetPendingLocalLanding(agentID)
 			s.registry.Unregister(agentID)
 			s.sessions.RemoveSession(agentID)
 			s.ClearTokenExpiry(agentID)

@@ -349,6 +349,23 @@ type Server struct {
 	reconnWG         sync.WaitGroup  // waits for the loop goroutine
 	reconnStats      uplinkReconnectStats
 	reconnDelays     []time.Duration // the delays actually scheduled, ring
+
+	// P31-161: the locally-landed direct clients that are waiting for an
+	// uplink. DecideForward is applied at arrival; a client landed under rule
+	// 1 (no uplink configured) was never re-evaluated, so it stayed local
+	// until its own socket dropped. reparentPending is that waiting set,
+	// reconcilePendingLandings re-applies the decision, and the loop below
+	// runs it on a timer.
+	reparentMu          sync.Mutex // LEAF lock: pending map + loop flags
+	reparentPending     map[string]bool
+	reparentReconcileMu sync.Mutex    // one reconcile pass at a time
+	reparentStop        chan struct{} // closed by stopPendingReconcile (Close)
+	reparentArm         chan struct{} // wakes the loop; buffered 1
+	reparentLoopOn      bool          // the reconcile goroutine is running
+	reparentClosed      bool          // server is closing: never arm again
+	reparentPeriod      time.Duration // test pin; 0 = uplinkReconcileInterval
+	reparentWG          sync.WaitGroup
+
 	// P31-14A: the sealing tallies. A VALUE field, not a pointer and not in
 	// secLedger — secLedger is created lazily so `off` allocates nothing, but a
 	// counter that only exists once sealing happened cannot count the refusal
@@ -983,6 +1000,8 @@ func (s *Server) Close() error {
 	// Without the wait a schedule that is asleep in its backoff outlives the
 	// server, which is the goroutine that makes a test suite hang.
 	s.stopUplinkReconnect()
+	// P31-161: and the uplink-up reconcile loop, for the same reason.
+	s.stopPendingReconcile()
 	if s.srv != nil {
 		return s.srv.Close()
 	}
