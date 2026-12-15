@@ -86,6 +86,15 @@ func p31122RefusalRig(t *testing.T, posture bool, peerSeals bool) (*Server, *web
 	return srv, conn
 }
 
+// p31122PolicyRefusal is the in-memory predicate the four policy-refusal waits
+// stand for: the agent's read path has classified a refusal envelope with this
+// code and this class (terminal = posture refusal, false = admission refusal).
+// It reads Agent.PolicyRefusal's latch instead of polling the operator log line.
+func p31122PolicyRefusal(a *agent.Agent, code string, terminal bool) bool {
+	got, term := a.PolicyRefusal()
+	return got == code && term == terminal
+}
+
 // TestP31122_RefusalSealsUnderActivePosture is A1's first half: with the posture
 // active and a peer that demonstrated the key, the frame is SEALED — a binary
 // ciphertext frame that opens under the fleet key into the refusal envelope.
@@ -196,16 +205,11 @@ func TestP31122_DirectRevokedAgentToldUnderE2E(t *testing.T) {
 	go func() { _ = a.Run() }()
 	t.Cleanup(a.Stop)
 
-	// P31-170: wait on the policyRefusalLine the assertion below checks, not on
-	// the bare code — the server logs REFUSED: FORWARD_AGENT_REVOKED before the
-	// agent classifies the frame, which let the wait pass ahead of the state.
-	p2108WaitFor(t, 10*time.Second, "the agent's read path to reach policyRefusalLine with FORWARD_AGENT_REVOKED on the direct leg", func() bool {
-		for _, line := range strings.Split(sink.String(), "\n") {
-			if strings.Contains(line, RefusalAgentRevoked) && strings.Contains(line, "[policy] admission refused") {
-				return true
-			}
-		}
-		return false
+	// P31-173: wait on the agent's in-memory refusal state (the classification
+	// policyRefusalLine sets), not on the log line string. The following log
+	// assertion then measures the operator output the latch already guarantees.
+	p2108WaitFor(t, 10*time.Second, "the agent's read path to classify FORWARD_AGENT_REVOKED as an admission refusal on the direct leg", func() bool {
+		return p31122PolicyRefusal(a, RefusalAgentRevoked, false)
 	})
 	if !sink.contains("[policy] admission refused") {
 		t.Fatalf("the code reached the log but not through policyRefusalLine — the agent cannot classify it "+
@@ -274,15 +278,10 @@ func TestP31122_RelayedRevokedAgentToldUnderE2E(t *testing.T) {
 	go func() { _ = a.Run() }()
 	t.Cleanup(a.Stop)
 
-	// P31-170: same guard as the direct leg — the asserted state is the policy
-	// line, not the code string, which the server writes first.
-	p2108WaitFor(t, 12*time.Second, "the agent's read path to reach policyRefusalLine with FORWARD_AGENT_REVOKED through the relay", func() bool {
-		for _, line := range strings.Split(sink.String(), "\n") {
-			if strings.Contains(line, RefusalAgentRevoked) && strings.Contains(line, "[policy] admission refused") {
-				return true
-			}
-		}
-		return false
+	// P31-173: same in-memory predicate as the direct leg — the asserted state
+	// is that the agent classified the code as an admission refusal.
+	p2108WaitFor(t, 12*time.Second, "the agent's read path to classify FORWARD_AGENT_REVOKED as an admission refusal through the relay", func() bool {
+		return p31122PolicyRefusal(a, RefusalAgentRevoked, false)
 	})
 	if !sink.contains("[policy] admission refused") {
 		t.Fatalf("the code reached the log but not through policyRefusalLine on the relayed leg. log:\n%s", sink.String())

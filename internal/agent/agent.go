@@ -291,6 +291,17 @@ type Agent struct {
 	// change. The reconnect loop applies a floor to these instead of the
 	// ordinary first-attempt delay.
 	policyRefusalTerminal bool
+	// P31-173: the wire code of the most recent policy refusal the read path
+	// classified (policyRefusalLine). Unlike policyRefused/policyRefusalTerminal
+	// this latch is never cleared by the reconnect loop, so a caller can wait
+	// on the in-memory state "the agent has classified this refusal code"
+	// instead of polling the operator log line for a string.
+	policyRefusalCode string
+	// P31-173: the terminal flag belonging to policyRefusalCode. Kept apart
+	// from policyRefusalTerminal because takePolicyRefused clears that one on
+	// the next reconnect iteration; this pair is the durable classification
+	// record PolicyRefusal exposes.
+	policyRefusalCodeTerminal bool
 	plat           platform.Platform
 
 	// openDisplay opens the display a window-scoped input request resolves
@@ -982,6 +993,18 @@ func (a *Agent) takePolicyRefused() (refused, terminal bool) {
 	return refused, terminal
 }
 
+// PolicyRefusal reports the wire code of the most recent policy refusal the
+// agent's read path classified through policyRefusalLine, and whether that
+// refusal was terminal (a posture statement). It is a read-only view of the
+// latch handleCommand sets; the code is empty before any policy refusal has
+// been classified, and it persists across reconnects so a poller observes the
+// classification itself rather than a log string. Callers supply nothing.
+func (a *Agent) PolicyRefusal() (code string, terminal bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.policyRefusalCode, a.policyRefusalCodeTerminal
+}
+
 func (a *Agent) handleCommand(conn *websocket.Conn, env protocol.Envelope) {
 	// P22-03: a refusal that arrived as a frame is a policy answer, not a
 	// broken handshake. Name it and answer nothing — the peer is closing.
@@ -990,6 +1013,8 @@ func (a *Agent) handleCommand(conn *websocket.Conn, env protocol.Envelope) {
 		a.mu.Lock()
 		a.policyRefused = true
 		a.policyRefusalTerminal = protocol.IsTerminalRefusalCode(env.Error.Code)
+		a.policyRefusalCode = env.Error.Code
+		a.policyRefusalCodeTerminal = a.policyRefusalTerminal
 		a.mu.Unlock()
 		return
 	}
