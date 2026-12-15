@@ -69,8 +69,14 @@ func (a *Agent) openContextDisplay(env protocol.Envelope, primitive string, cont
 // noBackendFor is the §11 refusal for a context kind with no geometry backend:
 // a wayland or uid selector cannot place a window-relative point in this build.
 func noBackendFor(env protocol.Envelope, primitive, requested, window string) protocol.Envelope {
+	msg := fmt.Sprintf("%s: context %q has no X display to place a window-relative point in; this build's geometry backend is X11 only", primitive, requested)
+	if primitive == "capture" {
+		// Capture does not place a point: name the missing display so a
+		// headless host is an honest typed refusal, not a geometry error.
+		msg = fmt.Sprintf("capture: context %q has no display to capture; no X11 display is available and this build's capture backend is X11 only", requested)
+	}
 	return protocol.NewErrorDetail(env.ID, protocol.ErrPrimitiveUnsupported,
-		fmt.Sprintf("%s: context %q has no X display to place a window-relative point in; this build's geometry backend is X11 only", primitive, requested),
+		msg,
 		map[string]interface{}{
 			"reason":  protocol.ReasonNoBackend,
 			"context": requested,

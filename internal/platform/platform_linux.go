@@ -188,7 +188,23 @@ func (p *linuxPlatform) Exec(command string, timeout int, workDir string, env ma
 	}, nil
 }
 
+// linuxCaptureTool is the ONE probe of what CaptureDisplay can run. The stream
+// gate and the frame path both ask this question, so stream-start cannot
+// demand a tool the frame path never uses (ffmpeg was never called here).
+func linuxCaptureTool() string {
+	if _, err := exec.LookPath("import"); err == nil {
+		return "import"
+	}
+	if _, err := exec.LookPath("scrot"); err == nil {
+		return "scrot"
+	}
+	return ""
+}
+
 func (p *linuxPlatform) CaptureDisplay(display int, quality int) (protocol.CaptureResult, error) {
+	if linuxCaptureTool() == "" {
+		return protocol.CaptureResult{}, fmt.Errorf("display capture failed (import/scrot not found)")
+	}
 	// Try import (ImageMagick)
 	cmd := exec.Command("import", "-window", "root", "-")
 	out, err := cmd.Output()
@@ -214,9 +230,11 @@ func (p *linuxPlatform) ScreenInfo() protocol.ScreenInfo {
 }
 
 func (p *linuxPlatform) ScreenStreamStart(display int, fps int, quality int) (protocol.ScreenStreamStartResult, error) {
-	// Check if ffmpeg is available for x11grab-based streaming
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		return protocol.ScreenStreamStartResult{}, fmt.Errorf("streaming requires ffmpeg (not found)")
+	// The frame sender (agent.streamFrames) calls CaptureDisplay, which runs
+	// import or scrot. The gate must ask about the backend that actually
+	// produces the frames, not a tool (ffmpeg) no code path invokes.
+	if linuxCaptureTool() == "" {
+		return protocol.ScreenStreamStartResult{}, fmt.Errorf("streaming requires a display capture tool (import or scrot not found)")
 	}
 	if fps <= 0 {
 		fps = 10

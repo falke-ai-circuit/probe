@@ -273,18 +273,33 @@ func (a *Agent) handleCapture(env protocol.Envelope) protocol.Envelope {
 		return *refusal
 	}
 
-	probe, ref, refusal := a.openContextDisplay(env, "capture", params.Context, params.Window)
-	if refusal != nil {
-		return *refusal
+	var seam captureSeam
+	var ref protocol.UITreeContextRef
+	if a.usesPlatformDisplayCapture() {
+		// Non-X11 screen capture (Windows BitBlt, darwin screencapture) lives
+		// on platform.Platform.CaptureDisplay. It does not need geometry or a
+		// hit-test, so it must not be routed through openContextDisplay — that
+		// path is X11 geometry and refuses before the platform backend is seen.
+		var refusal *protocol.Envelope
+		seam, ref, refusal = a.platformCaptureBackend(env, params, kind)
+		if refusal != nil {
+			return *refusal
+		}
+	} else {
+		probe, pref, refusal := a.openContextDisplay(env, "capture", params.Context, params.Window)
+		if refusal != nil {
+			return *refusal
+		}
+		s, ok := probe.(captureSeam)
+		if !ok {
+			// A display seam that cannot produce pixels: the honest answer is
+			// the §11 501, not a capture synthesised from something else.
+			probe.Close()
+			return noBackend(env, "capture")
+		}
+		seam, ref = s, pref
 	}
-	defer probe.Close()
-
-	seam, ok := probe.(captureSeam)
-	if !ok {
-		// A display seam that cannot produce pixels: the honest answer is the
-		// §11 501, not a capture synthesised from something else.
-		return noBackend(env, "capture")
-	}
+	defer seam.Close()
 
 	frame, err := seam.Capture(capturePlan{Ref: ref, Kind: kind, Window: winID, Rect: rect})
 	if err != nil {
