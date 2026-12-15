@@ -22,6 +22,10 @@ package server
 //       leak through the legacy fallback when no stream is live.
 //   C3  (same) the live set is the liveness predicate: started streams count
 //       before their first frame.
+//   C4  TestP31169_LegacyFallbackTombstoneGuard — a lone stopped stream's late
+//       frame rewrites the agent-level legacy key; the bare route must consult
+//       the stopped_stream tombstone and answer NO_FRAME, not serve it, and the
+//       409 candidate list must not name the stopped stream.
 
 import (
 	"encoding/json"
@@ -190,5 +194,64 @@ func TestP31169_StoppedStreamLateFrameDropsOut(t *testing.T) {
 	}
 	if resp.Status != http.StatusNotFound || resp.Code != "NO_FRAME" {
 		t.Fatalf("bare route after all streams stopped + late frame answered %d/%s, want 404/NO_FRAME", resp.Status, resp.Code)
+	}
+}
+
+// TestP31169_LegacyFallbackTombstoneGuard is C4: the legacy-fallback tombstone
+// guard in latestStreamFrame. A is the only stream: start, frame, stop, then a
+// late frame lands (rewriting stream_frame:A and the agent-level legacy key
+// because A is the sole stored frame). With the tombstone guard the bare route
+// answers 404/NO_FRAME; without it, it answers 200 with the stopped stream's
+// frame.
+func TestP31169_LegacyFallbackTombstoneGuard(t *testing.T) {
+	srv, ts, cleanup := p2104Server(t)
+	defer cleanup()
+
+	const agent = "p31169-solo-late"
+	ag, stopAgent := p31167Dial(t, ts, agent)
+	defer stopAgent()
+	p2104Wait(t, "registration of "+agent, func() bool { return p2104RegistryHas(srv, agent) })
+
+	sidA := p31167StartStream(t, srv, agent, 30)
+	ag.sendFrame(t, sidA, 1, 3000)
+	p31167WaitFrame(t, srv, agent, sidA)
+
+	rec := p31167Post(t, srv, "/api/v1/agents/"+url.PathEscape(agent)+"/stream-stop",
+		fmt.Sprintf(`{"stream_id":%q}`, sidA))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stream-stop A answered %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// A late frame lands after the stop. A is the only stored stream, so the
+	// store also rewrites the agent-level legacy key with this frame.
+	ag.sendFrame(t, sidA, 2, 3000)
+	p2104Wait(t, "A's late frame to rewrite the legacy key", func() bool {
+		if srv.sessions.GetMemory(agent, p31167Key(sidA)) == "" {
+			return false
+		}
+		legacy := srv.sessions.GetMemory(agent, legacyStreamFrameKey)
+		return storedFrameStreamID(legacy) == sidA
+	})
+
+	resp := p31169PollLive(t, srv, agent)
+	if resp.Status == http.StatusOK {
+		t.Fatalf("bare route served a stopped stream's late frame through the legacy fallback")
+	}
+	if resp.Status != http.StatusNotFound || resp.Code != "NO_FRAME" {
+		t.Fatalf("bare route after lone stop + late frame answered %d/%s, want 404/NO_FRAME",
+			resp.Status, resp.Code)
+	}
+
+	// A's late frame must not re-list A as a candidate either: with two fresh
+	// live streams the refusal names only them.
+	sidB := p31167StartStream(t, srv, agent, 30)
+	sidC := p31167StartStream(t, srv, agent, 60)
+	resp = p31169PollLive(t, srv, agent)
+	if resp.Status != http.StatusConflict || resp.Code != p31167AmbiguousCode {
+		t.Fatalf("bare route with B,C live after A's late frame answered %d/%s, want 409/%s",
+			resp.Status, resp.Code, p31167AmbiguousCode)
+	}
+	if got, want := p31169Streams(t, resp), []string{sidB, sidC}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("409 candidate list = %v, want %v (the stopped stream A must not be named)", got, want)
 	}
 }
