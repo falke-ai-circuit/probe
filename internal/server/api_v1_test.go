@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,11 +21,29 @@ import (
 // ready for httptest. Returns the server and a cleanup function.
 func newV1TestServer(t *testing.T) (*Server, func()) {
 	t.Helper()
+	// P31-170: a rig that does not name its own store gets one. The server is
+	// created with an empty registry path, so its servers.json would otherwise
+	// land in the process-wide fallback document that every test in this
+	// binary — and, before the fallback was process-scoped, every concurrent
+	// `go test` binary — shares. A test that set PROBE_SERVERS_DB itself keeps
+	// its path; only the unset case is isolated here, under this test's own
+	// TempDir, where the teardown ordering Close() enforces can finish before
+	// the directory is removed.
+	if strings.TrimSpace(os.Getenv("PROBE_SERVERS_DB")) == "" {
+		t.Setenv("PROBE_SERVERS_DB", filepath.Join(t.TempDir(), "servers.json"))
+	}
 	srv := NewServer("", "test-token", "")
 	srv.mux = http.NewServeMux()
 	srv.registerRoutes()
 	return srv, func() {
 		srv.registry.Stop()
+		// P31-170: the store outlives the rig unless teardown says otherwise.
+		// registry.Stop() stops the relays that feed peer transitions; a
+		// transition already past its closed check would still create the
+		// atomic temp file, and on the rigs whose document lives in t.TempDir
+		// that write lands in a directory being removed. Close takes the store
+		// lock, so no write begins after this returns.
+		srv.closeInventory()
 	}
 }
 
@@ -1054,6 +1073,7 @@ func TestV1_FSDeleteAgentNotConnected(t *testing.T) {
 
 var _ = context.WithValue
 var _ = time.Now
+
 // ---------------------------------------------------------------------------
 // P6-04: DELETE /api/v1/agents/{id} must actually delete the row.
 // ---------------------------------------------------------------------------
@@ -1132,6 +1152,6 @@ func TestV1_DeleteAgent_ConnectedRefused(t *testing.T) {
 // stubConn is a no-op Conn for tests that only need connection presence.
 type stubConn struct{}
 
-func (stubConn) WriteJSON(interface{}) error          { return nil }
-func (stubConn) WriteMessage(int, []byte) error        { return nil }
-func (stubConn) Close() error                          { return nil }
+func (stubConn) WriteJSON(interface{}) error    { return nil }
+func (stubConn) WriteMessage(int, []byte) error { return nil }
+func (stubConn) Close() error                   { return nil }

@@ -34,6 +34,15 @@ type p1702Upstream struct {
 
 func p1702StartUpstream(t *testing.T) *p1702Upstream {
 	t.Helper()
+	// P31-170: the upstream gets its own servers.json instead of the
+	// process-wide os.TempDir() fallback that the concurrent ./... binary also
+	// wrote. Its registry path stays EMPTY on purpose: passing one makes the
+	// whole server persist registry/identity documents into this TempDir, and
+	// those stores are written by goroutines the teardown does not join — that
+	// is the TempDir RemoveAll race P31-170 measured on
+	// TestP2505R_NoUplinkFlagLeavesChainRoot. Only the inventory document is
+	// pinned, at its first use, to this upstream's own temp dir.
+	t.Setenv("PROBE_SERVERS_DB", filepath.Join(t.TempDir(), "servers.json"))
 	up := NewServer("", "test-token", "")
 	up.SetVersion("v1.20.0-p1702")
 	up.mux = http.NewServeMux()
@@ -44,12 +53,13 @@ func p1702StartUpstream(t *testing.T) *p1702Upstream {
 		// waits for idle and hangs. Cut the sockets first.
 		srv.CloseClientConnections()
 		srv.Close()
+		up.registry.Stop()
+		up.closeInventory()
 	})
-	// Pin the upstream's inventory document to the DEFAULT path BEFORE the
-	// calling test re-points PROBE_SERVERS_DB at its own temp doc: the
-	// store captures its path at first use, and a lazily created upstream
-	// store would otherwise capture the dialer's doc (shared-file artifact:
-	// two writers, one rename race, cross-config config_ref matches).
+	// Resolve the upstream's inventory document at construction (it is
+	// already beside its own registry, so the caller's later PROBE_SERVERS_DB
+	// cannot re-point it): the store captures its path at first use, and a
+	// lazily created upstream store would otherwise capture the dialer's doc.
 	up.inventory().localID()
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
 	return &p1702Upstream{srv: srv, s: up, url: wsURL}
@@ -423,9 +433,9 @@ func TestP1702VersionSemantics(t *testing.T) {
 		{"1.19.2", "1.20.0", false},
 		{"1.20", "1.20.0", true}, // missing patch = 0
 		{"v1.20.0", "1.20.0", true},
-		{"1.20.0-p1702", "1.20.0", true},    // prerelease suffix ≥ base
-		{"1.20.1+build.7", "1.20.0", true},  // build metadata ≥ base
-		{"", "1.20.0", false},               // honest absence never proves sufficiency
+		{"1.20.0-p1702", "1.20.0", true},   // prerelease suffix ≥ base
+		{"1.20.1+build.7", "1.20.0", true}, // build metadata ≥ base
+		{"", "1.20.0", false},              // honest absence never proves sufficiency
 		{"garbage", "1.20.0", false},
 	}
 	for _, c := range cases {

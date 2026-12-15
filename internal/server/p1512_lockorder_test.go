@@ -105,9 +105,17 @@ func TestP1512CleanupVsDecorateDeadlock(t *testing.T) {
 	}()
 
 	// Stall watchdog: both sides must keep making progress; either side
-	// stalling for 3s is a parked half-cycle. After the fixed run length
+	// stalling for 5s is a parked half-cycle. After the fixed run length
 	// with sustained progress the loop exits green.
-	const runFor, stallAfter = 10 * time.Second, 3 * time.Second
+	//
+	// P31-170 — the bound, measured rather than assumed. Its subject is a
+	// PARKED half-cycle (a deadlock never resumes), so the number only has to
+	// exceed scheduler latency, not describe it: green runs move both counters
+	// on every 100ms tick, and the red rep measured under the acceptance pair
+	// (two suite processes, 12 runnable test binaries on 6 CPUs) went 3s
+	// without a tick. 5s keeps half the 10s window as margin, so a real stall
+	// still fails inside the window and a descheduled tick no longer does.
+	const runFor, stallAfter = 10 * time.Second, 5 * time.Second
 	start := time.Now()
 	lastMove := time.Now()
 	var prevPasses, prevSweeps int64
@@ -137,7 +145,7 @@ func TestP1512CleanupVsDecorateDeadlock(t *testing.T) {
 					break
 				}
 			}
-			t.Fatalf("P15-12: lock cycle regressed — %s stalled >3s (passes=%d sweeps=%d)\n%s",
+			t.Fatalf("P15-12: lock cycle regressed — %s stalled >5s (passes=%d sweeps=%d)\n%s",
 				side, p, sw, dump)
 		}
 		if time.Since(start) >= runFor {
@@ -177,7 +185,15 @@ func TestP1512CleanupDropsChannelsMuBeforeRelayMu(t *testing.T) {
 	// observing it free during the window proves it is not held across the
 	// relayMu wait.
 	observedFree := false
-	probeBound := time.Now().Add(3 * time.Second)
+	// P31-170 — 30s, not 3s. The probe's subject is a lock HELD ACROSS the
+	// relayMu wait; holding is not a latency, so the bound's only job is to
+	// outlast the scheduler. Measured green: the probe succeeds on its first
+	// TryLock (sub-millisecond, cleanup has not even reached relayMu), so the
+	// bound is never spent on a passing run. The red rep under the acceptance
+	// pair spent 3s without one successful TryLock while 12 runnable test
+	// binaries shared 6 CPUs. A genuine regression holds channelsMu until
+	// cleanup returns, which is orders of magnitude past 30s.
+	probeBound := time.Now().Add(30 * time.Second)
 	for time.Now().Before(probeBound) {
 		if sess.channelsMu.TryLock() {
 			sess.channelsMu.Unlock()
@@ -197,7 +213,12 @@ func TestP1512CleanupDropsChannelsMuBeforeRelayMu(t *testing.T) {
 	// pre-fix tree without the deadlock this window creates. Polled: the
 	// writer wakes the instant Unlock happens and we read concurrently.
 	down := false
-	probeBound2 := time.Now().Add(3 * time.Second)
+	// P31-170 — 30s, not 3s, and for the same measured reason as phase 1:
+	// the writer wakes on the 2s unlock and then writes the document, and
+	// under the acceptance pair that write landed outside a 3s window. The
+	// red path this asserts (the pre-fix deferred unlock spanning the relayMu
+	// wait) never writes at all, so widening the window cannot mask it.
+	probeBound2 := time.Now().Add(30 * time.Second)
 	for time.Now().Before(probeBound2) {
 		st := srv.inventory()
 		st.mu.Lock()

@@ -138,6 +138,17 @@ type relaySession struct {
 	down     bool
 	done     chan struct{}
 	doneOnce sync.Once
+
+	// P31-170: closed when the registration handler has finished its startup
+	// writes — peer_hello and the link-up deny-list sync — and is about to
+	// enter the read loop. Tests that drive the link over real sockets wait
+	// on this before acting: the session is in s.relays before those writes,
+	// so waiting on the map alone let a revocation win the race with the
+	// link's own convergence sync and the peer legitimately received BOTH
+	// frames, which is what made TestP3144_CycleQuiescesWithOneApplyPerNode
+	// read 5 receives instead of 4. Nil on literal test sessions; settled
+	// treats nil as settled.
+	startupDone chan struct{}
 }
 
 // touch stamps positive evidence that the peer is alive.
@@ -534,6 +545,7 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 		startedAt:  time.Now().UTC().Format(time.RFC3339),
 		link:       s.linkStats.forRelay(relayID),
 		done:       make(chan struct{}),
+		startupDone: make(chan struct{}),
 		secState:   secState,
 		secPeerID:  l1PeerID,
 		secTranscr: l1Transcript,
@@ -611,6 +623,11 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 	// the same socket and the same write mutex peer_hello used, so no data
 	// frame can be interleaved into the sequence.
 	s.sendDenyListSync(session)
+	// P31-170: the startup writes are done; a test rig may now treat the link
+	// as ready (see relaySession.startupDone).
+	if session.startupDone != nil {
+		close(session.startupDone)
+	}
 
 	// Main loop: read framed messages from relay and dispatch
 	session.conn.SetPongHandler(func(string) error {

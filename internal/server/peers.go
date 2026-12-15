@@ -539,6 +539,18 @@ func (pm *peerManager) attachRelay(id string, rl *relay.Relay) {
 	// configured to accept agents MUST bind its socket — the hard
 	// acceptance line's defect class ("returns a port, binds nothing") is
 	// refused here by construction for the listen-set case.
+	//
+	// P31-170: the bind is retried while the peer is live, because a
+	// one-shot bind turned a momentary holder of the port (another process
+	// starting up, a sibling peer, an operator's own probe) into a
+	// permanently unbound peer: ListenAndServe returns EADDRINUSE at once,
+	// the error was only logged, the peer still reported connected, and
+	// nothing ever tried again. Measured as
+	// TestP1702ListenSetBindsSocket red under `go test ./...` (cross-package
+	// parallelism on 6 CPUs) and green when the package ran alone. A nested
+	// relay lives behind exactly that contention in production, so the
+	// retry is the product behaviour, not a test accommodation: the socket
+	// is taken when it is free, and giving up is a logged, bounded event.
 	if rt.cfg.Listen != "" {
 		go func() {
 			defer func() {
@@ -546,11 +558,40 @@ func (pm *peerManager) attachRelay(id string, rl *relay.Relay) {
 					log.Printf("[peers] %s: downstream listener panic recovered: %v", id, p)
 				}
 			}()
-			if err := rl.StartDownstreamListener(); err != nil {
-				log.Printf("[peers] %s: downstream listener: %v", id, err)
+			const bindWindow, bindMin, bindMax = 15 * time.Second, 20 * time.Millisecond, 500 * time.Millisecond
+			deadline := time.Now().Add(bindWindow)
+			backoff := bindMin
+			for attempt := 1; ; attempt++ {
+				err := rl.StartDownstreamListener()
+				if err == nil {
+					return // the listener served and exited: the relay was stopped
+				}
+				if time.Now().After(deadline) || !pm.ownsLiveRuntime(id) {
+					log.Printf("[peers] %s: downstream listener: %v (gave up after %d attempts in %s)",
+						id, err, attempt, bindWindow)
+					return
+				}
+				if attempt == 1 || attempt%10 == 0 {
+					log.Printf("[peers] %s: downstream listener attempt %d: %v (retrying)", id, attempt, err)
+				}
+				time.Sleep(backoff)
+				if backoff < bindMax {
+					if backoff *= 2; backoff > bindMax {
+						backoff = bindMax
+					}
+				}
 			}
 		}()
 	}
+}
+
+// ownsLiveRuntime answers whether this peer still has a runtime that has not
+// been stopped, so a retry loop can stop with the peer instead of outliving it.
+func (pm *peerManager) ownsLiveRuntime(id string) bool {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	rt := pm.peers[id]
+	return rt != nil && !rt.stopped
 }
 
 // applyPeerUplink wires the server's forward target to an adopted peer's
@@ -898,20 +939,20 @@ func (pm *peerManager) configView(id string) *peerConfigView {
 // ---------------------------------------------------------------------------
 
 type peerConfigView struct {
-	ID           string          `json:"id"`
-	Upstream     string          `json:"upstream"`
-	TokenFP      string          `json:"token_fp"`
-	TokenPresent bool            `json:"token_present"`
-	Enabled      bool            `json:"enabled"`
+	ID           string `json:"id"`
+	Upstream     string `json:"upstream"`
+	TokenFP      string `json:"token_fp"`
+	TokenPresent bool   `json:"token_present"`
+	Enabled      bool   `json:"enabled"`
 	// P25-05R: true when this peer is wired as the server's forward uplink
 	// on adoption (R3: every config key is emitted).
-	Uplink       bool            `json:"uplink"`
-	Listen       string          `json:"listen"`
-	MaxAgents    int             `json:"max_agents"`
-	CreatedAt    string          `json:"created_at"`
-	UpdatedAt    string          `json:"updated_at"`
-	LinkState    string          `json:"link_state"`
-	StateDetail  linkStateDetail `json:"state_detail"`
+	Uplink      bool            `json:"uplink"`
+	Listen      string          `json:"listen"`
+	MaxAgents   int             `json:"max_agents"`
+	CreatedAt   string          `json:"created_at"`
+	UpdatedAt   string          `json:"updated_at"`
+	LinkState   string          `json:"link_state"`
+	StateDetail linkStateDetail `json:"state_detail"`
 	// P31-12: the pin in force for this peer (§5.3 D14). Emitted because every
 	// config key this build stores is emitted (R3 discipline) and because an
 	// operator re-pinning needs to read what is there now. Empty = no pin yet.

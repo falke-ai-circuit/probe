@@ -48,7 +48,16 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		}
 	}
 
-	tmp := path + ".tmp"
+	// P31-170: the temp name is unique per write, not `<path>.tmp`. Two stores
+	// that share a document path (the documented one-identity rule, or two
+	// Server literals in one test process) each serialise their OWN writes but
+	// not each other's: a fixed name lets the second writer truncate the first
+	// writer's bytes mid-write and then win the rename, publishing a document
+	// that is a mix of both — or removing the temp file the first is about to
+	// rename (measured: "rename ...servers.json.tmp: no such file or
+	// directory" in the P31-170 before-run). A rename is atomic against the
+	// destination; it is the SOURCE name that must be private.
+	tmp := path + ".tmp-" + randomHex(6)
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
 	if err != nil {
 		return fmt.Errorf("atomic write %s: open temp: %w", path, err)

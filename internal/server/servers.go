@@ -304,8 +304,8 @@ type peerRecord struct {
 	// P31-04 rule, never an input to one. Nothing in the registration path
 	// reads it; TestP3108_AdmissionFieldIsNotAnInput proves that by revoking a
 	// record on disk and watching the same peer register normally.
-	Admission  string `json:"admission,omitempty"`  // pending | admitted | revoked
-	Direction  string `json:"direction,omitempty"`  // inbound | outbound | both
+	Admission  string `json:"admission,omitempty"` // pending | admitted | revoked
+	Direction  string `json:"direction,omitempty"` // inbound | outbound | both
 	AdmittedAt string `json:"admitted_at,omitempty"`
 	// SecState names what the link actually carried, never what it is expected
 	// to carry: "plaintext" for a link that negotiated no L1 handshake (which
@@ -357,11 +357,11 @@ type defaultPeerRecord struct {
 	// forwardURL/forwardToken are wired from this record's Upstream+token.
 	// Default false: a peer without the flag never changes the chain-root
 	// behaviour (A3 back-compat).
-	Uplink      bool   `json:"uplink"`
-	Listen      string `json:"listen"`
-	MaxAgents   int    `json:"max_agents"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	Uplink    bool   `json:"uplink"`
+	Listen    string `json:"listen"`
+	MaxAgents int    `json:"max_agents"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
 	// P31-12 (§5.3 D14): the pin this operator recorded for the peer's K1 —
 	// pasted from the peer's own /api/v1/servers local row, no secret. Additive
 	// and omitempty: a record that never pinned anything writes nothing, and an
@@ -423,6 +423,27 @@ func (st *serversStore) Close() {
 	st.mu.Lock()
 	st.closed = true
 	st.mu.Unlock()
+}
+
+// closeInventory closes this server's inventory store if one was opened.
+//
+// Caller contract: teardown only, after the sockets that feed the store are
+// closed (the same ordering serversStore.Close documents). It exists so a rig
+// has ONE place to say "this server will write nothing more", instead of every
+// rig closing its store by hand and the next rig forgetting: a store left open
+// behind a t.TempDir is what produced "TempDir RemoveAll cleanup: directory not
+// empty" on every rig that did not inherit the P3112 fix (P31-170: measured on
+// TestP2835_ForwardingWorksAfterRestartWithoutRetoggle under -count=3).
+//
+// Nil-safe: a server that never opened its store has nothing to close.
+func (s *Server) closeInventory() {
+	if s == nil {
+		return
+	}
+	s.invMu.Lock()
+	st := s.inv
+	s.invMu.Unlock()
+	st.Close()
 }
 
 // inventory returns the process-wide inventory store, creating it on first
@@ -538,7 +559,17 @@ func (s *Server) serversPath() string {
 	if reg != "" {
 		return filepath.Join(filepath.Dir(reg), "servers.json")
 	}
-	return filepath.Join(os.TempDir(), "probe-servers.json")
+	// P31-170: the fallback carries the process id. A single host temp name
+	// made every store-less PROCESS on the box one document and one identity,
+	// which is the P31-08 rule applied by accident instead of by configuration:
+	// concurrent `go test` binaries inherited the same TMPDIR and raced on one
+	// servers.json (.tmp rename ENOENT, measured in the P31-170 before-run), and
+	// the loser's peer records were the winner's. Two Server instances in ONE
+	// process still share this path — that is what the bare-literal bootstrap
+	// path (TestP3107) has always meant — but two processes are now two
+	// identities until an operator points PROBE_SERVERS_DB/registry at a shared
+	// directory on purpose.
+	return filepath.Join(os.TempDir(), fmt.Sprintf("probe-servers-%d.json", os.Getpid()))
 }
 
 // load reads the document once. A corrupt file is quarantined, not

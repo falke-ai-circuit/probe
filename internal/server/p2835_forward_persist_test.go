@@ -42,6 +42,12 @@ func p2835Server(t *testing.T, dir string) (*Server, *httptest.Server) {
 	t.Cleanup(func() {
 		ts.Close()
 		srv.registry.Stop()
+		// P31-170: the first process is closed before the second opens the
+		// same directory, so its read loop can still be finishing a peer-down
+		// write when t.TempDir is removed. Close orders teardown ahead of
+		// every later write; without it the cell reds as "TempDir RemoveAll
+		// cleanup: directory not empty" with every assertion green.
+		srv.closeInventory()
 	})
 	return srv, ts
 }

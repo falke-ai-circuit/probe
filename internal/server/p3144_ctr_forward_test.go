@@ -59,6 +59,26 @@ func p3144Rig(t *testing.T, ids ...string) []*p3144Node {
 // The deny lists are empty at this point in every cell, so no revocation_sync
 // crosses these links: whatever the cells observe afterwards is the
 // change-triggered path, not the link-establishment sync.
+// p3144SessionSettled reports whether the registration handler has finished
+// its startup writes (peer_hello + deny-list sync) for this session.
+// P31-170: waiting on s.relays alone let the cell revoke while the link's own
+// convergence sync was still being written, so the peer legitimately saw both
+// frames and the cycle read one receive more than the sum of its wires.
+func p3144SessionSettled(s *relaySession) bool {
+	if s == nil {
+		return false
+	}
+	if s.startupDone == nil {
+		return true
+	}
+	select {
+	case <-s.startupDone:
+		return true
+	default:
+		return false
+	}
+}
+
 func p3144Link(t *testing.T, from, to *p3144Node) {
 	t.Helper()
 	from.srv.SetUplinkForwardTarget(to.ts.URL, "test-token")
@@ -69,10 +89,11 @@ func p3144Link(t *testing.T, from, to *p3144Node) {
 	if err := f.connect(Chain{}); err != nil {
 		t.Fatalf("%s -> %s: uplink did not register: %v", from.id, to.id, err)
 	}
-	p2108WaitFor(t, 5*time.Second, to.id+" to hold the registration from "+from.id, func() bool {
+	p2108WaitFor(t, 5*time.Second, to.id+" to hold the registration from "+from.id+" (startup writes done)", func() bool {
 		to.srv.relayMu.RLock()
-		defer to.srv.relayMu.RUnlock()
-		return to.srv.relays[from.id] != nil
+		rs := to.srv.relays[from.id]
+		to.srv.relayMu.RUnlock()
+		return p3144SessionSettled(rs)
 	})
 }
 
