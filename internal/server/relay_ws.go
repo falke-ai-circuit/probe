@@ -1196,426 +1196,419 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 		if vc.agentID == "" {
 			if frame.Named {
 				info := frame.Info
-				// P31-32: the advertised name must be a NAME before it can
-				// be an identity. A relayed client that spells "relay/" or
-				// any '/' into it is composing an id the server alone
-				// composes, which is exactly how the 8b01c2e bypass landed:
-				// the deny list held "offender", the client sent
-				// "relay/y/offender", and one hop of canonicalisation
-				// returned the name the operator never revoked. Refused by
-				// name here, before anything is built from it.
-				// P31-33 (action 2): an EMPTY name is not an identity when a
-				// deny list is in force. The minted fallback below is
-				// relay-<link>-ch<n>, unique per channel, so it can never be
-				// spelled on a bare-name deny list — meaning a revoked agent
-				// that simply omits `name` reconnects into the one identity
-				// the operator cannot revoke. The client chooses that empty
-				// string; the argument at revoke_enforcement.go:69-74 ("the
-				// client did not choose it") is about the MINTED id, and it
-				// does not survive the observation that the client chose the
-				// absence. Refused with the shape code, before anything is
-				// built from it, and only while a revocation exists: on a
-				// server that has revoked nobody there is nothing to evade,
-				// so pre-upgrade nameless clients keep working unchanged
-				// (TestP3133_NamelessAgentAdmittedWhenNoDenyList).
-				if info.Name == "" && s.revocationsInForce() {
-					// P31-82 — DEAD BY CONSTRUCTION, AND NOW SAID SO.
+					// P31-32: the advertised name must be a NAME before it can
+					// be an identity. A relayed client that spells "relay/" or
+					// any '/' into it is composing an id the server alone
+					// composes, which is exactly how the 8b01c2e bypass landed:
+					// the deny list held "offender", the client sent
+					// "relay/y/offender", and one hop of canonicalisation
+					// returned the name the operator never revoked. Refused by
+					// name here, before anything is built from it.
+					// P31-33 (action 2): an EMPTY name is not an identity when a
+					// deny list is in force. The minted fallback below is
+					// relay-<link>-ch<n>, unique per channel, so it can never be
+					// spelled on a bare-name deny list — meaning a revoked agent
+					// that simply omits `name` reconnects into the one identity
+					// the operator cannot revoke. The client chooses that empty
+					// string; the argument at revoke_enforcement.go:69-74 ("the
+					// client did not choose it") is about the MINTED id, and it
+					// does not survive the observation that the client chose the
+					// absence. Refused with the shape code, before anything is
+					// built from it, and only while a revocation exists: on a
+					// server that has revoked nobody there is nothing to evade,
+					// so pre-upgrade nameless clients keep working unchanged
+					// (TestP3133_NamelessAgentAdmittedWhenNoDenyList).
+					if info.Name == "" && s.revocationsInForce() {
+						// P31-82 — DEAD BY CONSTRUCTION, AND NOW SAID SO.
+						//
+						// P31-80 correctly measured that the LIVE nameless door is
+						// ADMISSION POINT 1 (the sealed blind-admission refusal
+						// above) and left this branch as a band. It then explained
+						// the band with a mechanism that cannot occur: it claimed
+						// the gate is reachable only by a READABLE frame and
+						// concluded "no exchange ran, so composedID() is empty".
+						// The conclusion is right; the stated route is not. A
+						// readable (cleartext) frame on a composed channel is
+						// refused ABOVE, by the downgrade arm at the top of this
+						// loop, on every E2E-active server — the only shipped
+						// posture — and under `--e2e=false` no sealed exchange
+						// completes while a deny list is in force (admission point
+						// 1 refuses the hello), so no composed id can exist
+						// either. Both branches measured by P31-81 §B1 and
+						// re-derived from this file at f1391d4.
+						//
+						// So this arm is UNREACHABLE under both shipped postures
+						// and the drop below is a band no execution can fire. It is
+						// kept, under the record's own token, for ONE reason: a
+						// future edit that lets a readable frame reach a composed
+						// channel would otherwise reopen the lockout here silently,
+						// and the band costs one nil check on a path that already
+						// returned an error. It is NOT part of the door set and no
+						// cell can turn it RED — a control for it would be the
+						// fifth no-failure-mode control in this chain. Every door
+						// this unit closes has a cell that fails without its fix.
+						// P31-128 §3 (U2): the record is dropped inside
+						// refuseRelayChannel, after the refusal is authored.
+						reason := "relayed client declared no name — a server-minted id cannot be on the deny list; set a name on this client"
+						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
+							Code:    RefusalAgentNameShape,
+							AgentID: fmt.Sprintf("relay/%s/ch%d", session.relayID, chanID),
+							Reason:  fmt.Sprintf("relayed on link %s channel %d: %s", session.relayID, chanID, reason),
+						})
+						log.Printf("[server] relayed agent on link %s channel %d REFUSED: %s (nameless, deny list in force)",
+							session.relayID, chanID, RefusalAgentNameShape)
+						continue
+					}
+					if reason, bad := relayShapeRefusal(info.Name); bad {
+						// P31-80 — DOOR FIFTH, the same defect as the
+						// nameless branch above and the one P31-79 §E
+						// MEASURED: the registration opened cleanly (right
+						// keys, right AAD) and is refused here for NAME SHAPE,
+						// upstream of the binding comparison at :1037, so this
+						// `continue` left the exchange's record installed and
+						// the honest peer's later handshake answered
+						// RELAY_CHANNEL_ALREADY_SEALED for the process life.
+						// Same idiom as the binding arm; same ownership token,
+						// because it is the only over-drop guard here.
+						// P31-128 §3 (U2): the record is dropped inside
+						// refuseRelayChannel, after the refusal is authored.
+						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
+							Code:    RefusalAgentNameShape,
+							AgentID: fmt.Sprintf("relay/%s/ch%d", session.relayID, chanID),
+							Reason:  fmt.Sprintf("relayed on link %s channel %d: %s", session.relayID, chanID, reason),
+						})
+						log.Printf("[server] relayed agent on link %s channel %d REFUSED: %s (%s)",
+							session.relayID, chanID, RefusalAgentNameShape, reason)
+						continue
+					}
+					// P31-76 — THE REGISTRATION MUST DECLARE THE NAME THE EXCHANGE
+					// PROVED (P31-75's key/identity split).
 					//
-					// P31-80 correctly measured that the LIVE nameless door is
-					// ADMISSION POINT 1 (the sealed blind-admission refusal
-					// above) and left this branch as a band. It then explained
-					// the band with a mechanism that cannot occur: it claimed
-					// the gate is reachable only by a READABLE frame and
-					// concluded "no exchange ran, so composedID() is empty".
-					// The conclusion is right; the stated route is not. A
-					// readable (cleartext) frame on a composed channel is
-					// refused ABOVE, by the downgrade arm at the top of this
-					// loop, on every E2E-active server — the only shipped
-					// posture — and under `--e2e=false` no sealed exchange
-					// completes while a deny list is in force (admission point
-					// 1 refuses the hello), so no composed id can exist
-					// either. Both branches measured by P31-81 §B1 and
-					// re-derived from this file at f1391d4.
+					// A sealed exchange binds exactly one name: sec_hello.agent_id.
+					// That value built the transcript T, the peer's K2 signature
+					// was verified over it, the pin was looked up under it, and the
+					// L3 record was filed under relay/<link>/<that name>. The
+					// registration frame is sealed under THOSE keys and arrives
+					// carrying its own name, and nothing used to compare them: a
+					// peer offered as X, registered declaring Y, was admitted as
+					// relay/<link>/Y with no refusal anywhere, while the payload
+					// keys stayed filed under X. Every operator decision keyed by
+					// name — the carry row, the deny question, the floor — was then
+					// asked about an id whose keys belonged to a different name.
 					//
-					// So this arm is UNREACHABLE under both shipped postures
-					// and the drop below is a band no execution can fire. It is
-					// kept, under the record's own token, for ONE reason: a
-					// future edit that lets a readable frame reach a composed
-					// channel would otherwise reopen the lockout here silently,
-					// and the band costs one nil check on a path that already
-					// returned an error. It is NOT part of the door set and no
-					// cell can turn it RED — a control for it would be the
-					// fifth no-failure-mode control in this chain. Every door
-					// this unit closes has a cell that fails without its fix.
-					// P31-128 §3 (U2): the record is dropped inside
-					// refuseRelayChannel, after the refusal is authored.
-					reason := "relayed client declared no name — a server-minted id cannot be on the deny list; set a name on this client"
-					s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
-						Code:    RefusalAgentNameShape,
-						AgentID: fmt.Sprintf("relay/%s/ch%d", session.relayID, chanID),
-						Reason:  fmt.Sprintf("relayed on link %s channel %d: %s", session.relayID, chanID, reason),
-					})
-					log.Printf("[server] relayed agent on link %s channel %d REFUSED: %s (nameless, deny list in force)",
-						session.relayID, chanID, RefusalAgentNameShape)
-					continue
-				}
-				if reason, bad := relayShapeRefusal(info.Name); bad {
-					// P31-80 — DOOR FIFTH, the same defect as the
-					// nameless branch above and the one P31-79 §E
-					// MEASURED: the registration opened cleanly (right
-					// keys, right AAD) and is refused here for NAME SHAPE,
-					// upstream of the binding comparison at :1037, so this
-					// `continue` left the exchange's record installed and
-					// the honest peer's later handshake answered
-					// RELAY_CHANNEL_ALREADY_SEALED for the process life.
-					// Same idiom as the binding arm; same ownership token,
-					// because it is the only over-drop guard here.
-					// P31-128 §3 (U2): the record is dropped inside
-					// refuseRelayChannel, after the refusal is authored.
-					s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
-						Code:    RefusalAgentNameShape,
-						AgentID: fmt.Sprintf("relay/%s/ch%d", session.relayID, chanID),
-						Reason:  fmt.Sprintf("relayed on link %s channel %d: %s", session.relayID, chanID, reason),
-					})
-					log.Printf("[server] relayed agent on link %s channel %d REFUSED: %s (%s)",
-						session.relayID, chanID, RefusalAgentNameShape, reason)
-					continue
-				}
-				// P31-76 — THE REGISTRATION MUST DECLARE THE NAME THE EXCHANGE
-				// PROVED (P31-75's key/identity split).
-				//
-				// A sealed exchange binds exactly one name: sec_hello.agent_id.
-				// That value built the transcript T, the peer's K2 signature
-				// was verified over it, the pin was looked up under it, and the
-				// L3 record was filed under relay/<link>/<that name>. The
-				// registration frame is sealed under THOSE keys and arrives
-				// carrying its own name, and nothing used to compare them: a
-				// peer offered as X, registered declaring Y, was admitted as
-				// relay/<link>/Y with no refusal anywhere, while the payload
-				// keys stayed filed under X. Every operator decision keyed by
-				// name — the carry row, the deny question, the floor — was then
-				// asked about an id whose keys belonged to a different name.
-				//
-				// THE COMPARISON IS HERE AND NOT IN THE EXCHANGE because the
-				// second name does not exist until this frame: negotiateSealedHandshakeOver
-				// runs when the OFFER is consumed, and a relayed offer is the
-				// only source of a name at that moment. Asserting the binding
-				// there would compare a value with itself. (The direct path
-				// makes the same comparison at server_ws.go:370, for the same
-				// reason — registration is where the two names meet.)
-				//
-				// A RECORD WAS INSTALLED BY THE EXCHANGE, so the refusal DROPS
-				// it before answering: recordRelayedL3Session refuses a
-				// collision for the life of the process, so a record left
-				// behind here would lock the proven name out of this link
-				// permanently. "Refused" must mean no keys, not orphaned keys.
-				if proven := vc.boundName(); proven != "" && proven != info.Name {
-					// P31-78 (fix 4) — ONE DERIVATION. This used to compose
-					// relayedL3ID(session.relayID, proven) a THIRD time, a
-					// second spelling of the key the exchange already
-					// installed. vc.composedID() IS that key: relay_sec.go
-					// runRelayedHandshake writes secComposed and secBound in
-					// one critical section, so a non-empty proven name
-					// implies a non-empty composed id. Composing it again
-					// here was the duplicate-question class this unit exists
-					// to end, reintroduced in miniature.
-					// P31-128 §3 (U2): the record is dropped inside
-					// refuseRelayChannel, after the refusal is authored.
-					filed := vc.composedID()
-					s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
-						Code:    RefusalAgentSecPinMismatch,
-						AgentID: filed,
-						Reason: fmt.Sprintf("relay %s channel %d: the sealed exchange proved %q (sec_hello.agent_id, signed) but this registration declares %q — "+
-							"a session's keys are bound to the name that negotiated them, and the record it installed has been dropped",
-							session.relayID, chanID, proven, info.Name),
-					})
-					log.Printf("[server] relay %s channel %d REFUSED: %s (registration declares %q, the exchange proved %q — no record kept)",
-						session.relayID, chanID, RefusalAgentSecPinMismatch, info.Name, proven)
-					continue
-				}
-				// Apply relay prefix: relay/{relay_id}/{agent_name}
-				// bare is the server's record of the name this channel was
-				// admitted under; agentID is the id the topology shows.
-				//
-				// P31-76: `bare` is now the PROVEN name whenever an exchange
-				// completed — the comparison above makes info.Name equal to it
-				// — so this line composes the same id the record was filed
-				// under (vc.composedID) rather than a second derivation that
-				// merely happens to agree.
-				bare := info.Name
-				agentID := bare
-				if agentID == "" {
-					agentID = fmt.Sprintf("relay-%s-ch%d", session.relayID, chanID)
-					bare = agentID
-				}
-				// Prefix with relay path for topology visibility
-				agentID = fmt.Sprintf("relay/%s/%s", session.relayID, agentID)
-				// P31-76 — THE NAMES ARE ONE, ASSERTED RATHER THAN ASSUMED.
-				// The registry id, the record key and the name teardown drops
-				// must be a single string on a negotiated channel. If a future
-				// edit reintroduces a second derivation, this line is where it
-				// becomes visible instead of becoming a split key.
-				if filed := vc.composedID(); filed != "" && filed != agentID {
-					log.Printf("[server] relay %s channel %d: BINDING INVARIANT BROKEN — record filed under %q but this admission composes %q",
-						session.relayID, chanID, filed, agentID)
-					// P31-78 (fix 1) — DROP BEFORE REFUSING, exactly as the
-					// binding arm does 35 lines above. This arm is the
-					// BACKSTOP: it only fires when the front comparison was
-					// disarmed or a future edit reintroduced a second
-					// derivation, and its own failure mode used to be the
-					// defect it backstops — a refusal that left the record
-					// installed, so the proven name was locked out of this
-					// link with RELAY_CHANNEL_ALREADY_SEALED for the life of
-					// the process. Measured: P31-77's mutant M3 (front arm
-					// off, assertion retained) left record(X)=true and the
-					// lockout. A safety net whose failure mode is the hole it
-					// covers is not a net; "refused" must mean no keys.
-					// P31-128 §3 (U2): the record is dropped inside
-					// refuseRelayChannel, after the refusal is authored.
-					s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
-						Code:    RefusalAgentSecPinMismatch,
-						AgentID: filed,
-						Reason: fmt.Sprintf("relay %s channel %d: sealed session filed under %q but registration composes %q — refusing rather than admitting an id whose keys belong to another name",
-							session.relayID, chanID, filed, agentID),
-					})
-					continue
-				}
-				// P31-23: the claim P31-22 recorded is COMPARED here against
-				// the id this server just built, under the operator's
-				// posture (route_verify.go). Placed after the deny question
-				// — a revoked client is still refused by its own name under
-				// every posture — and BEFORE admitInbound, so a refused
-				// channel costs no admission slot, mints no identity, writes
-				// no route and installs no conn: it is answered by name and
-				// never becomes live. Under the shipped default (off) this
-				// returns without reading the claim at all.
-				if ferr := s.applyRouteVerify(session, chanID, vc, agentID); ferr != nil {
-					// P31-82 — DOOR 4: THE ROUTE-VERIFY REFUSAL DROPPED
-					// NOTHING, UNDER EVERY `enforce` POSTURE.
+					// THE COMPARISON IS HERE AND NOT IN THE EXCHANGE because the
+					// second name does not exist until this frame: negotiateSealedHandshakeOver
+					// runs when the OFFER is consumed, and a relayed offer is the
+					// only source of a name at that moment. Asserting the binding
+					// there would compare a value with itself. (The direct path
+					// makes the same comparison at server_ws.go:370, for the same
+					// reason — registration is where the two names meet.)
 					//
-					// The claim is written by the RELAY on channel_open, before
-					// any exchange, so a mismatching claim needs no cooperation
-					// from the agent: negotiate, register, and this arm refuses
-					// a channel that is holding the record the exchange
-					// installed. The refusal below released the channel and left
-					// the record — RELAY_CHANNEL_ALREADY_SEALED for every later
-					// handshake for that name on this link, for the life of the
-					// process. Measured at f1391d4 by
-					// TestP3182_RouteVerifyDropsRecord.
+					// A RECORD WAS INSTALLED BY THE EXCHANGE, so the refusal DROPS
+					// it before answering: recordRelayedL3Session refuses a
+					// collision for the life of the process, so a record left
+					// behind here would lock the proven name out of this link
+					// permanently. "Refused" must mean no keys, not orphaned keys.
+					if proven := vc.boundName(); proven != "" && proven != info.Name {
+						// P31-78 (fix 4) — ONE DERIVATION. This used to compose
+						// relayedL3ID(session.relayID, proven) a THIRD time, a
+						// second spelling of the key the exchange already
+						// installed. vc.composedID() IS that key: relay_sec.go
+						// runRelayedHandshake writes secComposed and secBound in
+						// one critical section, so a non-empty proven name
+						// implies a non-empty composed id. Composing it again
+						// here was the duplicate-question class this unit exists
+						// to end, reintroduced in miniature.
+						// P31-128 §3 (U2): the record is dropped inside
+						// refuseRelayChannel, after the refusal is authored.
+						filed := vc.composedID()
+						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
+							Code:    RefusalAgentSecPinMismatch,
+							AgentID: filed,
+							Reason: fmt.Sprintf("relay %s channel %d: the sealed exchange proved %q (sec_hello.agent_id, signed) but this registration declares %q — "+
+								"a session's keys are bound to the name that negotiated them, and the record it installed has been dropped",
+								session.relayID, chanID, proven, info.Name),
+						})
+						log.Printf("[server] relay %s channel %d REFUSED: %s (registration declares %q, the exchange proved %q — no record kept)",
+							session.relayID, chanID, RefusalAgentSecPinMismatch, info.Name, proven)
+						continue
+					}
+					// Apply relay prefix: relay/{relay_id}/{agent_name}
+					// bare is the server's record of the name this channel was
+					// admitted under; agentID is the id the topology shows.
 					//
-					// THE DROP IS NOT INSIDE applyRouteVerify and must not move
-					// there: that function is bookkeeping plus a verdict, and
-					// under `warn` it returns nil after recording a mismatch — a
-					// drop there would tear down a channel the posture says to
-					// ADMIT. The drop belongs to the branch that acts on the
-					// verdict, so it holds under `enforce` set by any route: the
-					// CLI flag, the API, or a test.
-					//
-					// vc.agentID is still "" here (it is written after
-					// admitInbound), so the composed id is the channel's only
-					// name and the ownership token is what keeps a replacement's
-					// record out of this channel's teardown.
-					// P31-128 §3 (U2): the record is dropped inside
-					// refuseRelayChannel, after the refusal is authored.
-					s.refuseRelayChannel(session, chanID, ferr)
-					log.Printf("[server] relayed agent %s REFUSED: %s (route verify=%s, link %s channel %d)",
-						agentID, RefusalAgentRouteIDMismatch, s.RouteVerifyPosture(), session.relayID, chanID)
-					continue
-				}
-				// P31-F3 + P31-32: the deny list is an identity check and
-				// identity does not depend on the transport. It holds BARE
-				// names while this id is `relay/<link>/<name>`, so the
-				// question is asked with the BARE name recorded above —
-				// never with a name parsed back out of the advertised
-				// string. Checked BEFORE admission: the channel is answered
-				// with a named refusal and never becomes live, so a revoked
-				// agent cannot hold a session for even one frame.
-				if bare, revoked := s.agentDenyForChannel(agentID, bare, session.relayID); revoked {
-					s.refuseRelayChannel(session, chanID, revokeRefusal(agentID, bare))
-					log.Printf("[server] relayed agent %s REFUSED: revoked (link %s channel %d, matched bare name %q)",
-						agentID, session.relayID, chanID, bare)
-					continue
-				}
-				// P31-70 (P31-68 B2) — the payload-seal FLOOR on the RELAYED
-				// path. This is the SECOND caller of the one predicate the
-				// direct arrival path calls at server_ws.go:457; no second
-				// predicate exists, because "one predicate with one caller" is
-				// the defect this unit closes.
-				//
-				// Same place, same semantics as the direct call site: after the
-				// deny question (a revoked peer is refused by its own name under
-				// every posture) and BEFORE admitInbound and registration, so a
-				// refused channel costs no admission slot, mints no identity,
-				// writes no route and creates NO registry row. "Refused" and
-				// "admitted at v0" therefore cannot look the same.
-				//
-				// THE ID IS THE COMPOSED ONE, agentID = relay/<link>/<name>.
-				// That is the key recordRelayedL3Session installs (relay_sec.go,
-				// relayedL3ID — the same composition this line just performed)
-				// and the id the registration is written under, so the question
-				// asked here is exactly the direct path's — "does this peer hold
-				// a LIVE v1 payload session" — against the record this channel's
-				// handshake actually installed. The bare name is not a key on
-				// this transport (p3162's cell asserts l3Session(bare) is nil),
-				// so asking with it would refuse every relayed peer; the channel
-				// principal relay/<link>/ch<n> is a key no handshake ever writes,
-				// so asking with it would bind nothing.
-				// P31-71: the transport asking is the CHANNEL (vc), the same
-				// handle the handshake recorded on the record — so the floor
-				// asks presence AND liveness with the one predicate both
-				// admission paths read. Passing anything else here (the
-				// composed id, the bare name, the session) would answer a
-				// different question and refuse the peer that just negotiated.
-				if ferr := s.payloadSealFloorRefusal(agentID, vc); ferr != nil {
-					log.Printf("[agent-sec] payload seal REFUSED: relayed agent %s under posture %s (link %s channel %d) — %v",
-						agentID, s.PayloadSealPosture(), session.relayID, chanID, ferr)
-					s.refuseRelayChannel(session, chanID, ferr)
-					continue
-				}
-				// P21-04: a relayed client is subject to the same
-				// admission as a direct one. Asserted here, at the point
-				// the client would become live, not assumed from the
-				// transport.
-				if !s.admitInbound(agentID, true) {
-					log.Printf("[server] relayed agent %s: rate/concurrency limit refused (link %s)", agentID, session.relayID)
-					continue
-				}
-				// P15-12: the pending-channel → registered-channel
-				// identity flip is written under the session's
-				// channelsMu. Readers (relayChannelOwner, liveRelays,
-				// topology, the live peer row) walk the same channel
-				// objects under channelsMu.RLock; the unlocked write
-				// here is the vc.agentID data race the -race run on
-				// the P15-12 concurrency test caught.
-				//
-				// P31-32: bareName is recorded in the same critical
-				// section as agentID — one admission decision, one
-				// write. A later deny or revoke question reads it back
-				// instead of re-parsing the composed id, so the two
-				// fields can never disagree about what was admitted.
-				session.channelsMu.Lock()
-				vc.agentID = agentID
-				vc.bareName = bare
-				session.channelsMu.Unlock()
-				// P31-64: the exchange is over the moment the channel is
-				// addressable. A phase that outlived its admission would make
-				// the next frame look like a handshake frame.
-				vc.clearPhase()
-
-				// P31-09: the registry now holds the id this server just
-				// built for this agent, so a revocation written against the
-				// BARE name can find this composed spelling and a revocation
-				// written against the composed id can deny the agent when it
-				// returns bare. Recorded AFTER the deny check (a refused
-				// arrival is not an identity this server minted) and before
-				// registration, so the identity exists the moment the
-				// channel becomes addressable. A persist failure is logged
-				// and keeps the in-memory record: bookkeeping never refuses
-				// an admission this unit is not allowed to change.
-				if err := s.identities.Record(bare, agentID); err != nil {
-					log.Printf("[server] relayed agent %s: mint registry record failed: %v", agentID, err)
-				}
-				// P21-04: policy decides whether this relayed client is
-				// served here or carried further up OUR uplink. relay_all
-				// recurses; relay and local stop at this server — that is
-				// the whole difference between the two policies.
-				//
-				// P31-74: the question is NOT asked again here. It was
-				// asked once, at the guard, under this same name — and
-				// asking it a second time with the composed id is exactly
-				// how a per-agent relay_all row produced two answers for
-				// one channel (the guard read `local`, this line read
-				// `relay_all`, and the hop carried a channel whose payload
-				// keys it had just negotiated). This site reads the
-				// channel's recorded disposition; a channel that somehow
-				// reaches here undecided is asked with the name it was
-				// admitted under, which composes the same id the old line
-				// resolved.
-				if s.relayedChannelCarries(session, vc, chanID, bare) {
-					link, ferr := s.forwardArrival(agentID, session.chain, func(p []byte) {
-						_ = vc.WriteMessage(websocket.TextMessage, p)
-					}, payloadRaw)
-					if ferr != nil {
+					// P31-76: `bare` is now the PROVEN name whenever an exchange
+					// completed — the comparison above makes info.Name equal to it
+					// — so this line composes the same id the record was filed
+					// under (vc.composedID) rather than a second derivation that
+					// merely happens to agree.
+					bare := info.Name
+					agentID := bare
+					if agentID == "" {
+						agentID = fmt.Sprintf("relay-%s-ch%d", session.relayID, chanID)
+						bare = agentID
+					}
+					// Prefix with relay path for topology visibility
+					agentID = fmt.Sprintf("relay/%s/%s", session.relayID, agentID)
+					// P31-76 — THE NAMES ARE ONE, ASSERTED RATHER THAN ASSUMED.
+					// The registry id, the record key and the name teardown drops
+					// must be a single string on a negotiated channel. If a future
+					// edit reintroduces a second derivation, this line is where it
+					// becomes visible instead of becoming a split key.
+					if filed := vc.composedID(); filed != "" && filed != agentID {
+						log.Printf("[server] relay %s channel %d: BINDING INVARIANT BROKEN — record filed under %q but this admission composes %q",
+							session.relayID, chanID, filed, agentID)
+						// P31-78 (fix 1) — DROP BEFORE REFUSING, exactly as the
+						// binding arm does 35 lines above. This arm is the
+						// BACKSTOP: it only fires when the front comparison was
+						// disarmed or a future edit reintroduced a second
+						// derivation, and its own failure mode used to be the
+						// defect it backstops — a refusal that left the record
+						// installed, so the proven name was locked out of this
+						// link with RELAY_CHANNEL_ALREADY_SEALED for the life of
+						// the process. Measured: P31-77's mutant M3 (front arm
+						// off, assertion retained) left record(X)=true and the
+						// lockout. A safety net whose failure mode is the hole it
+						// covers is not a net; "refused" must mean no keys.
+						// P31-128 §3 (U2): the record is dropped inside
+						// refuseRelayChannel, after the refusal is authored.
+						s.refuseRelayChannel(session, chanID, &ForwardRefusalError{
+							Code:    RefusalAgentSecPinMismatch,
+							AgentID: filed,
+							Reason: fmt.Sprintf("relay %s channel %d: sealed session filed under %q but registration composes %q — refusing rather than admitting an id whose keys belong to another name",
+								session.relayID, chanID, filed, agentID),
+						})
+						continue
+					}
+					// P31-23: the claim P31-22 recorded is COMPARED here against
+					// the id this server just built, under the operator's
+					// posture (route_verify.go). Placed after the deny question
+					// — a revoked client is still refused by its own name under
+					// every posture — and BEFORE admitInbound, so a refused
+					// channel costs no admission slot, mints no identity, writes
+					// no route and installs no conn: it is answered by name and
+					// never becomes live. Under the shipped default (off) this
+					// returns without reading the claim at all.
+					if ferr := s.applyRouteVerify(session, chanID, vc, agentID); ferr != nil {
+						// P31-82 — DOOR 4: THE ROUTE-VERIFY REFUSAL DROPPED
+						// NOTHING, UNDER EVERY `enforce` POSTURE.
+						//
+						// The claim is written by the RELAY on channel_open, before
+						// any exchange, so a mismatching claim needs no cooperation
+						// from the agent: negotiate, register, and this arm refuses
+						// a channel that is holding the record the exchange
+						// installed. The refusal below released the channel and left
+						// the record — RELAY_CHANNEL_ALREADY_SEALED for every later
+						// handshake for that name on this link, for the life of the
+						// process. Measured at f1391d4 by
+						// TestP3182_RouteVerifyDropsRecord.
+						//
+						// THE DROP IS NOT INSIDE applyRouteVerify and must not move
+						// there: that function is bookkeeping plus a verdict, and
+						// under `warn` it returns nil after recording a mismatch — a
+						// drop there would tear down a channel the posture says to
+						// ADMIT. The drop belongs to the branch that acts on the
+						// verdict, so it holds under `enforce` set by any route: the
+						// CLI flag, the API, or a test.
+						//
+						// vc.agentID is still "" here (it is written after
+						// admitInbound), so the composed id is the channel's only
+						// name and the ownership token is what keeps a replacement's
+						// record out of this channel's teardown.
+						// P31-128 §3 (U2): the record is dropped inside
+						// refuseRelayChannel, after the refusal is authored.
 						s.refuseRelayChannel(session, chanID, ferr)
-						log.Printf("[server] relayed agent %s refused: %v", agentID, ferr)
+						log.Printf("[server] relayed agent %s REFUSED: %s (route verify=%s, link %s channel %d)",
+							agentID, RefusalAgentRouteIDMismatch, s.RouteVerifyPosture(), session.relayID, chanID)
 						continue
 					}
-					if link != nil {
-						vc.sink = func(p []byte) { _ = link.Send(p) }
-						vc.onClose = link.Close
-						log.Printf("[server] relayed agent %s re-forwarded upstream via %s", agentID, link.Via)
+					// P31-F3 + P31-32: the deny list is an identity check and
+					// identity does not depend on the transport. It holds BARE
+					// names while this id is `relay/<link>/<name>`, so the
+					// question is asked with the BARE name recorded above —
+					// never with a name parsed back out of the advertised
+					// string. Checked BEFORE admission: the channel is answered
+					// with a named refusal and never becomes live, so a revoked
+					// agent cannot hold a session for even one frame.
+					if bare, revoked := s.agentDenyForChannel(agentID, bare, session.relayID); revoked {
+						s.refuseRelayChannel(session, chanID, revokeRefusal(agentID, bare))
+						log.Printf("[server] relayed agent %s REFUSED: revoked (link %s channel %d, matched bare name %q)",
+							agentID, session.relayID, chanID, bare)
 						continue
 					}
+					// P31-70 (P31-68 B2) — the payload-seal FLOOR on the RELAYED
+					// path. This is the SECOND caller of the one predicate the
+					// direct arrival path calls at server_ws.go:457; no second
+					// predicate exists, because "one predicate with one caller" is
+					// the defect this unit closes.
+					//
+					// Same place, same semantics as the direct call site: after the
+					// deny question (a revoked peer is refused by its own name under
+					// every posture) and BEFORE admitInbound and registration, so a
+					// refused channel costs no admission slot, mints no identity,
+					// writes no route and creates NO registry row. "Refused" and
+					// "admitted at v0" therefore cannot look the same.
+					//
+					// THE ID IS THE COMPOSED ONE, agentID = relay/<link>/<name>.
+					// That is the key recordRelayedL3Session installs (relay_sec.go,
+					// relayedL3ID — the same composition this line just performed)
+					// and the id the registration is written under, so the question
+					// asked here is exactly the direct path's — "does this peer hold
+					// a LIVE v1 payload session" — against the record this channel's
+					// handshake actually installed. The bare name is not a key on
+					// this transport (p3162's cell asserts l3Session(bare) is nil),
+					// so asking with it would refuse every relayed peer; the channel
+					// principal relay/<link>/ch<n> is a key no handshake ever writes,
+					// so asking with it would bind nothing.
+					// P31-71: the transport asking is the CHANNEL (vc), the same
+					// handle the handshake recorded on the record — so the floor
+					// asks presence AND liveness with the one predicate both
+					// admission paths read. Passing anything else here (the
+					// composed id, the bare name, the session) would answer a
+					// different question and refuse the peer that just negotiated.
+					if ferr := s.payloadSealFloorRefusal(agentID, vc); ferr != nil {
+						log.Printf("[agent-sec] payload seal REFUSED: relayed agent %s under posture %s (link %s channel %d) — %v",
+							agentID, s.PayloadSealPosture(), session.relayID, chanID, ferr)
+						s.refuseRelayChannel(session, chanID, ferr)
+						continue
+					}
+					// P21-04: a relayed client is subject to the same
+					// admission as a direct one. Asserted here, at the point
+					// the client would become live, not assumed from the
+					// transport.
+					if !s.admitInbound(agentID, true) {
+						log.Printf("[server] relayed agent %s: rate/concurrency limit refused (link %s)", agentID, session.relayID)
+						continue
+					}
+					// P15-12: the pending-channel → registered-channel
+					// identity flip is written under the session's
+					// channelsMu. Readers (relayChannelOwner, liveRelays,
+					// topology, the live peer row) walk the same channel
+					// objects under channelsMu.RLock; the unlocked write
+					// here is the vc.agentID data race the -race run on
+					// the P15-12 concurrency test caught.
+					//
+					// P31-32: bareName is recorded in the same critical
+					// section as agentID — one admission decision, one
+					// write. A later deny or revoke question reads it back
+					// instead of re-parsing the composed id, so the two
+					// fields can never disagree about what was admitted.
+					session.channelsMu.Lock()
+					vc.agentID = agentID
+					vc.bareName = bare
+					session.channelsMu.Unlock()
+					// P31-64: the exchange is over the moment the channel is
+					// addressable. A phase that outlived its admission would make
+					// the next frame look like a handshake frame.
+					vc.clearPhase()
+
+					// P31-09: the registry now holds the id this server just
+					// built for this agent, so a revocation written against the
+					// BARE name can find this composed spelling and a revocation
+					// written against the composed id can deny the agent when it
+					// returns bare. Recorded AFTER the deny check (a refused
+					// arrival is not an identity this server minted) and before
+					// registration, so the identity exists the moment the
+					// channel becomes addressable. A persist failure is logged
+					// and keeps the in-memory record: bookkeeping never refuses
+					// an admission this unit is not allowed to change.
+					if err := s.identities.Record(bare, agentID); err != nil {
+						log.Printf("[server] relayed agent %s: mint registry record failed: %v", agentID, err)
+					}
+					// P21-04: policy decides whether this relayed client is
+					// served here or carried further up OUR uplink. relay_all
+					// recurses; relay and local stop at this server — that is
+					// the whole difference between the two policies.
+					//
+					// P31-74: the question is NOT asked again here. It was
+					// asked once, at the guard, under this same name — and
+					// asking it a second time with the composed id is exactly
+					// how a per-agent relay_all row produced two answers for
+					// one channel (the guard read `local`, this line read
+					// `relay_all`, and the hop carried a channel whose payload
+					// keys it had just negotiated). This site reads the
+					// channel's recorded disposition; a channel that somehow
+					// reaches here undecided is asked with the name it was
+					// admitted under, which composes the same id the old line
+					// resolved.
+					if s.relayedChannelCarries(session, vc, chanID, bare) {
+						link, ferr := s.forwardArrival(agentID, session.chain, func(p []byte) {
+							_ = vc.WriteMessage(websocket.TextMessage, p)
+						}, payloadRaw)
+						if ferr != nil {
+							s.refuseRelayChannel(session, chanID, ferr)
+							log.Printf("[server] relayed agent %s refused: %v", agentID, ferr)
+							continue
+						}
+						if link != nil {
+							vc.sink = func(p []byte) { _ = link.Send(p) }
+							vc.onClose = link.Close
+							log.Printf("[server] relayed agent %s re-forwarded upstream via %s", agentID, link.Via)
+							continue
+						}
+					}
+					// P31-168: THE CONN IS INSTALLED BEFORE THE ID IS PUBLISHED.
+					// Registry presence is what every waiter in this package reads as
+					// "this agent is addressable", and the first thing it does with that
+					// is resolve s.conns[agentID]. The install used to come after
+					// Register, so a waiter woken by the registry could resolve a nil
+					// conn (measured at 57486a3 under -race -count=5:
+					// p2313_onehop_alive_test.go:122 "conn is not a virtualConn (<nil>)").
+					// The displacement rules below are unchanged.
+					// Register the virtual connection in the server's conn map.
+					// P28-14: the relay lane takes the conns entry (the newer
+					// admission wins, matching the duplicate-relay_id
+					// displacement declared at registration), but it never
+					// replaces a write mutex it does not own. If the entry
+					// belongs to a live DIRECT socket, replacing it hands that
+					// socket's pong path (writeAgentFrameLocked) and
+					// writeToAgentLocked a foreign mutex.
+					//
+					// P28-16: ownership is a fact about the mutex entry, not
+					// about the conns map. `prev == nil` does NOT mean this lane
+					// owns the entry: a direct arrival arms its mutex before
+					// forwardArrival (server_ws.go:321) and only registers after
+					// it returns (:366, :389), so while that arrival is parked
+					// the conns entry is nil and the mutex entry is populated and
+					// owned by that arrival's deliver closure. Installing here
+					// would leave the arrival's own registration publishing a
+					// foreign mutex over a live socket. Install only when the
+					// entry is empty (nothing to displace) or the conns entry
+					// being displaced is another virtualConn from this lane.
+					s.mu.Lock()
+					prev := s.conns[agentID]
+					s.conns[agentID] = vc
+					_, displacedVirtual := prev.(*virtualConn)
+					if s.connWriteMu[agentID] == nil || displacedVirtual {
+						s.connWriteMu[agentID] = &session.writeMu
+					}
+					s.mu.Unlock()
+					s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities)
+					s.sessions.CreateSession(agentID)
+					// P21-08: per-link counters, hooked where the agent is
+					// admitted on this link.
+					s.noteRelayedAgent(session, agentID)
+
+
+					// P21-05: the routing truth for a relayed agent, keyed by
+					// the registry id AND the agent's published name (the id an
+					// operator can actually address). Written here, at
+					// registration, and dropped with the channel.
+					s.setRelayRoute(agentID, info.Name, session.relayID, chanID, vc)
+
+					if s.tokenTTL > 0 {
+						s.SetTokenExpiry(agentID, time.Now().Add(s.tokenTTL))
+					}
+
+					log.Printf("[server] relayed agent registered: %s (relay=%s, channel=%d)", agentID, session.relayID, chanID)
+					// P31-22: the claim is read here and logged beside the
+					// id the server itself built. logRouteClaim returns
+					// nothing and no caller branches on it — the claim cannot
+					// change this admission because there is no expression
+					// here that could consume it.
+					s.logRouteClaim(session, chanID, vc, agentID)
+					continue
 				}
-				// P31-168: THE CONN IS INSTALLED BEFORE THE ID IS PUBLISHED.
-				// Every waiter in this package — and every operator-facing
-				// "registered" check — treats registry presence as "this agent
-				// is addressable", and the first thing it does with that is
-				// resolve s.conns[agentID]. The install used to come AFTER
-				// Register, so a waiter woken by the registry could resolve a
-				// nil conn (measured at 57486a3 under -race -count=5 and under
-				// whole-repo load: TestP2313_OneHopRelayedAgentAlive,
-				// "agent relay/p2313-relay/p2313-hopped-agent conn is not a
-				// virtualConn (<nil>)"). Installing first makes the published
-				// id mean what every reader assumes it means.
-				//
-				// The displacement rules below are unchanged and still run at
-				// the same point in the admission sequence (after the exchange,
-				// after forwardArrival, before the registry line).
-				// Register the virtual connection in the server's conn map.
-				// P28-14: the relay lane takes the conns entry (the newer
-				// admission wins, matching the duplicate-relay_id
-				// displacement declared at registration), but it never
-				// replaces a write mutex it does not own. If the entry
-				// belongs to a live DIRECT socket, replacing it hands that
-				// socket's pong path (writeAgentFrameLocked) and
-				// writeToAgentLocked a foreign mutex.
-				//
-				// P28-16: ownership is a fact about the mutex entry, not
-				// about the conns map. `prev == nil` does NOT mean this lane
-				// owns the entry: a direct arrival arms its mutex before
-				// forwardArrival (server_ws.go:321) and only registers after
-				// it returns (:366, :389), so while that arrival is parked
-				// the conns entry is nil and the mutex entry is populated and
-				// owned by that arrival's deliver closure. Installing here
-				// would leave the arrival's own registration publishing a
-				// foreign mutex over a live socket. Install only when the
-				// entry is empty (nothing to displace) or the conns entry
-				// being displaced is another virtualConn from this lane.
-
-				// P21-05: the routing truth for a relayed agent, keyed by
-				// the registry id AND the agent's published name (the id an
-				// operator can actually address). Written here, at
-				// registration, and dropped with the channel.
-				s.mu.Lock()
-				prev := s.conns[agentID]
-				s.conns[agentID] = vc
-				_, displacedVirtual := prev.(*virtualConn)
-				if s.connWriteMu[agentID] == nil || displacedVirtual {
-					s.connWriteMu[agentID] = &session.writeMu
-				}
-				s.mu.Unlock()
-				s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities)
-				s.sessions.CreateSession(agentID)
-				// P21-08: per-link counters, hooked where the agent is
-				// admitted on this link.
-				s.noteRelayedAgent(session, agentID)
-
-				s.setRelayRoute(agentID, info.Name, session.relayID, chanID, vc)
-
-				if s.tokenTTL > 0 {
-					s.SetTokenExpiry(agentID, time.Now().Add(s.tokenTTL))
-				}
-
-				log.Printf("[server] relayed agent registered: %s (relay=%s, channel=%d)", agentID, session.relayID, chanID)
-				// P31-22: the claim is read here and logged beside the
-				// id the server itself built. logRouteClaim returns
-				// nothing and no caller branches on it — the claim cannot
-				// change this admission because there is no expression
-				// here that could consume it.
-				s.logRouteClaim(session, chanID, vc, agentID)
-				continue
-			}
 			// Not an agent info message — skip
 			log.Printf("[server] relay %s channel %d: expected agent info, got type=%s", reg.RelayID, chanID, env.Type)
 			continue
