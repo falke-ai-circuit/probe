@@ -196,8 +196,16 @@ func TestP31122_DirectRevokedAgentToldUnderE2E(t *testing.T) {
 	go func() { _ = a.Run() }()
 	t.Cleanup(a.Stop)
 
-	p2108WaitFor(t, 10*time.Second, "the agent's log to name FORWARD_AGENT_REVOKED on the direct leg", func() bool {
-		return sink.contains(RefusalAgentRevoked)
+	// P31-170: wait on the policyRefusalLine the assertion below checks, not on
+	// the bare code — the server logs REFUSED: FORWARD_AGENT_REVOKED before the
+	// agent classifies the frame, which let the wait pass ahead of the state.
+	p2108WaitFor(t, 10*time.Second, "the agent's read path to reach policyRefusalLine with FORWARD_AGENT_REVOKED on the direct leg", func() bool {
+		for _, line := range strings.Split(sink.String(), "\n") {
+			if strings.Contains(line, RefusalAgentRevoked) && strings.Contains(line, "[policy] admission refused") {
+				return true
+			}
+		}
+		return false
 	})
 	if !sink.contains("[policy] admission refused") {
 		t.Fatalf("the code reached the log but not through policyRefusalLine — the agent cannot classify it "+
@@ -266,8 +274,15 @@ func TestP31122_RelayedRevokedAgentToldUnderE2E(t *testing.T) {
 	go func() { _ = a.Run() }()
 	t.Cleanup(a.Stop)
 
-	p2108WaitFor(t, 12*time.Second, "the agent's log to name FORWARD_AGENT_REVOKED through the relay", func() bool {
-		return sink.contains(RefusalAgentRevoked)
+	// P31-170: same guard as the direct leg — the asserted state is the policy
+	// line, not the code string, which the server writes first.
+	p2108WaitFor(t, 12*time.Second, "the agent's read path to reach policyRefusalLine with FORWARD_AGENT_REVOKED through the relay", func() bool {
+		for _, line := range strings.Split(sink.String(), "\n") {
+			if strings.Contains(line, RefusalAgentRevoked) && strings.Contains(line, "[policy] admission refused") {
+				return true
+			}
+		}
+		return false
 	})
 	if !sink.contains("[policy] admission refused") {
 		t.Fatalf("the code reached the log but not through policyRefusalLine on the relayed leg. log:\n%s", sink.String())

@@ -131,9 +131,19 @@ func TestP31122S_RelayedL3LiveRefusalReadableAndLinkSurvives(t *testing.T) {
 	}
 	t.Logf("closeSessionsFor(%q) dropped the live relayed session", p3151AgentName)
 
-	// (a) THE CODE, through the agent's own reader.
-	p2108WaitFor(t, 15*time.Second, "the agent's read path to name FORWARD_AGENT_REVOKED", func() bool {
-		return strings.Contains(logs.String(), RefusalAgentRevoked)
+	// P31-170: wait on the LINE policyRefusalLine emits, not on the bare code.
+	// The code also appears in the server's own "channel N REFUSED: ..." log
+	// line, which is written BEFORE the agent reads and classifies the frame —
+	// so waiting for the code alone returned early and the assertion below read
+	// a log the agent had not yet written. Same signal-ahead-of-state shape as
+	// the armed cells in P31-168G.
+	p2108WaitFor(t, 15*time.Second, "the agent's read path to reach policyRefusalLine with FORWARD_AGENT_REVOKED", func() bool {
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if strings.Contains(line, RefusalAgentRevoked) && strings.Contains(line, "[policy] admission refused") {
+				return true
+			}
+		}
+		return false
 	})
 	if !strings.Contains(logs.String(), "[policy] admission refused") {
 		t.Fatalf("the code reached the log but NOT through policyRefusalLine, so the agent could not classify the answer it got. log:\n%s", logs.String())
@@ -236,8 +246,16 @@ func TestP31122S_KeylessRelayedPeerGetsPlaintextRefusal(t *testing.T) {
 
 	// The server refuses the silent downgrade; the agent must be able to READ
 	// that answer. A sealed frame here is the new wrong-key seal.
-	p2108WaitFor(t, 20*time.Second, "the keyless agent's read path to name E2E_KEY_REQUIRED", func() bool {
-		return strings.Contains(logs.String(), "E2E_KEY_REQUIRED")
+	// P31-170: wait on the Line policyRefusalLine emits — the server's own
+	// "REFUSED: E2E_KEY_REQUIRED" log carries the code first and is not the
+	// state this cell asserts (see the identical guard in the sibling cell).
+	p2108WaitFor(t, 20*time.Second, "the keyless agent's read path to reach policyRefusalLine with E2E_KEY_REQUIRED", func() bool {
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if strings.Contains(line, "E2E_KEY_REQUIRED") && strings.Contains(line, "[policy] terminal refusal") {
+				return true
+			}
+		}
+		return false
 	})
 	s := logs.String()
 	if !strings.Contains(s, "[policy] terminal refusal") {
