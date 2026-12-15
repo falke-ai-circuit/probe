@@ -65,6 +65,15 @@ func p3112NewRig(t *testing.T, selfID string) *p3112Rig {
 		ts.CloseClientConnections()
 		ts.Close()
 		srv.registry.Stop()
+		// P31-168F: the store stops creating files BEFORE t.TempDir's own
+		// cleanup removes the directory. The listener's read loop can still be
+		// finishing a peer-down transition when the test body returns, and the
+		// temp file that transition writes used to land in a directory that was
+		// already being removed — "./... exit 1", "TempDir RemoveAll cleanup:
+		// directory not empty", with every assertion in the cell passing.
+		// Cleanups run LIFO and TempDir's removal was registered first, so this
+		// call is ordered ahead of it; Close waits for a write already running.
+		srv.inventory().Close()
 	})
 	return rig
 }
@@ -146,9 +155,9 @@ func p3112RegisterRaw(t *testing.T, rig *p3112Rig, relayID, serverID string) p30
 		"type":     "relay_register",
 		"relay_id": relayID,
 		"metadata": map[string]interface{}{
-			"version": "1.20.5",
-			"host_id": "p3112-host",
-			"server_id": serverID,
+			"version":     "1.20.5",
+			"host_id":     "p3112-host",
+			"server_id":   serverID,
 			"listen_addr": "0.0.0.0:7701",
 		},
 	})

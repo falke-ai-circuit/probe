@@ -396,6 +396,33 @@ type serversStore struct {
 	// must know whether a mint reached disk (ensureLocalIDLocked) can ask
 	// instead of guessing from a log line. Cleared at the start of each write.
 	lastWriteErr error
+
+	// closed is set by Close and read by writeLocked under mu. P31-168F: a
+	// store whose owner is gone must stop creating files. A test's t.TempDir
+	// is removed after the test returns while the listener's read loop may
+	// still be finishing a peer-down transition, and the temp file that
+	// transition creates lands in a directory that no longer exists — measured
+	// as "TempDir RemoveAll cleanup: directory not empty" in ./... under load
+	// (TestP3112_PinChangeIsRefusedAndRecorded, ./... exit 1 at fdd8694).
+	// Writes hold mu for the whole file write, so Close taking mu is enough to
+	// order against them: an in-flight write finishes, and no later one starts.
+	closed bool
+}
+
+// Close makes the store accept no further writes, waiting for one that is
+// already running. It exists for teardown determinism, not for production:
+// the process either exits or keeps the store open.
+//
+// Caller contract: call it AFTER the sockets that feed the store are closed
+// (or after the read loops are gone); a write already past its closed check
+// will still finish, which is why the lock, not a flag read, is what orders it.
+func (st *serversStore) Close() {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	st.closed = true
+	st.mu.Unlock()
 }
 
 // inventory returns the process-wide inventory store, creating it on first
@@ -595,6 +622,10 @@ func (st *serversStore) flush(force bool) {
 
 func (st *serversStore) writeLocked(force bool) {
 	st.lastWriteErr = nil
+	// P31-168F: a closed store creates no files — see serversStore.closed.
+	if st.closed {
+		return
+	}
 	if !st.dirty && !force {
 		return
 	}
@@ -1153,7 +1184,7 @@ func (st *serversStore) evictLocked() {
 		return
 	}
 	type aged struct {
-		id   string
+		id    string
 		since time.Time
 	}
 	down := []aged{}
