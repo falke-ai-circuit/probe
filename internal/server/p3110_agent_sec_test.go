@@ -653,6 +653,17 @@ func TestP3110_RevokeClosesLiveSealedSession(t *testing.T) {
 		t.Fatalf("the sealed session's socket is still readable after revocation — the revocation closed the record, not the session")
 	}
 
+	// P31-170: the registry row of the session just torn down is cleared by
+	// the read-loop teardown, which runs on its own goroutine after the socket
+	// closes. Wait for THAT state before the reconnect below, so the final
+	// assertion can only see a row the reconnect itself created — on a loaded
+	// machine the check ran ahead of the unregister and red as
+	// "re-registered ACTIVE" while the reconnect had been refused (log:
+	// FORWARD_AGENT_REVOKED) and no second registration existed.
+	p2108WaitFor(t, 5*time.Second, "the torn-down session's registry row to leave active", func() bool {
+		return !p3120AgentActive(srv, peer.id)
+	})
+
 	// The negotiated keys must be gone with it.
 	if got := srv.AgentSecState(peer.id); got != AgentSecStatePlaintext {
 		t.Fatalf("sec_state = %q after revocation, want %q — the keys or the label outlived the session",
