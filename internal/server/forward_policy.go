@@ -907,8 +907,25 @@ func (s *Server) refuseRelayChannel(session *relaySession, channelID uint32, err
 	// orphan the record that would answer RELAY_CHANNEL_ALREADY_SEALED for the
 	// process life — and cannot strip a live replacement's keys either.
 	s.dropRefusedChannelRecord(session, channelID)
-	s.notifyRelayChannelRefused(session, channelID, err, forAgent)
+	// THEN release, THEN notify. P31-168: the frame is the peer's only proof
+	// that this channel is gone, so it must not be readable before the channel
+	// IS gone. Measured at 57486a3: the write came first and the map delete
+	// second, and a peer that answered the refusal with the obvious question —
+	// "is it still in the map?" — could read the pre-refusal state. The window
+	// is one goroutine scheduling decision wide, which is why the cell passed
+	// alone and went red under load (TestP3123_EnforceRefusesClaimedAgentItDoesNotOwn,
+	// "the refused channel is still in the session channel map").
+	//
+	// The release owns no wire step: it deletes the map entry, aborts the
+	// exchange, and is the last thing that needs the entry. Nothing below reads
+	// session.channels, so moving it ahead of the write cannot strand a
+	// half-released channel — if the write fails (peer already gone) the
+	// channel is still released, which is the state the old order also reached,
+	// only earlier and unconditionally. Restored in P31-168F: commit 18b09b9
+	// reverted it as an unrelated revert of forward_policy.go, and the cell it
+	// was measured on went red again under load.
 	s.releaseRefusedRelayChannel(session, channelID)
+	s.notifyRelayChannelRefused(session, channelID, err, forAgent)
 }
 
 // dropRefusedChannelRecord forgets the record a REFUSED channel's exchange

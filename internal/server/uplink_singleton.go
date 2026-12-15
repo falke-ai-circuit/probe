@@ -107,6 +107,15 @@ func (s *Server) uplinkCollisionFor(relayID string, meta *relayMetadata) *relayS
 		if rs == nil || rs.metadata == nil {
 			continue
 		}
+		// P31-168G: a link that is already tearing down is not a live uplink.
+		// P22-02 keeps it in the map until its down record is written, so map
+		// presence alone answered "live" for the length of a store write — and
+		// the refusal below is terminal for the dialler (relay/refusal.go), so
+		// a host that redialled in that window would be refused its own name
+		// for good instead of being told its old socket is gone.
+		if rs.isDown() {
+			continue
+		}
 		if strings.TrimSpace(rs.metadata.HostID) != host {
 			continue
 		}
