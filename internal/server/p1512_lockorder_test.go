@@ -21,6 +21,7 @@ package server
 import (
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -59,10 +60,25 @@ func TestP1512CleanupVsDecorateDeadlock(t *testing.T) {
 
 	var passes, sweeps int64
 	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	// P31-168G: the goroutines are stopped on every return path. This test used
+	// to return at the end of the window without closing done, and the reader's
+	// `defer close(done)` could not fire because the reader only returns once
+	// done is closed — so both goroutines outlived the cell and the writer kept
+	// sweeping cleanupRelaySession (registry, relayMu, channelsMu, and a store
+	// write through peerLost) for the rest of the package's run, on a Server
+	// whose test had already finished. That is the load every later cell was
+	// being measured under. Wait for the exit, not just the signal: the door
+	// must be shut before the server is torn down.
+	defer func() {
+		close(done)
+		wg.Wait()
+	}()
 	// Reader side: continuous decorate passes over the registry — the path
 	// /api/v1/health and /api/v1/agents take on every poll.
 	go func() {
-		defer close(done)
+		defer wg.Done()
 		for {
 			select {
 			case <-done:
@@ -76,6 +92,7 @@ func TestP1512CleanupVsDecorateDeadlock(t *testing.T) {
 	// Writer side: continuous cleanup sweeps — the path a relay disconnect
 	// takes, holding each session's channelsMu across its body pre-fix.
 	go func() {
+		defer wg.Done()
 		for {
 			select {
 			case <-done:

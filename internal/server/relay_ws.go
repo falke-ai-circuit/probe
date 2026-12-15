@@ -128,8 +128,16 @@ type relaySession struct {
 	seenMu     sync.Mutex
 	lastSeen   time.Time
 	downReason string
-	done       chan struct{}
-	doneOnce   sync.Once
+	// P31-168G: down is set the moment the read loop starts tearing this link
+	// down, BEFORE the down record is published. The two used to disagree for
+	// the length of a store write: the record said "down" while the session
+	// still sat in s.relays, and uplinkCollisionFor — which walks s.relays —
+	// read that corpse as a live uplink and refused the host's redial with a
+	// terminal FORWARD_DUPLICATE_HOST_UPLINK. Same flag, same lock as
+	// downReason: it is liveness, not identity.
+	down     bool
+	done     chan struct{}
+	doneOnce sync.Once
 }
 
 // touch stamps positive evidence that the peer is alive.
@@ -150,6 +158,24 @@ func (rs *relaySession) setDownReason(reason string) {
 	rs.seenMu.Lock()
 	rs.downReason = reason
 	rs.seenMu.Unlock()
+}
+
+// markDown says this link's socket is gone. The read loop calls it at the head
+// of its teardown, before the down record is written, so no reader can see the
+// record say "down" while s.relays still offers this session as a live uplink.
+// Idempotent.
+func (rs *relaySession) markDown() {
+	rs.seenMu.Lock()
+	rs.down = true
+	rs.seenMu.Unlock()
+}
+
+// isDown reports whether this link has started tearing down. It answers the
+// liveness question that s.relays' presence used to answer by itself.
+func (rs *relaySession) isDown() bool {
+	rs.seenMu.Lock()
+	defer rs.seenMu.Unlock()
+	return rs.down
 }
 
 func (rs *relaySession) reasonForDown() string {
@@ -2021,6 +2047,11 @@ func (s *Server) releaseRefusedRelayChannel(session *relaySession, channelID uin
 // cycle against relayChannelOwner and parking 251 health readers for 145
 // minutes. The snapshot is taken once; the sweep works on the copy.
 func (s *Server) cleanupRelaySession(session *relaySession) {
+	// P31-168G: this link stops being a LIVE uplink before anything can read it
+	// as one. The mark is set here, ahead of the down record below, because the
+	// record is what an observer waits for: once it says down, every other
+	// answer about this session has to agree. See uplinkCollisionFor.
+	session.markDown()
 	// P22-02: the record is written BEFORE the session leaves the map. The
 	// session is deleted here; the peer is not — a killed relay flips to
 	// state=down with its last_seen intact instead of vanishing (§6.3).

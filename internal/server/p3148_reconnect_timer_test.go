@@ -234,6 +234,15 @@ func TestP3148_A1TimerDialsWithNoForwardAttempt(t *testing.T) {
 	p3148WaitFor(t, "the timer re-establishes the link", 5*time.Second, func() bool {
 		return r.srv.UplinkReconnectSuccesses() >= 1
 	})
+	// The success counter is set when the dial returns; the upstream's hello is
+	// counted when its handler has read the registration that follows. Those
+	// are two different signals, and this used to read the second one
+	// immediately after the first — so a loaded machine failed a cell whose
+	// subject had already passed. Wait for the state the assertion is about,
+	// bounded exactly like the success wait above.
+	p3148WaitFor(t, "the upstream sees the re-established registration", 5*time.Second, func() bool {
+		return r.up.hellos.Load() > before
+	})
 	if r.up.hellos.Load() <= before {
 		t.Fatalf("re-dial reported success but the upstream saw no registration (hellos=%d, want >%d)", r.up.hellos.Load(), before)
 	}
