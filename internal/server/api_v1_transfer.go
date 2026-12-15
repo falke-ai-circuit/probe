@@ -309,7 +309,29 @@ func (s *Server) handleV1StreamStart(w http.ResponseWriter, r *http.Request) {
 	if !s.assertContextRef(w, agentID, params, resp) {
 		return
 	}
+	// P31-169: the acknowledged stream id is a LIVE stream from here, before
+	// its first frame lands — otherwise a live-but-frameless stream would be
+	// invisible to the bare route's ambiguity check.
+	if sid := streamIDFromResult(resp); sid != "" {
+		s.markStreamLive(agentID, sid)
+	}
 	writeInputOutcome(w, resp)
+}
+
+// streamIDFromResult pulls the agent-minted stream_id out of a forwarded
+// stream_begin result. A result that reports ok:false is not a started stream.
+func streamIDFromResult(resp interface{}) string {
+	m, ok := resp.(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	if v, has := m["ok"]; has {
+		if b, isBool := v.(bool); isBool && !b {
+			return ""
+		}
+	}
+	id, _ := m["stream_id"].(string)
+	return strings.TrimSpace(id)
 }
 
 // handleV1StreamStop stops screen streaming on an agent.
@@ -404,6 +426,19 @@ func (s *Server) handleV1StreamFrame(w http.ResponseWriter, r *http.Request) {
 					"allowed": allowStreamFrame,
 					"streams": live,
 					"ran":     false,
+				})
+			return
+		}
+		if len(live) == 1 {
+			// A live-but-frameless stream is not invisible: name it and point
+			// at the stream-scoped route instead of a bare no-frame answer.
+			writeErrorDetail(w, http.StatusNotFound, "NO_FRAME",
+				"no frame yet for live stream "+live[0]+"; poll the stream by id",
+				map[string]interface{}{
+					"reason":    "NO_FRAME",
+					"stream_id": live[0],
+					"streams":   live,
+					"ran":       false,
 				})
 			return
 		}

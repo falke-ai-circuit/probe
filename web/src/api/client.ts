@@ -27,9 +27,11 @@ export function clearToken() {
 // PEER_*/TUNNEL_* code, not just the human message (P18-01: peers surface).
 export class ApiError extends Error {
   code: string
-  constructor(code: string, message: string) {
+  status: number
+  constructor(code: string, message: string, status = 0) {
     super(message)
     this.code = code
+    this.status = status
   }
 }
 
@@ -63,7 +65,7 @@ async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
   const body: APIResponse<T> = await res.json()
   if (!body.ok) {
     const code = body.error?.code || `HTTP_${res.status}`
-    throw new ApiError(code, body.error?.message || `HTTP ${res.status}`)
+    throw new ApiError(code, body.error?.message || `HTTP ${res.status}`, res.status)
   }
   return body.data as T
 }
@@ -154,6 +156,12 @@ export const api = {
     }),
   streamFrame: (id: string) =>
     apiFetch<unknown>(`/api/v1/agents/${encodeURIComponent(id)}/stream-frame`),
+  // P31-169: the stream-scoped read the UI pins to after a 409 AMBIGUOUS_STREAM
+  // (the bare route refuses to guess when more than one stream is live).
+  streamFrameForStream: (id: string, streamId: string) =>
+    apiFetch<unknown>(
+      `/api/v1/agents/${encodeURIComponent(id)}/stream-frame/${encodeURIComponent(streamId)}`,
+    ),
 
   // Input (mouse/keyboard)
   pointerClick: (id: string, x: number, y: number, button: string) =>

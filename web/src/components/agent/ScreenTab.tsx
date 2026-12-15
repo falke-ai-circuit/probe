@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
-import { api } from '../../api/client'
+import { api, ApiError } from '../../api/client'
 import { Camera, Video, Square, Monitor, MousePointer, Keyboard } from 'lucide-react'
 
 export function ScreenTab({ agentId }: { agentId: string }) {
@@ -16,6 +16,10 @@ export function ScreenTab({ agentId }: { agentId: string }) {
   const fpsTimerRef = useRef<ReturnType<typeof setInterval>>()
   const imgRef = useRef<HTMLImageElement>(null)
   const streamIdRef = useRef('')
+  // P31-169: set once when the bare route answers 409 AMBIGUOUS_STREAM; from
+  // then on this tab polls its own stream id instead of the ambiguous bare
+  // route, and it never answers a 409 by spawning a capture.
+  const streamScopedRef = useRef(false)
 
   const parseFrame = (data: unknown): string => {
     if (typeof data === 'string') return data.startsWith('data:') ? data : `data:image/jpeg;base64,${data}`
@@ -46,6 +50,7 @@ export function ScreenTab({ agentId }: { agentId: string }) {
   const startStream = async () => {
     setError('')
     setStreaming(true)
+    streamScopedRef.current = false
     frameCountRef.current = 0
 
     // Start agent-side streaming — agent captures frames and pushes via WebSocket
@@ -62,8 +67,12 @@ export function ScreenTab({ agentId }: { agentId: string }) {
 
     const tick = async () => {
       try {
-        // Try stream-frame polling first (lightweight, no PowerShell spawn)
-        const frameData = await api.streamFrame(agentId)
+        // Try stream-frame polling first (lightweight, no PowerShell spawn).
+        // P31-169: once a 409 has told us the bare route is ambiguous, poll
+        // this tab's own stream id instead of asking the bare route again.
+        const frameData = streamScopedRef.current && streamIdRef.current
+          ? await api.streamFrameForStream(agentId, streamIdRef.current)
+          : await api.streamFrame(agentId)
         const img = parseFrame(frameData)
         if (img) {
           setScreenshot(img)
@@ -71,13 +80,32 @@ export function ScreenTab({ agentId }: { agentId: string }) {
           const d = frameData as { width?: number; height?: number; seq_num?: number }
           setFrameInfo(prev => ({ ...prev, seq: d.seq_num || prev.seq + 1, w: d.width || prev.w, h: d.height || prev.h }))
         }
-      } catch {
+      } catch (e) {
+        // P31-169: a 409 means more than one stream is live — the server will
+        // never answer the bare route for this agent. Answer it ONCE by pinning
+        // to this tab's stream id; do NOT spawn a capture (that was a full
+        // capture per tick, a busy loop on every 409).
+        if (e instanceof ApiError && (e.status === 409 || e.code === 'AMBIGUOUS_STREAM')) {
+          if (!streamScopedRef.current) {
+            streamScopedRef.current = true
+            if (streamIdRef.current) {
+              setError('More than one stream is live; polling this stream by id')
+            } else {
+              setError('More than one stream is live and this tab has no stream id; stop and restart the stream')
+              stopStream()
+            }
+          }
+          return
+        }
+        // P31-169: NO_FRAME (404) while a stream is starting/stopped is not a
+        // failure either — wait for the next tick rather than spawning captures.
+        if (e instanceof ApiError && e.code === 'NO_FRAME') return
         // Fallback to direct capture
         try {
           const res = await api.capture(agentId)
           const img = parseFrame(res)
           if (img) { setScreenshot(img); frameCountRef.current++ }
-        } catch (e) { setError((e as Error).message); stopStream() }
+        } catch (err) { setError((err as Error).message); stopStream() }
       }
     }
 
