@@ -11,10 +11,11 @@
 // of each other, and no two rings can ever overlap.
 //
 // This module is pure: it takes the payload and returns geometry. It is
-// deterministic — nodes are sorted by id and each ring's start angle is derived
-// from its depth — so a component that re-renders on every poll produces the
-// same picture. There is no Math.random() anywhere in it, by design: a graph
-// that reshuffles under the operator's cursor is unreadable.
+// deterministic — nodes are sorted by id, depth 1 is uniform around the ring,
+// and every deeper node fans around its parent's placed angle — so a component
+// that re-renders on every poll produces the same picture. There is no
+// Math.random() anywhere in it, by design: a graph that reshuffles under the
+// operator's cursor is unreadable.
 //
 // Coordinates are centred on (0,0); the renderer translates them into the
 // canvas so pan and zoom stay the component's concern.
@@ -204,11 +205,59 @@ export function computeLayout(data: TopologyData): Layout {
     prevDepth = depth
   }
 
+  // Angles: depth 1 keeps the uniform ring layout (sorted by id). Every deeper
+  // node sits on its PARENT's ray — its angle is the parent's placed angle
+  // fanned by its sibling index — so a relayed client is drawn just outside its
+  // relay rather than on an unrelated ring offset opposite it. Siblings are
+  // ordered by id and spread symmetrically; the fan is bounded so a large
+  // sibling set never wraps the whole ring.
+  const SIBLING_STEP = 0.35
+  const MAX_SIBLING_FAN = 1.0
+  const placedAngles = new Map<string, number>()
+  placedAngles.set(serverId, 0)
+
   for (const ring of rings) {
     const list = byDepth.get(ring.depth)!.slice().sort((a, b) => a.id.localeCompare(b.id))
     const start = -Math.PI / 2 + (ring.depth - 1) * 0.4
+
+    // Resolve every angle on this ring first, so a shallow ring's parents are
+    // always placed before their children are looked up.
+    const angles = new Map<string, number>()
+    if (ring.depth === 1) {
+      list.forEach((n, i) => {
+        angles.set(n.id, start + (i * 2 * Math.PI) / list.length)
+      })
+    } else {
+      const groups = new Map<string, TopologyNode[]>()
+      for (const n of list) {
+        const parentId = n.parent && byId.has(n.parent) ? n.parent : serverId
+        const g = groups.get(parentId)
+        if (g) g.push(n)
+        else groups.set(parentId, [n])
+      }
+      for (const [parentId, siblings] of groups) {
+        const ordered = siblings.slice().sort((a, b) => a.id.localeCompare(b.id))
+        const parentAngle = placedAngles.get(parentId)
+        if (parentAngle === undefined) {
+          // Parent not placed yet (e.g. a MAX_DEPTH-clamped chain): deterministic
+          // uniform fallback so the angle never depends on arrival order.
+          ordered.forEach(s => {
+            const i = list.indexOf(s)
+            angles.set(s.id, start + (i * 2 * Math.PI) / list.length)
+          })
+          continue
+        }
+        const k = ordered.length
+        const delta = k > 1 ? Math.min(SIBLING_STEP, MAX_SIBLING_FAN / (k - 1)) : 0
+        ordered.forEach((s, j) => {
+          angles.set(s.id, parentAngle + (j - (k - 1) / 2) * delta)
+        })
+      }
+    }
+
     list.forEach((n, i) => {
-      const angle = start + (i * 2 * Math.PI) / list.length
+      const angle = angles.get(n.id)!
+      placedAngles.set(n.id, angle)
       const cos = Math.cos(angle)
       const sin = Math.sin(angle)
       const labelAnchor = cos > 0.3 ? 'start' : cos < -0.3 ? 'end' : 'middle'

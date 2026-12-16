@@ -295,6 +295,63 @@ describe('C — partial and large payloads lay out without NaN', () => {
   })
 })
 
+describe('P31-178 — a relayed child sits on its parent ray', () => {
+  // Smallest signed angle from a to b, in (-PI, PI].
+  const angleDiff = (a: number, b: number) => {
+    let d = (a - b) % (2 * Math.PI)
+    if (d > Math.PI) d -= 2 * Math.PI
+    if (d <= -Math.PI) d += 2 * Math.PI
+    return d
+  }
+
+  it('C1: the relayed client sits on its relay ray, not opposite it', () => {
+    const data: TopologyData = {
+      server: server(),
+      relays: [node('radxa-e54c', { type: 'relay' })],
+      agents: [
+        node('gorproxmox'),
+        node('relay/fwd-srv-073dd2f8/balrog-win', { parent: 'radxa-e54c', relayed: true }),
+      ],
+    }
+    const { at } = byId(data)
+    const parent = at('radxa-e54c')
+    const child = at('relay/fwd-srv-073dd2f8/balrog-win')
+    const direct = at('gorproxmox')
+    expect(parent.depth).toBe(1)
+    expect(child.depth).toBe(2)
+    const diff = angleDiff(child.angle, parent.angle)
+    // Single child: exactly on the parent's ray.
+    expect(Math.abs(diff)).toBeLessThan(0.5)
+    // Not diametrically opposite, and closer to its own parent than to the
+    // unrelated direct agent on the other side of the figure.
+    expect(Math.abs(diff)).toBeLessThan(Math.PI / 2)
+    expect(Math.cos(diff)).toBeGreaterThan(0)
+    expect(Math.abs(angleDiff(child.angle, parent.angle)))
+      .toBeLessThan(Math.abs(angleDiff(child.angle, direct.angle)))
+  })
+
+  it('C2: siblings fan around the parent angle, ordered by id, separated', () => {
+    const data: TopologyData = {
+      server: server(),
+      relays: [node('relay-a', { type: 'relay' })],
+      agents: ['c-1', 'c-2', 'c-3', 'c-4'].map(id =>
+        node(id, { parent: 'relay-a', relayed: true }),
+      ),
+    }
+    const { at } = byId(data)
+    const parent = at('relay-a')
+    const ordered = ['c-1', 'c-2', 'c-3', 'c-4'].map(id => at(id))
+    const offsets = ordered.map(n => angleDiff(n.angle, parent.angle))
+    for (let i = 1; i < offsets.length; i++) {
+      expect(offsets[i]).toBeGreaterThan(offsets[i - 1]) // id order => angle order
+      expect(offsets[i] - offsets[i - 1]).toBeGreaterThanOrEqual(0.2) // min separation
+    }
+    // The whole fan stays bounded around the parent's ray.
+    expect(offsets[0]).toBeGreaterThan(-Math.PI / 2)
+    expect(offsets[offsets.length - 1]).toBeLessThan(Math.PI / 2)
+  })
+})
+
 describe('C (legibility) — labels are anchored outside the ring and never collide', () => {
   it('pushes every ring label radially outward from its node', () => {
     const layout = computeLayout(mixed)
