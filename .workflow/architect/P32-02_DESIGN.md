@@ -2,10 +2,12 @@
 unit: P32-02
 owner: architect
 sha: a342b9a2ec2d1852529b45020506886074ff8177
-reviewed_by: pending-P32-03
+amended_by: P32-03F
+head_at_fix: 9b41435 (P32-03 review commit; code at 9b41435 == code at a342b9a)
+reviewed_by: pending-P32-03G
 verdict: NEEDS-REVIEW
 verdict_sha_of_head: a342b9a2ec2d1852529b45020506886074ff8177
-open: P32-03 gate; supervisor 1006 storm stays UNPROVEN (measurement plan section 8, no cause asserted); no agent-facing revocation fence exists at this sha, so clause 4 chooses the explicit degraded state
+open: P32-03G re-gate; F1-F7 closed in this text (section 16); supervisor 1006 storm stays UNPROVEN (measurement plan section 8, no cause asserted); no agent-facing revocation fence exists at this sha, so clause 4 chooses the explicit degraded state
 ```
 
 # P32-02 — Multi-server client fallback: DESIGN
@@ -102,8 +104,11 @@ the same shape as the existing validation at cmd/probe/connect.go:137-140):
 3. Order is preserved. The list is never sorted, never re-ordered, never re-entered from a different
    index than §2.4 says.
 
-`NormalizeWSURL` is exported from internal/agent so the four legacy sites keep their own single-line
-`if` (unchanged, §6) while `servers[]` gets the same rule from one place.
+`NormalizeWSURL` is exported from internal/agent so the three legacy sites keep their own single-line
+`if` (connect.go:234-236, probe-client main.go:449-451, config.go:242-243 — unchanged, §6) while
+`servers[]` gets the same rule from one place. The FOURTH old copy — the supervisor factory's `if` at
+main.go:409-411 — is REPLACED by the `ResolveTargets` call (A28): the factory is where `servers[]`
+first arrives, so it cannot keep a single-URL `if`.
 
 ### 1.3 The exact code path that keeps a single-`server` config unchanged
 
@@ -113,8 +118,10 @@ Name it precisely, because P32-03 will look for it:
    no `DisallowUnknownFields`; no new required key).
 2. **Resolve**: `agent.ResolveTargets(fcfg.Server, fcfg.AgentSecServerPin, fcfg.Servers)` with
    `fcfg.Servers == nil` returns rule 1 — a one-element slice equal to today's single target, with
-   `NormalizeWSURL` a no-op on a URL that already carries `/ws` (the legacy `if` at connect.go:234-236 /
-   probe-client main.go:449-451 / config.go:242-243 / main.go:409-411 still runs first, unchanged).
+   `NormalizeWSURL` a no-op on a URL that already carries `/ws`. THREE legacy `if`s still run FIRST and
+   unchanged (connect.go:234-236, probe-client main.go:449-451, config.go:242-243); the FOURTH — the
+   supervisor factory's copy at main.go:409-411 — is REPLACED by the `ResolveTargets` call (A28), which
+   applies the same rule, so `ResolveTargets` sees an already-normalised URL on that path too.
 3. **`agent.New` (agent.go:460)**: `if len(cfg.Targets) == 0 { cfg.Targets = []ServerTarget{{URL: cfg.URL, Pin: cfg.AgentSecServerPin}} }`
    — so every existing `agent.Config{URL: …}` literal (A23, B10) resolves to the same one-element list.
 4. **`runOutbound`**: `len(a.targets) == 1` ⇒ `advance` is never taken (§2.4 guard 1), the backoff
@@ -124,6 +131,17 @@ Name it precisely, because P32-03 will look for it:
 
 Net effect on a single-`server` config: **zero new log lines, zero changed log lines, zero changed
 timings, zero changed exit codes.** That claim is the cell in §7.1 and §9.
+
+**One deliberate single-target difference (P32-03F F2).** A refusal frame whose code is in the `PEER_*`
+family — `PEER_ADMITTED_DENIED` (protocol/admission_refusal.go:39), sent to an agent on a relayed
+channel refusal (server/relay_ws.go:1368-1374 → forward_policy.go:1007-1014 → relay.go:697-703) — is NOT
+recognised by today's `policyRefusalLine` (agent.go:957-979 names only `E2E_*`, `AGENT_ROUTE_ID_MISMATCH`,
+`FORWARD_*`), so today a single-`server` agent treats it as a transport drop and redials at zero delay.
+P32-02 widens `policyRefusalLine` with one more branch (§2.2 P2) so the latch sees the whole
+refusal-code family: that frame now produces one `[policy] refusal: PEER_ADMITTED_DENIED — …` line and
+the ordinary refusal backoff instead of the zero-delay loop. `IsTerminalRefusalCode` is NOT widened
+(D-10), so the 30 s terminal floor is unchanged for every code. This is the ONLY behaviour a
+single-`server` config can see change.
 
 ### 1.4 How `servers[]` survives the three supervisor struct copies
 
@@ -151,11 +169,19 @@ type connectModePayload struct {
 - wrapper 1 (main.go:140-154): builds `connectModePayload{Server: uc.Client.Server, Servers: uc.Client.Servers, …}`
 - wrapper 2 (main.go:283-297): same type, same fields
 - factory (main.go:382-390): `var c connectModePayload`; then `targets, err := agent.ResolveTargets(c.Server, "", c.Servers)`
-- acceptance: `TestP32_06_SupervisorPayloadRoundTrip` (internal/agent/p32_failover_test.go) marshals a
-  payload with 2 servers + pins, decodes it back through the same type, and asserts
-  `len(Servers)==2 && Servers[1].Pin == original` — a future second struct copy fails that test.
-  Non-Go appendix: `grep -c 'json:"server"' --include=*.go cmd internal | grep -v _test` stays 6
-  (same count as today) while `json:"servers"` becomes 1 in the client tree (0 today, §7.1).
+- acceptance 1 (round trip, guards the FIELD SET): `TestP32_06_SupervisorPayloadRoundTrip`
+  (internal/agent/p32_failover_test.go) marshals a payload with 2 servers + pins, decodes it back
+  through `connectModePayload`, and asserts `len(Servers)==2 && Servers[1].Pin == original`. It fails
+  if a field is dropped from the shared type. It does NOT catch a second, parallel struct copy
+  elsewhere — a round trip through the same type cannot see another type (P32-03F F7 correction).
+- acceptance 2 (the copy guard, the real one):
+  `grep -c 'connectModePayload' cmd/probe/main.go` → ≥ 4 (the type + 2 wrappers + the factory decode);
+  `grep -c 'Server: *uc.Client.Server' cmd/probe/main.go` → 0 after the change (it is 2 today: :148 and
+  :291 — those two literals are exactly what the shared type replaces);
+  `grep -rn 'json:"server"' --include=*.go cmd internal | grep -v _test | wc -l` stays 6 (no seventh
+  schema invented) while `grep -rn 'json:"servers"' --include=*.go cmd internal | grep -v _test | wc -l`
+  becomes 4 (connect.go, probe-client, config.go, main.go payload) — it is 1 today, and that one is
+  `internal/server/servers.go:246`.
 
 ---
 
@@ -166,7 +192,8 @@ type connectModePayload struct {
 | decision point | file:line at a342b9a | what it decides | today's consequence |
 |---|---|---|---|
 | dial-time refusal | `internal/agent/agent.go:2156` `isUnauthorizedDialErr` (any `websocket.ErrBadHandshake`), consumed at `agent.go:544-562` | token refused at handshake | 5 consecutive refusals → `return` + exit 1 (`authRefusalMaxAttempts = 5`, agent.go:41) |
-| frame-level refusal | `internal/agent/agent.go:957-979` `policyRefusalLine` (`IsTerminalRefusalCode` at :964 → `E2E_*`, `AGENT_ROUTE_ID_MISMATCH`; `IsForwardRefusalCode` at :972 → `FORWARD_*`, incl. `FORWARD_AGENT_REVOKED`); latched `agent.go:1011-1019`, consumed `agent.go:632-648` | policy answer on an upgraded socket | refusal branch + backoff (30s floor when terminal, `terminalRefusalBackoffFloor` agent.go:671) |
+| frame-level refusal | `internal/agent/agent.go:957-979` `policyRefusalLine` (`IsTerminalRefusalCode` at :964 → `E2E_*`, `AGENT_ROUTE_ID_MISMATCH`; `IsForwardRefusalCode` at :972 → `FORWARD_*`, incl. `FORWARD_AGENT_REVOKED`); latched `agent.go:1011-1019`, consumed `agent.go:632-648` | policy answer on an upgraded socket | refusal branch + backoff (30s floor when terminal, `terminalRefusalBackoffFloor` agent.go:671). **It names only two families**: `PEER_ADMITTED_DENIED` (`protocol/admission_refusal.go:39`, alias `server/agent_sec.go:120` `RefusalAgentSecPinMismatch`, sent to an agent on a relayed channel refusal `server/relay_ws.go:1368-1374` → `forward_policy.go:1007-1014` → `relay.go:697-703`) returns `("", false)` today ⇒ no latch ⇒ looks like a transport drop (**P32-03F F2**) |
+| refusal-code family (P1 + P2, below) | `internal/protocol/admission_refusal.go:90-112` `IsForwardRefusalCode` / `IsTerminalRefusalCode`; P32-02 adds `IsPeerRefusalCode` + `IsRefusalCode` beside them and a `PEER_*` branch in `policyRefusalLine` (agent.go:972-979, row P2) | every refusal code the protocol can send to an agent | latch `refused=true`, ordinary refusal backoff |
 | sealed-handshake refusal | `internal/agent/agent_sec.go:647-702` `openSealed`; refusal codes built at `:309-312` (no/invalid pin → `PEER_SEC_REQUIRED`), `:487-494` (signature does not verify against the pinned K1 → `PEER_SEC_REQUIRED`) | posture/trust refusal | `require`: `return serr` — process exits (agent.go:613-614); `dual`: plaintext fallback |
 | (mirror, relay) | `internal/relay/relay.go:393-396` — `*ForwardRefusal` ⇒ `handleRefusal` + `return`; only other errors `continue` (the walk rule this design copies) | relay upstream refusal | walk ends, never next candidate |
 
@@ -184,23 +211,61 @@ const (
 func ClassifyDialFailure(err error) failureClass
 ```
 
-Closed table — nothing is classified by string matching:
+**P1 — the refusal-code predicate (new, `internal/protocol/admission_refusal.go`, beside
+`IsForwardRefusalCode` at :90 / `IsTerminalRefusalCode` at :110; P32-03F F2):**
+
+```go
+// IsPeerRefusalCode reports whether code belongs to the PEER_ family — a statement about the
+// peer's identity/keys/posture. PEER_ADMITTED_DENIED (admission_refusal.go:39) reaches an AGENT
+// as an error frame on a relayed channel refusal (server/relay_ws.go:1368-1374 →
+// forward_policy.go:1007-1014 → relay.go:697-703) and was classified by nobody.
+func IsPeerRefusalCode(code string) bool { return strings.HasPrefix(code, "PEER_") }
+
+// IsRefusalCode is the ONE code-family predicate the agent's classifier and policyRefusalLine use.
+func IsRefusalCode(code string) bool {
+    return IsForwardRefusalCode(code) || IsTerminalRefusalCode(code) || IsPeerRefusalCode(code)
+}
+```
+
+`IsTerminalRefusalCode` is NOT widened (D-10): a `PEER_*` code latches `refused=true` and takes the
+ordinary refusal backoff, not the 30 s terminal floor.
+
+**P2 — `policyRefusalLine` gains the family branch** (`agent.go:972-979`, after the `FORWARD_*` branch;
+the two existing branches at `:964` and `:972` are untouched byte-for-byte):
+
+```go
+    if protocol.IsRefusalCode(env.Error.Code) {   // PEER_* — a refusal family the latch did not see
+        return fmt.Sprintf("[policy] refusal: %s — %s; refused by policy, not a handshake/auth/TLS failure",
+            env.Error.Code, env.Error.Message), true
+    }
+```
+
+With P1+P2 the latch at `agent.go:1011-1019` (`policyRefused`, `policyRefusalTerminal`) sees every
+refusal family; `policyRefusalTerminal` stays `IsTerminalRefusalCode(code)` (false for `PEER_*`).
+
+Closed table — the predicate is the wire-code family / error type, never whether a function happened
+to name the code:
 
 | failure at the dial | class | source |
 |---|---|---|
 | `connection refused`, DNS failure, dial timeout, EOF/reset before any HTTP answer | transport | net/websocket error, not a refusal |
 | HTTP non-101 (`websocket.ErrBadHandshake`, incl. 401) | policy | `isUnauthorizedDialErr` agent.go:2156 |
 | TLS certificate verification failure (`x509.UnknownAuthorityError`, `tls.CertificateVerificationError`, name mismatch) | policy | trust failure — hopping away from a cert you cannot verify is the same class of error as a pin downgrade |
-| refusal frame (`policyRefusalLine` ok) | policy | agent.go:957-979 |
+| refusal frame whose code is in the refusal-code family `FORWARD_*` \| `E2E_*` \| `PEER_*` \| `AGENT_ROUTE_ID_MISMATCH` | policy | `protocol.IsRefusalCode(code)` (P1); `policyRefusalLine` (P2) is widened so the latch sees the whole family |
+| in particular `PEER_ADMITTED_DENIED` — a relayed channel refusal (`server/relay_ws.go:1368-1374`) | policy | today `policyRefusalLine` returns `("", false)` (agent.go:957-979) → transport by omission; P1+P2 close it (F2) |
 | `*SealedRefusal` from `openSealed` | policy | agent_sec.go:309-312, 487-494 |
 | abnormal close (1006) after a LIVE session | transport | C1 measured: `agent.go:656-662` |
+| any other error | transport | default arm — the advance guard is `ClassifyDialFailure(err) == failureTransport` |
 
 The walk-advance predicate, one function, called at exactly two places in `runOutbound`:
 
 ```go
 // advanceOnFailure reports whether the walk may move to the next candidate.
-// false when a refusal was latched (takePolicyRefused, agent.go:986) or the
-// error classified as policy, or when there is only one candidate.
+// false when a refusal was latched (takePolicyRefused, agent.go:986-994), when
+// ClassifyDialFailure(err) is failurePolicy, when len(a.targets) == 1, or when
+// cfg.FailoverRevocation == FailoverStrict.
+// CALLED AT BOTH HOP SITES of §2.4 — the dial-failure site and the drop site.
+// There is no third place that changes the index i.
 func (a *Agent) advanceOnFailure(refused bool, err error) bool
 ```
 
@@ -212,6 +277,12 @@ path unchanged (401 counter → exit 1 after 5; frame refusal → backoff, 30s f
 `require` seal refusal → `return serr` ⇒ exit). What changes is only that the agent no longer has
 "nowhere else to go" as its implicit reason for not hopping — the rule is now explicit.
 
+**P32-03F F1**: both hop sites in §2.4 call `advanceOnFailure`, and the drop site additionally carries
+`!refused` read straight from `takePolicyRefused()`. `TestP32_02_RevocationRefusalEndsWalk` (and
+`TestP32_02_PolicyRefusalDoesNotFailover`) FAIL on the pre-P32-03F text of §2.4, whose hop block ran
+unconditionally after the latched-refusal branch and would have hopped a `FORWARD_AGENT_REVOKED`
+refusal to candidate i+1.
+
 ### 2.4 The walk, over-specified (replaces the loop head at agent.go:541-577)
 
 ```
@@ -220,18 +291,17 @@ i := 0                                // index of the active candidate
 for {
     t := order[i]
     conn, err := protocol.Dial(t.URL, a.cfg.CertPath, a.cfg.ClientCertFile, a.cfg.ClientKeyFile, a.cfg.Token)
+    if isUnauthorizedDialErr(err) { /* agent.go:544-562 VERBATIM: rotate arm continues, else falls through */ }
     if err != nil {
-        if isUnauthorizedDialErr(err) { /* agent.go:544-562 UNCHANGED; never advances */ ... continue }
         a.backoffAttempt++; agentReconnects.Add(1)          // agent.go:564-565 unchanged
         if a.cfg.MaxRetries > 0 && a.backoffAttempt > a.cfg.MaxRetries { /* unchanged :566-568 */ }
         a.failStreak++
-        if len(order) > 1 && ClassifyDialFailure(err) == failureTransport &&
-           a.cfg.FailoverRevocation != FailoverStrict {     // guard 2 (clause 4)
+        if a.advanceOnFailure(false, err) {                 // HOP SITE 1 — the predicate decides; ErrBadHandshake ⇒ false (§2.2)
             next := (i + 1) % len(order)
-            a.emitHop(i, next, err)                        // clause 5
+            a.emitHop(i, next, err)                         // clause 5
             i = next
             a.setActiveURL(order[i].URL)
-            if a.failStreak % len(order) != 0 { continue }  // one pass through the list per backoff step
+            if a.failStreak%len(order) != 0 { continue }    // one pass through the list per backoff step
         }
         backoff := a.computeBackoff()                       // unchanged :569
         log.Printf("Connection failed (attempt %d): %v, retrying in %v", a.backoffAttempt, err, backoff)
@@ -240,22 +310,29 @@ for {
     }
     ...
     // after handleConnection returns (agent.go:623-662) — a drop of a LIVE session:
-    if refused, terminal := a.takePolicyRefused(); refused { /* :632-648 UNCHANGED, never advances */ }
+    refused, terminal := a.takePolicyRefused()
+    if refused { /* agent.go:632-648 VERBATIM: backoffAttempt++, computeBackoff(), terminal floor, log, sleep */ }
     if a.cfg.CanaryMode { /* unchanged :652-655 */ }
-    log.Printf("Disconnected, reconnecting...")              // unchanged :656
-    if len(order) > 1 && a.cfg.FailoverRevocation != FailoverStrict {
+    log.Printf("Disconnected, reconnecting...")             // unchanged :656
+    hopErr := errSessionDropped                             // errors.New("session dropped (transport)")
+    if !refused && a.advanceOnFailure(false, hopErr) {      // HOP SITE 2 — F1: a latched refusal NEVER advances
         next := (i + 1) % len(order)
-        a.emitHop(i, next, errors.New("session dropped (transport)"))
+        a.emitHop(i, next, hopErr)
         i = next
         a.setActiveURL(order[i].URL)
     }
 }
 ```
 
-Guards that keep the single-target path identical (§1.3): `len(order) > 1` on both hop sites, and
-`failStreak % len(order) == 0` with `len==1` is 0 on every failure ⇒ backoff on every failure,
-exactly today. `MaxRetries` keeps counting failed dials; for `len(order) > 1` it counts failed
-candidate dials across the walk (a documented widening, D-4).
+Guards that keep the single-target path identical (§1.3): `advanceOnFailure` returns false when
+`len(a.targets) == 1` (so both hop sites are inert), and `failStreak % len(order) == 0` with `len==1`
+is 0 on every failure ⇒ backoff on every failure, exactly today. On the drop site the refusal branch
+is NOT given a `continue` (that would suppress the `Disconnected, reconnecting...` line at :656 that a
+single-target refusal prints today): the guard is `!refused` on the hop call itself — **F1 fixed,
+and the single-target log flow is unchanged**. The pre-P32-03F text had no `!refused` and never
+called `advanceOnFailure` at this site; that text is replaced by this block.
+`MaxRetries` keeps counting failed dials; for `len(order) > 1` it counts failed candidate dials
+across the walk (a documented widening, D-4).
 
 The walk advances by ONE on every transport failure and wraps from the last candidate to index 0 —
 the relay's "re-entered from the top after a drop" (relay.go:366-369) expressed as one arithmetic
@@ -279,8 +356,9 @@ rule instead of a second code path. A hop BACK to a recovered primary is a hop a
   (agent_sec.go:487-494 unchanged — signature over the transcript, then presented-key equality).
   A verification failure is a `*SealedRefusal{Code: PEER_SEC_REQUIRED}` — class policy (§2.2) —
   so `advanceOnFailure` is false and the walk ends at candidate i. In `dual` the existing
-  "record unsupported, reconnect plaintext" behaviour (agent_sec.go:690-702) applies to that
-  candidate only; the next candidate is never dialled from that branch.
+  "record unsupported, reconnect plaintext" behaviour (agent_sec.go:688-700) applies to that
+  candidate only — which requires the `unsupported` flag to be PER CANDIDATE; at ffe3a01 it is one
+  process-wide bool (§3.3, P32-03F F3).
 
 ### 3.2 The exact refusal-vs-transport rule for a pin failure
 
@@ -291,6 +369,33 @@ rule instead of a second code path. A hop BACK to a recovered primary is a hop a
 | server's `sec_sealed` signature does not verify against `servers[i].pin` | policy (`PEER_SEC_REQUIRED`, agent_sec.go:487-490) | same — the neighbour's pin is never tried |
 | candidate unreachable (no answer at all to the dial) | transport | advance, with the state rule of clause 4 |
 | mixed pinned/unpinned list | load error, exit 1 before any dial | §1.2 2g |
+
+### 3.3 `unsupported` is per candidate, not per process (P32-03F F3)
+
+At ffe3a01 `secClientState.unsupported` is ONE bool: declared `agent_sec.go:200-204` ("stops this
+process offering again"), read `:653` (`skip := st.unsupported`), set `:678` and `:697`. In `dual` a
+named refusal on candidate 0 sets it at `:696-698`, so after a hop to candidate 1 `openSealed` skips
+the offer (`skip == true`, `:655-663`) and candidate 1 registers PLAINTEXT — never offered sealed,
+its own pin never checked. The flag is keyed by the candidate URL, the same string the dial used
+(`activeTarget().URL`):
+
+```go
+// agent_sec.go:200-204 — REPLACES `unsupported bool`
+// unsupportedFor records, PER CANDIDATE URL, that the peer at that URL did not
+// answer a sealed offer (or refused it): a fact about THAT endpoint, not about
+// this process. Keyed by activeTarget().URL.
+unsupportedFor map[string]bool
+```
+
+- read at `:652-654`: `skip := st.unsupportedFor[a.activeTarget().URL]` (nil map reads false — no init needed)
+- set at `:677-679` and `:696-698`: `if st.unsupportedFor == nil { st.unsupportedFor = map[string]bool{} }; st.unsupportedFor[a.activeTarget().URL] = true`
+- `refusals int` (`:205-206`) stays process-wide — it is a log counter only
+- clearing on hop is NOT used: the reason the flag exists (a v1.20.5 peer would take a phantom
+  registration on every reconnect, `:200-203`) still holds per candidate, and a wrapped walk back to
+  candidate i must still skip the offer THERE. Keying satisfies both; clearing would re-offer against
+  the same silent peer on every cycle.
+- single-target behaviour is unchanged (one key). `TestP32_03_DualRefusalDoesNotLeakAcrossCandidates`
+  (§7.3) fails on the process-wide flag and passes on the map.
 
 ---
 
@@ -446,14 +551,22 @@ skipped; each names why.
 | B11 | internal/server/builder.go:380-407 | unchanged (still emits no `agent_sec*`; a built agent still cannot carry a pin — unchanged fact, out of scope) |
 | B12 | — (no enrolment/builder writer) | unchanged |
 | B13 | cmd/probe/config.go:53-74 | `ClientConfig` has no pin contract today; adds `servers[{url,pin}]` + `agent_sec` + `agent_sec_minter` + `failover_revocation`, and the supervisor payload type (§1.4) carries the same four so the pin can finally ride this path — without which clause 3 would be dead on `probe supervisor` |
+| B14 | internal/agent/agent_sec.go:200-204 (read :653, set :678, :697) | `unsupported bool` → `unsupportedFor map[string]bool` keyed by `activeTarget().URL`; read/set sites in §3.3 (P32-03F F3) |
+
+### P — refusal classification (added by P32-03F, F1/F2)
+
+| row | file:line | change |
+|---|---|---|
+| P1 | internal/protocol/admission_refusal.go:90-112 | NEW `IsPeerRefusalCode(code)` (`PEER_*`) and `IsRefusalCode(code)` = `IsForwardRefusalCode \|\| IsTerminalRefusalCode \|\| IsPeerRefusalCode`; the two existing functions unchanged (P32-03F F2) |
+| P2 | internal/agent/agent.go:972-979 | `policyRefusalLine` gains a `protocol.IsRefusalCode` branch (returns a `[policy] refusal: <code> — <msg>; …` line, ok=true); the branches at `:964` and `:972` untouched; `IsTerminalRefusalCode` NOT widened (D-10) |
 
 ### Files touched (summary)
 
 new: `internal/agent/targets.go`, `internal/agent/p32_failover_test.go`
 edited: `internal/agent/agent.go`, `internal/agent/agent_sec.go`, `internal/agent/sensors_agent.go`,
-`internal/agent/statusfile.go`, `internal/lifecycle/status.go`, `cmd/probe/connect.go`,
-`cmd/probe-client/main.go`, `cmd/probe/config.go`, `cmd/probe/main.go`
-not touched: `internal/server/*`, `internal/relay/*`, `internal/protocol/*`, `internal/agent/config_path.go`
+`internal/agent/statusfile.go`, `internal/lifecycle/status.go`, `internal/protocol/admission_refusal.go`,
+`cmd/probe/connect.go`, `cmd/probe-client/main.go`, `cmd/probe/config.go`, `cmd/probe/main.go`
+not touched: `internal/server/*`, `internal/relay/*`, `internal/agent/config_path.go`
 
 ---
 
@@ -472,7 +585,7 @@ cd /opt/data/workspace-operative/probe
 grep -rn 'json:"servers"' --include=*.go cmd internal | grep -v _test | wc -l      # → 1 (internal/server/servers.go:246 only)
 grep -rn 'json:"server"'  --include=*.go cmd internal | grep -v _test | wc -l      # → 6
 # PREMISE: no client schema decodes servers
-grep -rn '"servers"' --include=*.go cmd internal | grep -v _test                   # → 3 hits, none in cmd/probe* or internal/agent
+grep -rn '"servers"' --include=*.go cmd internal | grep -v _test                   # → 2 hits: internal/server/servers.go:246, internal/server/openapi.go:541 — none in cmd/probe* or internal/agent
 ```
 **Design is WRONG if** any client (cmd/probe, cmd/probe-client, internal/agent) already has a `servers` field,
 or if the `json:"server"` count is not 6 (the six schemas §1.1 lists), or if `internal/server/servers.go`
@@ -503,14 +616,30 @@ go test ./internal/agent -run 'P2803|P1904' -count=1                            
 **Design is WRONG if** any of these four lines is not at the cited line, or the relay's refusal rule
 is not `return`-not-`continue` at relay.go:393-396.
 
+PREMISE for F2 (today's classifier is only as wide as `policyRefusalLine`):
+```bash
+grep -n 'CodePeerAdmittedDenied' internal/protocol/admission_refusal.go                          # → 39
+grep -n 'RefusalAgentSecPinMismatch = protocol.CodePeerAdmittedDenied' internal/server/agent_sec.go   # → 120
+sed -n '1368,1370p' internal/server/relay_ws.go                                                  # Code: RefusalAgentSecPinMismatch
+sed -n '1007,1014p' internal/server/forward_policy.go                                            # code, _ := isForwardRefusal(err) → error envelope
+sed -n '697,703p' internal/relay/relay.go                                                         # {"type":"error","error":{"code":…}}
+grep -n 'PEER_' internal/protocol/admission_refusal.go                                            # only the constant (39), no predicate
+```
+**Design is WRONG if** `IsRefusalCode` / `IsPeerRefusalCode` already exist, or `policyRefusalLine`
+already returns ok for `PEER_ADMITTED_DENIED`.
+
 ACCEPTANCE:
 ```bash
-go test ./internal/agent -run 'TestP32_02_PolicyRefusalDoesNotFailover' -count=1 -v    # refusal frame on cand 0 → cand 1 dials == 0
+go test ./internal/agent -run 'TestP32_02_PolicyRefusalDoesNotFailover' -count=1 -v    # FORWARD_* refusal frame on cand 0 → cand 1 dials == 0
+go test ./internal/agent -run 'TestP32_02_PeerAdmittedDeniedDoesNotFailover' -count=1 -v   # {"type":"error","error":{"code":"PEER_ADMITTED_DENIED"}} on cand 0 → cand 1 dials == 0, log has "[policy] refusal: PEER_ADMITTED_DENIED"
 go test ./internal/agent -run 'TestP32_02_Auth401DoesNotFailover' -count=1 -v          # ErrBadHandshake on cand 0 → cand 1 dials == 0
 go test ./internal/agent -run 'TestP32_02_TransportFailureFailsOver' -count=1 -v      # closed port on cand 0 → cand 1 dials == 1, connected
+go test ./internal/agent -run 'TestP32_02_RevocationRefusalEndsWalk' -count=1 -v      # latched FORWARD_AGENT_REVOKED → cand 1 dials == 0 and no [failover] line (F1)
+go test ./internal/agent -run 'TestP32_02_SingleTargetPeerRefusalLatches' -count=1 -v  # one target + PEER_ADMITTED_DENIED → refusal backoff, no zero-delay redial (the single deliberate single-target change, §1.3)
 ```
-**Design is WRONG if** a candidate-1 dial counter is non-zero on a refusal, or the agent hops away
-from an HTTP-answer refusal, or a transport failure does not advance.
+**Design is WRONG if** a candidate-1 dial counter is non-zero on a refusal (of ANY code family), or the
+agent hops away from an HTTP-answer refusal, or a transport failure does not advance, or a latched
+refusal reaches the hop block (F1), or a `PEER_*` frame is still classified transport (F2).
 
 ### 7.3 Clause 3 — cells
 
@@ -525,6 +654,13 @@ grep -n 'session.Verify(pin' internal/agent/agent_sec.go                        
 **Design is WRONG if** the pin already has a per-candidate field, or the unified schema already
 carries one, or verification is not at agent_sec.go:487.
 
+PREMISE for F3 (the flag is process-wide today):
+```bash
+grep -n 'unsupported bool' internal/agent/agent_sec.go                    # → 204
+grep -rn 'st.unsupported' internal/agent/agent_sec.go | grep -v _test     # → :653 read, :678 set, :697 set
+```
+**Design is WRONG if** `unsupported` is already keyed per candidate.
+
 ACCEPTANCE:
 ```bash
 go test ./internal/agent -run 'TestP32_03' -count=1 -v
@@ -533,9 +669,14 @@ go test ./internal/agent -run 'TestP32_03' -count=1 -v
 #  TestP32_03_PinIsPerCandidate            : cand0 pin=A, cand1 pin=B, server1 signs with B → connect succeeds on cand1
 #  TestP32_03_MixedPinListRefusedAtLoad    : ResolveTargets(… mixed …) → error, exit 1 before any dial
 #  TestP32_03_PinAbsentUnderRequireRefused : require + pinless candidate → PEER_SEC_REQUIRED, no advance
+#  TestP32_03_DualRefusalDoesNotLeakAcrossCandidates : posture=dual, cand0 answers the sealed offer with a
+#      named refusal (cand0 then falls back plaintext), transport drop → hop to cand1 whose server answers
+#      the sealed offer with its OWN pin → cand1 RECEIVED a sec_hello frame and the session is sealed;
+#      fails on the process-wide `unsupported bool` (cand1 would be offered nothing and register plaintext)
 ```
 **Design is WRONG if** a pin mismatch on candidate i reaches candidate i+1, or a candidate without a
-pin is dialled behind a pinned one, or a mismatched pin verifies against the neighbour's key.
+pin is dialled behind a pinned one, or a mismatched pin verifies against the neighbour's key, or a
+`dual` refusal on candidate i suppresses the sealed offer on candidate i+1 (F3).
 
 ### 7.4 Clause 4 — cells
 
@@ -545,7 +686,7 @@ cd /opt/data/workspace-operative/probe
 grep -rn -i 'revoke' internal/agent --include=*.go | grep -v _test | wc -l          # → 0
 grep -n 'RefusalAgentRevoked' internal/server/server_ws.go | head -2                # → 481, 483
 grep -n 'RefusalAgentRevoked =' internal/server/forward_policy.go                   # → 75 (FORWARD_ prefix)
-grep -n 'frameRevocation ' internal/server/revoke_propagation.go                    # → 104-ish (server↔server frame)
+grep -n 'frameRevocation ' internal/server/revoke_propagation.go                    # → 94 (frameRevocation = "revocation"; 95 is revocation_sync)
 ```
 **Design is WRONG if** an agent-facing revocation epoch/digest already exists (then a gate would be
 cheap and this design's choice of degraded state is the lazy branch).
@@ -600,6 +741,7 @@ ACCEPTANCE:
 ```bash
 grep -rn 'json:"server"' --include=*.go cmd internal | grep -v _test | wc -l         # → 6 after (no seventh schema invented)
 grep -c 'connectModePayload' cmd/probe/main.go                                       # ≥ 4 (type + 2 wrappers + factory decode)
+grep -c 'Server: *uc.Client.Server' cmd/probe/main.go                                # → 0 after (2 today: :148, :291 — the copy guard §1.4 acceptance 2)
 grep -rn 'json:"servers"' --include=*.go cmd internal | grep -v _test | wc -l        # → 4 (connect.go, probe-client, config.go, main.go payload)
 go test ./internal/agent -run 'TestP32_06' -count=1 -v
 go build ./... && go test ./internal/agent ./internal/modes -count=1
@@ -741,8 +883,11 @@ if its reconnect timing changes (first redial immediate, backoff after a failed 
   *Why*: six copies of `json:"server"` is the measured drift surface (findings "Count corrections").
   *Cost*: `cmd/probe*` now imports `internal/agent` for a config type — already imported.
 - **D-2** `ResolveTargets` is the only normaliser; legacy branch is rule 1 and has no other rules.
-  *Why*: clause 1's "exactly as today" needs a single readable path. *Cost*: `/ws` rule exists in
-  five places (four legacy + `NormalizeWSURL`); the four legacy ones are untouched so their diff is zero.
+  *Why*: clause 1's "exactly as today" needs a single readable path. *Cost*: the `/ws` rule then lives
+  in at most four places: THREE legacy `if`s untouched (connect.go:234-236, probe-client
+  main.go:449-451, config.go:242-243) plus `NormalizeWSURL`; the FOURTH old copy — the supervisor
+  factory's `if` at main.go:409-411 — is DELETED and replaced by the `ResolveTargets` call (A28)
+  (P32-03F F6: §1.3 step 2 and A28 now say the same thing).
 - **D-3** Classification is by error type/wire code, never by string matching; TLS verify failure is
   policy, not transport. *Why*: a cert you cannot verify is a trust verdict; hopping would make a
   misconfigured CA look like an outage. *Cost*: an operator with one bad-CA candidate gets a refusal
@@ -766,6 +911,17 @@ if its reconnect timing changes (first redial immediate, backoff after a failed 
   arithmetic rule, and with two candidates next-from-1 is 0 anyway; the relay's "from the top"
   (relay.go:366-369) is the wrap case. *Cost*: with 3+ candidates a drop walks forward through the
   list before returning to 0 — logged each time, never silent.
+- **D-10** (P32-03F F2) The refusal predicate is the wire-code family `protocol.IsRefusalCode`
+  (`FORWARD_* | E2E_* | PEER_* | AGENT_ROUTE_ID_MISMATCH`), and `policyRefusalLine` gains a `PEER_*`
+  branch so the EXISTING latch (`agent.go:1011-1019`) sees it. `IsTerminalRefusalCode` is NOT widened.
+  *Why*: classifying by "did `policyRefusalLine` happen to name the code" made `PEER_ADMITTED_DENIED`
+  (protocol/admission_refusal.go:39) transport by omission and hoppable. *Cost*: the one deliberate
+  single-target behaviour change (§1.3); whether `PEER_ADMITTED_DENIED` belongs in the 30 s terminal
+  floor is left open (§14.5).
+- **D-11** (P32-03F F3) `secClientState.unsupported` becomes `unsupportedFor map[string]bool` keyed by
+  the candidate URL and is NOT cleared on hop. *Why*: a process-wide bool let a `dual` refusal on
+  candidate i suppress the sealed offer — and the pin check — on candidate i+1. *Cost*: one map, three
+  call sites (agent_sec.go:653, 678, 697), one entry per measured endpoint for the process lifetime.
 
 ---
 
@@ -822,16 +978,19 @@ must not treat `unconfirmed` as permanent — the state field survives, its valu
    the reviewer reads clause 3's "must not downgrade" as "a pinned candidate must never go plaintext
    in dual either", the change is one guard in `openSealed` (refuse when `activeTarget().Pin != ""`)
    — flagged here rather than silently chosen.
+5. Whether `PEER_ADMITTED_DENIED` belongs in `IsTerminalRefusalCode` (the 30 s terminal floor):
+   P32-02 latches it as an ordinary refusal backoff (D-10), because widening the terminal family is a
+   single-`server` behaviour change beyond what clause 2 needs. Named, not decided.
 
 ---
 
 ## 15. Commands run while writing this document (exit codes)
 
 ```
-git rev-parse HEAD                                  → a342b9a2ec2d1852529b45020506886074ff8177 (main, clean)
+git rev-parse HEAD                                  → 9b41435 (P32-03 review commit; code at 9b41435 == code at a342b9a — the design sha)
 grep -n 'json:"server"' (cmd, internal, non-test)  → 6 sites (connect.go:31, probe-client:138, config.go:54, main.go:141,284,383)
 grep -c 'json:"servers"' non-test                  → 1 (internal/server/servers.go:246)
-grep -c '"servers"' non-test                       → 3 (servers.go:246, openapi.go:541, …)
+grep -rn '"servers"' non-test                      → 2 (internal/server/servers.go:246, internal/server/openapi.go:541)
 grep -n 'json:"agent_sec_server_pin"'              → 2 (connect.go:55, probe-client:167)
 grep -c 'AgentSec' cmd/probe/config.go             → 0
 grep -n 'func isUnauthorizedDialErr'               → agent.go:2156
@@ -844,4 +1003,30 @@ grep -n 'if ref, ok := err.(\*ForwardRefusal)'     → relay.go:393
 grep -rn -i 'revoke' internal/agent --include=*.go → 0 non-test hits
 grep -n 'RefusalAgentRevoked' internal/server/server_ws.go → 481, 483
 sed -n '140,146p' cmd/probe/main.go                → wrapper 1: 6 fields, no Servers/AgentSec
+# --- added by P32-03F (F2 / F3 / F5) ---
+grep -n 'CodePeerAdmittedDenied' internal/protocol/admission_refusal.go        → 39
+grep -n 'RefusalAgentSecPinMismatch = protocol.CodePeerAdmittedDenied' internal/server/agent_sec.go → 120
+grep -n 'code, _ := isForwardRefusal(err)' internal/server/forward_policy.go    → 1007 (envelope :1011-1014)
+grep -n 'json.Marshal(map\[string\]interface' internal/relay/relay.go          → 697 (:697-703 the refusal envelope)
+grep -n 'unsupported bool' internal/agent/agent_sec.go                        → 204
+grep -rn 'st.unsupported' internal/agent/agent_sec.go                         → :653, :678, :697
+grep -n 'frameRevocation ' internal/server/revoke_propagation.go               → 94
 ```
+
+---
+
+## 16. P32-03F — fixes applied to this document (review P32-03_DESIGN_REVIEW.md at 9b41435)
+
+Review verdict FIX-FIRST at ffe3a01: F1/F2/F3 blocking, F4-F7 corrections. Each closed in the text:
+
+| finding | where the fix lives | falsifying cell |
+|---|---|---|
+| **F1** blocking — §2.4 drop site had no `refused` guard and never called `advanceOnFailure`, so a latched `FORWARD_AGENT_REVOKED` fell through to the hop | §2.4 block rewritten: HOP SITE 1 = `if a.advanceOnFailure(false, err)` (dial), HOP SITE 2 = `if !refused && a.advanceOnFailure(false, hopErr)` (drop); `refused, terminal := a.takePolicyRefused()` lifted so the guard can read it; the refusal branch keeps today's fall-through (no `continue`) so the `Disconnected, reconnecting...` line at :656 is unchanged for a single target. §2.3 states both sites are gated and names the tests that fail on the old text | §7.2 `TestP32_02_RevocationRefusalEndsWalk`, `TestP32_02_PolicyRefusalDoesNotFailover` |
+| **F2** blocking — `PEER_ADMITTED_DENIED` (protocol/admission_refusal.go:39) is sent to an agent (server/relay_ws.go:1368-1374 → forward_policy.go:1007-1014 → relay.go:697-703) and `policyRefusalLine` (agent.go:957-979) returns false for it ⇒ transport by omission ⇒ hop | §2.1 new row for the refusal-code family; §2.2 P1 `IsPeerRefusalCode` + `IsRefusalCode` in internal/protocol/admission_refusal.go, P2 `PEER_*` branch in `policyRefusalLine` (agent.go:972-979); §2.2 table row for `PEER_ADMITTED_DENIED`; §6 row P1, P2; §1.3 "one deliberate single-target difference"; D-10; §14.5 (terminal floor left open) | §7.2 PREMISE (code lines) + `TestP32_02_PeerAdmittedDeniedDoesNotFailover`, `TestP32_02_SingleTargetPeerRefusalLatches` |
+| **F3** blocking — `secClientState.unsupported` process-wide (agent_sec.go:200-204, read :653, set :678/:697): a `dual` refusal on candidate i suppressed the sealed offer and pin check on candidate i+1 | new §3.3: `unsupportedFor map[string]bool` keyed by `activeTarget().URL`; read :652-654, set :677-679 and :696-698; `refusals` stays process-wide; clearing-on-hop rejected with the reason; §6 row B14; D-11 | §7.3 PREMISE + `TestP32_03_DualRefusalDoesNotLeakAcrossCandidates` |
+| **F4** — `grep '"servers"'` non-test was claimed 3, is 2 | §7.1 premise line names the 2 hits (servers.go:246, openapi.go:541); §15 corrected to 2 | re-run the grep → 2 |
+| **F5** — `frameRevocation` claimed at revoke_propagation.go "104-ish", is :94 | §7.4 premise line → `: 94` (and 95 = revocation_sync); §15 row added | `grep -n 'frameRevocation ' internal/server/revoke_propagation.go` → 94 |
+| **F6** — §1.3 step 2 and D-2 said main.go:409-411 untouched, A28 said replaced | §1.2, §1.3 step 2 and D-2 now agree with A28: THREE legacy `/ws` `if`s untouched, the FOURTH (supervisor factory main.go:409-411) replaced by the `ResolveTargets` call | read §1.2 / §1.3 step 2 / D-2 / A28 — one statement |
+| **F7** — §1.4 claimed the round-trip test fails on a second struct copy | §1.4 acceptance split: acceptance 1 = the round trip guards the FIELD SET of `connectModePayload` (and cannot see another type); acceptance 2 = the copy guard: `grep -c 'connectModePayload' cmd/probe/main.go` ≥ 4 and `grep -c 'Server: *uc.Client.Server' cmd/probe/main.go` → 0 after (2 today: :148, :291) | §7.6 acceptance lines |
+
+No product code was changed by P32-03F; this file is the only artefact (both copies, byte-identical).
