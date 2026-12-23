@@ -6,7 +6,9 @@ repo: /opt/data/workspace-operative/probe
 branch: main
 commit: f2d9cf925b0de3e29648a1233f0bfcb84eb79309 ("P31-178: place relayed children on their parent's ray in topology layout", 2026-12-16T16:16:06Z)
 measured_at: 2026-12-23 (UTC), binaries built from that commit
-reviewed_by: (pending)
+head_at_fix: a8b88a7990ae167a02abb3b03def68d2a015b784 (main) — F1 rows re-measured from disk at this head
+amended_by: P32-01F (F1 fix-first from P32-01R_REVIEW.md § V5)
+reviewed_by: pending-P32-01G
 verdict: NEEDS-REVIEW
 
 ---
@@ -35,10 +37,26 @@ verdict: NEEDS-REVIEW
 | A18 | internal/server/builder.go:382 | `generateConfigB64` emits `"server": build.ServerURL` (and only this target field) |
 | A19 | internal/server/builder.go:475 | `validate` requires `build.ServerURL` non-empty |
 | A20 | internal/server/build_matrix.go:314-317 | `-ldflags "-X main.configB64=<b64>"` — the embedding site |
-| A21 | cmd/probe/config.go:54 | `ClientConfig.Server` `json:"server"` — unified/structured schema (`"client":{…}`); NOT consumed by `probe connect`/`probe-client` (measured: clientD, see C3) |
+| A21 | cmd/probe/config.go:54 | `ClientConfig.Server` `json:"server"` — unified/structured schema (`"client":{…}`); NOT consumed by `probe connect` / `probe-client` (measured: clientD, exit 1, § D2) but IS consumed by `probe supervisor --config` (measured: connect mode started, dials ws://127.0.0.1:7799, § E1) |
 | A22 | cmd/probe/config.go:242-243 | `/ws` normalisation for ClientConfig.Server |
 | A23 | tests — 16 `URL:` literals across internal/agent/*_test.go (agent_p1904_test.go, p2803_backoff_test.go, p3110a_agent_sec_test.go, p2313_inbound_decrypt_test.go, p2207_tunnel_fireforget_test.go, p19r1_falsify_probe_test.go, and 10 more) | construct `agent.Config.URL` — each is a simulated client target |
 | A24 | internal/relay/relay.go:370,378 + internal/relay/candidates.go:52 | relay upstream candidate walk — the existing multi-target pattern (field 3); separate config (`upstream`), not the client target |
+| A25 | cmd/probe/main.go:141,148 | supervisor auto-start wrapper: `Server string json:"server"` struct tag at :141; `Server: uc.Client.Server` at :148 — the client target is copied into the connect-mode factory payload (wrapper struct = fields :141-146: server, token, name, mode, permissions, config_path) |
+| A26 | cmd/probe/main.go:284,291 | second supervisor wrapper (`runSupervisorWithAutoStart`): tag at :284, `Server: uc.Client.Server` at :291 (same 6-field payload shape) |
+| A27 | cmd/probe/main.go:383 | `Server string json:"server"` — the supervisor connect factory's own schema (4th schema copy; factory `RegisterFactory("connect", …)` opens at :381, fields :383-389) |
+| A28 | cmd/probe/main.go:408-411 | `/ws` normalisation in the factory: `url := c.Server` at :408, `!strings.Contains(url, "/ws")` at :409, trim+suffix at :410-411 |
+| A29 | cmd/probe/main.go:415 | `URL: url` — the factory's `agent.Config` target assignment (`agent.Config` built at :412-423) |
+| A30 | cmd/probe/main.go:422 (comment :420-421) | E2E default in the factory: `E2EEnabled: resolveE2EEnabled(true, c.E2EEnabled)` — E2E ON unless the payload carries `e2e_enabled`. Measured: NEITHER wrapper struct (:141-146, :284-289) has an `e2e_enabled` field, so the two supervisor wrappers can never pass one through — the factory always sees nil and takes the default |
+| A31 | cmd/probe/config.go:280 | `uc.Relay.Upstream = RelayUpstreams{uc.Client.Server}` — the client target also seeds the relay upstream list (gate at :279: `len(uc.Relay.Upstream) == 0 && uc.Client != nil`) |
+| A32 | cmd/probe/config.go:295 | `AutoDetect`: `startConnect := uc.Client != nil && uc.Client.Server != ""` — presence gate that decides whether connect mode starts at all |
+| A33 | cmd/probe/config.go:343 | `UnifiedConfig.ToAgentConfig` → `URL: c.Server` (`agent.Config` built at :340-…) |
+
+Count corrections (measured at a8b88a7):
+- `/ws` normalisation of the client target is **4 config sites**: cmd/probe/connect.go:234-236, cmd/probe-client/main.go:449-451, cmd/probe/config.go:242-243, cmd/probe/main.go:409-411. `grep -rn 'Contains(.*"/ws")' --include=*.go cmd internal | grep -v _test` → 5 hits; the 5th (internal/agent/agent.go:2064) is `handleReconfigure` normalising a server-pushed URL, not a config schema.
+- `json:"server"` non-test struct tags are **6**: cmd/probe/connect.go:31, cmd/probe-client/main.go:138, cmd/probe/config.go:54, cmd/probe/main.go:141, cmd/probe/main.go:284, cmd/probe/main.go:383 (`grep -rn 'json:"server"' --include=*.go cmd internal | grep -v _test` → exactly these 6 lines, verified at head).
+- The supervisor path would drop a `servers[]` TWICE before the factory: wrappers (main.go:140-154, 283-297) marshal a fixed 6-field struct, then the factory (main.go:382-390) unmarshals into its own fixed struct. Same silent-drop shape as § D2.
+
+All F1 line numbers were re-read from disk at head a8b88a7 and matched the reviewer's list; the one delta: the reviewer wrote "main.go:421-422" for the E2E default — measured, the comment is :420-421 and the code expression is on :422.
 
 No consumer of a `servers` array exists anywhere in the client tree: `grep -rn '"servers"' --include=*.go cmd internal` returns only internal/server (the server registry `servers.go:246`) and tests.
 
@@ -58,6 +76,7 @@ No consumer of a `servers` array exists anywhere in the client tree: `grep -rn '
 | B10 | tests — internal/server/p3113_enroll_k2_test.go:114,124,146; p3138_k2_failclosed_test.go:326,330; p3110a_agent_half_test.go:81,164; p3162_sealed_registration_test.go:169; p3151_relay_decrypt_test.go:362; p3164_relayed_handshake_transport_test.go:310 | test consumers that build `agent.Config{AgentSecServerPin: …}` |
 | B11 | (absent) internal/server/builder.go:380-407 | `generateConfigB64` emits NO `agent_sec*` keys at all — a built/embedded agent cannot carry a pin; `grep -n "AgentSec\|agent_sec" internal/server/builder.go` = 0 hits |
 | B12 | (absent) — | `grep -rn "agent_sec_server_pin" --include=*.go . | grep -v vendor` = 4 hits only: main.go:125, main.go:167, connect.go:55, agent_sec.go:281. No enrolment/builder writer exists. |
+| B13 | (absent) cmd/probe/config.go:53-74 | `ClientConfig` has NO `agent_sec` field at all: `grep -n "AgentSec\|agent_sec" cmd/probe/config.go` → 0 hits. So no pin can ride the unified-config / supervisor path today — even though `probe supervisor` is the entrypoint that consumes `client:{server}` (A21/A32), there is no field for `agent_sec` or `agent_sec_server_pin` in that schema, and the supervisor wrappers/factory structs (main.go:140-146, 283-289, 382-390) have no field for them either. |
 
 ---
 
@@ -124,8 +143,29 @@ Measured: (a) `ResolveConfigPath` (config_path.go:58) resolved and LOGGED the si
 - Embed with BOTH `server` and `servers[]` (pc-embed, D1): the client dialled only the embedded `server` (7798); `servers[]` was ignored with no error and no log line. EXIT=124 on timeout.
 - Embed with ONLY `servers[]` (pc-embed2, sha 916f5359…): `./pc-embed2` → `Error: config file must contain a 'server' or 'listen' field.` EXIT=1.
 - File config with ONLY `servers[]` (clientC.json): `./probe-client --config ./clientC.json` → same error, EXIT=1.
-- File config with the structured `{"client":{"server":…}}` form (clientD.json): rejected with the same error, EXIT=1 (cmd/probe/config.go:53's `ClientConfig.Server` is not read by the connect entrypoint).
+- File config with the structured `{"client":{"server":…}}` form (clientD.json): rejected with the same error, EXIT=1 (cmd/probe/config.go:53's `ClientConfig.Server` is not read by the `probe-client` entrypoint). This refusal is entrypoint-specific: `probe supervisor --config` does consume that schema — measured in § E1 (connect mode started, dials ws://127.0.0.1:7799).
 So: `servers[]` does not survive embedding because no schema anywhere has the field; JSON decoding is non-strict, so the field is silently discarded where a `server` exists, and the process exits 1 where one does not.
+
+---
+
+## E1. MEASURED — the unified-config / supervisor path consumes `client:{server}` (F1)
+
+Added by P32-01F; re-measured at head a8b88a7 with a build of `./cmd/probe` (`go build -o …/p32f/probe-bin ./cmd/probe`, exit 0; sha256 probe-bin `354015a235f3493f…`, probe-server `98a2d31bacbf468a…`, binaries in /opt/data/profiles/analyst/cache/scratch/p32f/).
+Config: `{"name":"p32f-struct","client":{"server":"ws://127.0.0.1:7799","token":"testtok","name":"p32f-struct"}}` (clientD2.json).
+Server: `probe-server --addr 127.0.0.1:7799 --token testtok --e2e=false …` (PID 3083479); `grep -c "agent connected" srv.log` → 0.
+Run: `timeout 8 ./probe-bin supervisor --config clientD2.json` → EXIT=124.
+```
+sup.log:2:  ✓ connect mode started → ws://127.0.0.1:7799/ws as 'p32f-struct'
+sup.log:13: 17:40:00 Connecting to ws://127.0.0.1:7799/ws (mode: outbound)
+sup.log:14: 17:40:00 Connected.
+sup.log:15: 17:40:00 read error: websocket: close 1006 (abnormal closure): unexpected EOF
+```
+Measured: the structured `client:{server}` schema — refused by `probe-client` (D2) — IS consumed by `probe supervisor`, which started connect mode and dialled 7799. This is the consumer path A1-A24 omitted; rows A25-A33 and B13 record its landing sites.
+
+## OPEN ITEM (unproven — for P32-02, not a finding)
+
+Supervisor connect path enters a 1006 reconnect storm. Reviewer measured `grep -c "Connected."` → 13627 in 8 s against a server run `--e2e=false`, config with no `e2e_enabled` (factory defaults E2E ON at cmd/probe/main.go:422). Analyst reproduced at a8b88a7 with its own build: `timeout 8 ./probe-bin supervisor --config clientD2.json` → `grep -c "Connected\." sup.log` = 14681 in 8 s, each `Connected.` followed in the same second by `read error: websocket: close 1006 … unexpected EOF` → `Disconnected, reconnecting...` with no delay between (agent.go:649-662 path, zero wait before redial). Server log carries no "agent connected" line; instead repeated `[server] expected relay registration on channel 0, got channel <nonzero>`.
+CAUSE NOT VERIFIED: three candidate explanations remain open (E2E posture mismatch default-ON vs `--e2e=false`; the supervisor connect factory's registration frame not being the agent_info the server expects; the zero-delay redial loop KI-1). The P32-02 design leg must measure the cause; until then this is an observation, not a finding, and it must not be cited as a root cause.
 
 ---
 
@@ -189,7 +229,7 @@ Also re-runnable evidence generators (kept in the scratch dir): clientA.log, cli
 
 ## NOT CHECKED
 NOT CHECKED: the frame-level policy-refusal path against a live server (only via go test p2803, which fakes the refusal) → leaves unsupported the claim that a live server-issued refusal reconnects exactly as the test shows; only the 30s-floor behaviour from the test output is evidenced.
-NOT CHECKED: `probe connect` (cmd/probe) run live — only its code was read; the live runs used probe-client, the second entrypoint (both share the same ConfigFile field set and the same agent.Config build, but the behaviour of `probe connect` itself is untested here).
+NOT CHECKED: `probe connect` (cmd/probe) run live — only its code was read; the live runs used probe-client, the second entrypoint. (Correction to this item, per P32-01R § V6: the two entrypoints do NOT share one `agent.Config` build — they are three separate construction sites: cmd/probe/connect.go:189-236, cmd/probe-client/main.go:413-451, cmd/probe/main.go:408-423; plus the structured-schema route cmd/probe/config.go:340-…. The field sets agree today; the constructions do not share code.)
 NOT CHECKED: Windows/service launch path (cmd/probe/service_windows.go) → any platform-specific config resolution for servers[].
 NOT CHECKED: a real wss:// / mTLS / agent-sec sealed session against multiple servers (no per-server pin exists to test).
 
@@ -209,5 +249,11 @@ timeout 14 ./pc-embed                                               → 124
 ./probe-client --config ./clientD.json (client:{server} structured) → 1
 ./pc-embed2 (servers[] only, embedded)                              → 1
 go test ./internal/agent -run 'P2803|P1904' -count=1 -v             → 0 (ok 3.025s)
-```
+# P32-01F additions (head a8b88a7)
+grep -rn 'json:"server"' --include=*.go cmd internal | grep -v _test  → 6 sites (verified)
+grep -rn 'Contains(.*"/ws")' --include=*.go cmd internal | grep -v _test → 5 hits (4 config + agent.go:2064)
+grep -n 'AgentSec\|agent_sec' cmd/probe/config.go                    → 0 hits
+go build -o …/p32f/probe-bin ./cmd/probe                             → 0
+timeout 8 ./probe-bin supervisor --config clientD2.json              → 124
+grep -c "Connected\." sup.log                                        → 14681 (8 s)
 ```
