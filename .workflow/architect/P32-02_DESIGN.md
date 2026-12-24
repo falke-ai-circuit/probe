@@ -2,18 +2,18 @@
 unit: P32-02
 owner: architect
 sha: a342b9a2ec2d1852529b45020506886074ff8177
-amended_by: P32-03F
-head_at_fix: 9b41435 (P32-03 review commit; code at 9b41435 == code at a342b9a)
-reviewed_by: pending-P32-03G
+amended_by: P32-03F, P32-03H
+head_at_fix: 8047964 (P32-03F fix commit; P32-03G re-gate commit is 192dad3 — code identical at a342b9a, 9b41435, 8047964 and 192dad3)
+reviewed_by: pending-P32-03J
 verdict: NEEDS-REVIEW
 verdict_sha_of_head: a342b9a2ec2d1852529b45020506886074ff8177
-open: P32-03G re-gate; F1-F7 closed in this text (section 16); supervisor 1006 storm stays UNPROVEN (measurement plan section 8, no cause asserted); no agent-facing revocation fence exists at this sha, so clause 4 chooses the explicit degraded state
+open: P32-03J re-gate; F1-F7 (P32-03F) and the P2 placement (P32-03H) closed in this text (section 16 / 16.1); supervisor 1006 storm stays UNPROVEN (measurement plan section 8, no cause asserted); no agent-facing revocation fence exists at this sha, so clause 4 chooses the explicit degraded state
 ```
 
 # P32-02 — Multi-server client fallback: DESIGN
 
 owner: architect
-repo: /opt/data/workspace-operative/probe (main, HEAD a342b9a2ec2d1852529b45020506886074ff8177, tree clean)
+repo: /opt/data/workspace-operative/probe (main, HEAD 192dad3 — P32-03/P32-03F/P32-03G commits touch `.workflow/` only, so code at 192dad3 == a342b9a2ec2d1852529b45020506886074ff8177, tree clean)
 inputs: P32-01_FINDINGS.md (29561 B, sha256 ac674c19…, amended at a342b9a, P32-01G verdict PASS), P32-01R_REVIEW.md, P32-01G_REVIEW.md
 scope: design only. No product code, no commit of code, no deploy.
 reading order for the implementer: section 1 (config) → section 2 (walk rule) → section 3 (pin) → section 4 (revocation) → section 6 (landing sites) → section 11 (decisions). Sections 7-9 are the reviewer's cells.
@@ -193,7 +193,7 @@ type connectModePayload struct {
 |---|---|---|---|
 | dial-time refusal | `internal/agent/agent.go:2156` `isUnauthorizedDialErr` (any `websocket.ErrBadHandshake`), consumed at `agent.go:544-562` | token refused at handshake | 5 consecutive refusals → `return` + exit 1 (`authRefusalMaxAttempts = 5`, agent.go:41) |
 | frame-level refusal | `internal/agent/agent.go:957-979` `policyRefusalLine` (`IsTerminalRefusalCode` at :964 → `E2E_*`, `AGENT_ROUTE_ID_MISMATCH`; `IsForwardRefusalCode` at :972 → `FORWARD_*`, incl. `FORWARD_AGENT_REVOKED`); latched `agent.go:1011-1019`, consumed `agent.go:632-648` | policy answer on an upgraded socket | refusal branch + backoff (30s floor when terminal, `terminalRefusalBackoffFloor` agent.go:671). **It names only two families**: `PEER_ADMITTED_DENIED` (`protocol/admission_refusal.go:39`, alias `server/agent_sec.go:120` `RefusalAgentSecPinMismatch`, sent to an agent on a relayed channel refusal `server/relay_ws.go:1368-1374` → `forward_policy.go:1007-1014` → `relay.go:697-703`) returns `("", false)` today ⇒ no latch ⇒ looks like a transport drop (**P32-03F F2**) |
-| refusal-code family (P1 + P2, below) | `internal/protocol/admission_refusal.go:90-112` `IsForwardRefusalCode` / `IsTerminalRefusalCode`; P32-02 adds `IsPeerRefusalCode` + `IsRefusalCode` beside them and a `PEER_*` branch in `policyRefusalLine` (agent.go:972-979, row P2) | every refusal code the protocol can send to an agent | latch `refused=true`, ordinary refusal backoff |
+| refusal-code family (P1 + P2, below) | `internal/protocol/admission_refusal.go:90-112` `IsForwardRefusalCode` / `IsTerminalRefusalCode`; P32-02 adds `IsPeerRefusalCode` beside them and a `PEER_*` branch in `policyRefusalLine` INSERTED BEFORE the guard at agent.go:972 (rows P1, P2) | every refusal code the protocol can send to an agent | latch `refused=true`, ordinary refusal backoff |
 | sealed-handshake refusal | `internal/agent/agent_sec.go:647-702` `openSealed`; refusal codes built at `:309-312` (no/invalid pin → `PEER_SEC_REQUIRED`), `:487-494` (signature does not verify against the pinned K1 → `PEER_SEC_REQUIRED`) | posture/trust refusal | `require`: `return serr` — process exits (agent.go:613-614); `dual`: plaintext fallback |
 | (mirror, relay) | `internal/relay/relay.go:393-396` — `*ForwardRefusal` ⇒ `handleRefusal` + `return`; only other errors `continue` (the walk rule this design copies) | relay upstream refusal | walk ends, never next candidate |
 
@@ -211,7 +211,7 @@ const (
 func ClassifyDialFailure(err error) failureClass
 ```
 
-**P1 — the refusal-code predicate (new, `internal/protocol/admission_refusal.go`, beside
+**P1 — the peer-refusal predicate (new, `internal/protocol/admission_refusal.go`, beside
 `IsForwardRefusalCode` at :90 / `IsTerminalRefusalCode` at :110; P32-03F F2):**
 
 ```go
@@ -220,25 +220,41 @@ func ClassifyDialFailure(err error) failureClass
 // as an error frame on a relayed channel refusal (server/relay_ws.go:1368-1374 →
 // forward_policy.go:1007-1014 → relay.go:697-703) and was classified by nobody.
 func IsPeerRefusalCode(code string) bool { return strings.HasPrefix(code, "PEER_") }
-
-// IsRefusalCode is the ONE code-family predicate the agent's classifier and policyRefusalLine use.
-func IsRefusalCode(code string) bool {
-    return IsForwardRefusalCode(code) || IsTerminalRefusalCode(code) || IsPeerRefusalCode(code)
-}
 ```
+
+ONE predicate per family, NO `IsRefusalCode` combinator (P32-03H F1): a
+`IsRefusalCode = IsForwardRefusalCode || IsTerminalRefusalCode || IsPeerRefusalCode` helper is rejected
+because any branch conditioned on it that runs before the `FORWARD_*` guard is also true for
+`FORWARD_*` and would shadow the branch at `agent.go:972-978`, changing that log line. Each predicate
+is used at its own branch: `IsTerminalRefusalCode` at `agent.go:964`, `IsForwardRefusalCode` at
+`agent.go:972`, `IsPeerRefusalCode` at the new branch (`:971/972`, P2).
 
 `IsTerminalRefusalCode` is NOT widened (D-10): a `PEER_*` code latches `refused=true` and takes the
 ordinary refusal backoff, not the 30 s terminal floor.
 
-**P2 — `policyRefusalLine` gains the family branch** (`agent.go:972-979`, after the `FORWARD_*` branch;
-the two existing branches at `:964` and `:972` are untouched byte-for-byte):
+**P2 — `policyRefusalLine` gains the `PEER_*` branch, INSERTED at `agent.go:971/972` — between the
+closing `}` of the `IsTerminalRefusalCode` branch (`:971`) and the guard at `:972`** (P32-03H F1),
+conditioned on `protocol.IsPeerRefusalCode` ONLY:
 
 ```go
-    if protocol.IsRefusalCode(env.Error.Code) {   // PEER_* — a refusal family the latch did not see
+// 957:     func policyRefusalLine(env protocol.Envelope) (string, bool) {
+// 958-960:     if env.Type != "error" || env.Error == nil { return "", false }
+// 964-971:     if protocol.IsTerminalRefusalCode(env.Error.Code) { … }        UNCHANGED byte-for-byte
+    if protocol.IsPeerRefusalCode(env.Error.Code) {      // ← NEW, inserted at agent.go:971/972
         return fmt.Sprintf("[policy] refusal: %s — %s; refused by policy, not a handshake/auth/TLS failure",
             env.Error.Code, env.Error.Message), true
     }
+// 972-974:     if !protocol.IsForwardRefusalCode(env.Error.Code) { return "", false }   UNCHANGED byte-for-byte
+// 975-979:     limit, _ := env.Error.DetailInt("limit") …                             UNCHANGED byte-for-byte
 ```
+
+Why BEFORE the guard and not after: `agent.go:972-974` is an early return
+(`if !protocol.IsForwardRefusalCode(env.Error.Code) {` / `return "", false` / `}` — verbatim at
+8047964) that rejects every non-`FORWARD_*` code, so a branch placed after it is dead for `PEER_*`.
+Why `IsPeerRefusalCode` and not a family combinator: see P1. With the branch at `:971/972`,
+`:964-971` and `:972-979` keep their byte-identical form and their output unchanged — a `PEER_*` code
+matches the new branch and nothing else, a `FORWARD_*` code never reaches it (it is after it), a
+terminal code is returned at `:964` first.
 
 With P1+P2 the latch at `agent.go:1011-1019` (`policyRefused`, `policyRefusalTerminal`) sees every
 refusal family; `policyRefusalTerminal` stays `IsTerminalRefusalCode(code)` (false for `PEER_*`).
@@ -251,8 +267,8 @@ to name the code:
 | `connection refused`, DNS failure, dial timeout, EOF/reset before any HTTP answer | transport | net/websocket error, not a refusal |
 | HTTP non-101 (`websocket.ErrBadHandshake`, incl. 401) | policy | `isUnauthorizedDialErr` agent.go:2156 |
 | TLS certificate verification failure (`x509.UnknownAuthorityError`, `tls.CertificateVerificationError`, name mismatch) | policy | trust failure — hopping away from a cert you cannot verify is the same class of error as a pin downgrade |
-| refusal frame whose code is in the refusal-code family `FORWARD_*` \| `E2E_*` \| `PEER_*` \| `AGENT_ROUTE_ID_MISMATCH` | policy | `protocol.IsRefusalCode(code)` (P1); `policyRefusalLine` (P2) is widened so the latch sees the whole family |
-| in particular `PEER_ADMITTED_DENIED` — a relayed channel refusal (`server/relay_ws.go:1368-1374`) | policy | today `policyRefusalLine` returns `("", false)` (agent.go:957-979) → transport by omission; P1+P2 close it (F2) |
+| refusal frame whose code is in the refusal-code family `FORWARD_*` \| `E2E_*` \| `PEER_*` \| `AGENT_ROUTE_ID_MISMATCH` | policy | one predicate per family, each at its own branch: `IsTerminalRefusalCode` agent.go:964 · `IsForwardRefusalCode` agent.go:972 · `IsPeerRefusalCode` (P1) at the new branch inserted at agent.go:971/972 (P2) |
+| in particular `PEER_ADMITTED_DENIED` — a relayed channel refusal (`server/relay_ws.go:1368-1374`) | policy | today `policyRefusalLine` returns `("", false)` at agent.go:973 (`!IsForwardRefusalCode` early return, reached by every non-FORWARD code) → transport by omission; P1+P2 close it (F2, placement P32-03H F1) |
 | `*SealedRefusal` from `openSealed` | policy | agent_sec.go:309-312, 487-494 |
 | abnormal close (1006) after a LIVE session | transport | C1 measured: `agent.go:656-662` |
 | any other error | transport | default arm — the advance guard is `ClassifyDialFailure(err) == failureTransport` |
@@ -557,8 +573,8 @@ skipped; each names why.
 
 | row | file:line | change |
 |---|---|---|
-| P1 | internal/protocol/admission_refusal.go:90-112 | NEW `IsPeerRefusalCode(code)` (`PEER_*`) and `IsRefusalCode(code)` = `IsForwardRefusalCode \|\| IsTerminalRefusalCode \|\| IsPeerRefusalCode`; the two existing functions unchanged (P32-03F F2) |
-| P2 | internal/agent/agent.go:972-979 | `policyRefusalLine` gains a `protocol.IsRefusalCode` branch (returns a `[policy] refusal: <code> — <msg>; …` line, ok=true); the branches at `:964` and `:972` untouched; `IsTerminalRefusalCode` NOT widened (D-10) |
+| P1 | internal/protocol/admission_refusal.go:90-112 | NEW `IsPeerRefusalCode(code) { return strings.HasPrefix(code, "PEER_") }`; NO `IsRefusalCode` combinator (P1 body: it would shadow `:972-978`); the two existing functions unchanged (P32-03F F2) |
+| P2 | internal/agent/agent.go:971/972 (insertion point) | `policyRefusalLine` gains `if protocol.IsPeerRefusalCode(env.Error.Code) { return "[policy] refusal: <code> — <msg>; refused by policy, not a handshake/auth/TLS failure", true }` — INSERTED BETWEEN `:971` and the `:972-974` guard `if !protocol.IsForwardRefusalCode(env.Error.Code) { return "", false }`; the `:964-971` and `:972-979` branches byte-identical, their output unchanged; `IsTerminalRefusalCode` NOT widened (D-10) (P32-03H F1) |
 
 ### Files touched (summary)
 
@@ -623,10 +639,11 @@ grep -n 'RefusalAgentSecPinMismatch = protocol.CodePeerAdmittedDenied' internal/
 sed -n '1368,1370p' internal/server/relay_ws.go                                                  # Code: RefusalAgentSecPinMismatch
 sed -n '1007,1014p' internal/server/forward_policy.go                                            # code, _ := isForwardRefusal(err) → error envelope
 sed -n '697,703p' internal/relay/relay.go                                                         # {"type":"error","error":{"code":…}}
-grep -n 'PEER_' internal/protocol/admission_refusal.go                                            # only the constant (39), no predicate
+grep -n 'PEER_' internal/protocol/admission_refusal.go                                            # → 39 (CodePeerAdmittedDenied), 51 (CodePeerSecRequired), 56 (comment): two constants, no predicate
+sed -n '964,979p' internal/agent/agent.go   # :964 IsTerminalRefusalCode branch · :972-974 if !IsForwardRefusalCode { return "", false } (early return) · :975-979 FORWARD_* line — a branch placed AFTER :974 is dead for PEER_*
 ```
-**Design is WRONG if** `IsRefusalCode` / `IsPeerRefusalCode` already exist, or `policyRefusalLine`
-already returns ok for `PEER_ADMITTED_DENIED`.
+**Design is WRONG if** `IsPeerRefusalCode` already exists, or `policyRefusalLine` already returns ok for
+`PEER_ADMITTED_DENIED`, or `agent.go:972-974` is not the `if !protocol.IsForwardRefusalCode(env.Error.Code) { return "", false }` early return (P32-03H F1).
 
 ACCEPTANCE:
 ```bash
@@ -636,6 +653,7 @@ go test ./internal/agent -run 'TestP32_02_Auth401DoesNotFailover' -count=1 -v   
 go test ./internal/agent -run 'TestP32_02_TransportFailureFailsOver' -count=1 -v      # closed port on cand 0 → cand 1 dials == 1, connected
 go test ./internal/agent -run 'TestP32_02_RevocationRefusalEndsWalk' -count=1 -v      # latched FORWARD_AGENT_REVOKED → cand 1 dials == 0 and no [failover] line (F1)
 go test ./internal/agent -run 'TestP32_02_SingleTargetPeerRefusalLatches' -count=1 -v  # one target + PEER_ADMITTED_DENIED → refusal backoff, no zero-delay redial (the single deliberate single-target change, §1.3)
+go test ./internal/agent -run 'TestP32_02_ExistingRefusalLinesUnchanged' -count=1 -v   # FORWARD_* envelope → "[policy] admission refused: … (limit=N current=M); refused by policy…" and E2E_KEY_REQUIRED → "[policy] terminal refusal: …; …" byte-identical to 8047964 (the P2 branch at :971/972 must not shadow them); a PEER_* envelope never prints "admission refused"
 ```
 **Design is WRONG if** a candidate-1 dial counter is non-zero on a refusal (of ANY code family), or the
 agent hops away from an HTTP-answer refusal, or a transport failure does not advance, or a latched
@@ -911,9 +929,13 @@ if its reconnect timing changes (first redial immediate, backoff after a failed 
   arithmetic rule, and with two candidates next-from-1 is 0 anyway; the relay's "from the top"
   (relay.go:366-369) is the wrap case. *Cost*: with 3+ candidates a drop walks forward through the
   list before returning to 0 — logged each time, never silent.
-- **D-10** (P32-03F F2) The refusal predicate is the wire-code family `protocol.IsRefusalCode`
-  (`FORWARD_* | E2E_* | PEER_* | AGENT_ROUTE_ID_MISMATCH`), and `policyRefusalLine` gains a `PEER_*`
-  branch so the EXISTING latch (`agent.go:1011-1019`) sees it. `IsTerminalRefusalCode` is NOT widened.
+- **D-10** (P32-03F F2; placement P32-03H F1) Refusal families are recognised by ONE predicate per
+  family, each at its own branch: `IsTerminalRefusalCode` (`E2E_*`, `AGENT_ROUTE_ID_MISMATCH`) at
+  agent.go:964, `IsForwardRefusalCode` (`FORWARD_*`) at agent.go:972, and the new `IsPeerRefusalCode`
+  (`PEER_*`) at the branch INSERTED at agent.go:971/972 — BEFORE the `:972-974` early return, which
+  rejects every non-`FORWARD_*` code. No `IsRefusalCode` combinator: it would be true for `FORWARD_*`
+  too and shadow the `:972-978` log line. So the EXISTING latch (`agent.go:1011-1019`) sees `PEER_*`.
+  `IsTerminalRefusalCode` is NOT widened.
   *Why*: classifying by "did `policyRefusalLine` happen to name the code" made `PEER_ADMITTED_DENIED`
   (protocol/admission_refusal.go:39) transport by omission and hoppable. *Cost*: the one deliberate
   single-target behaviour change (§1.3); whether `PEER_ADMITTED_DENIED` belongs in the 30 s terminal
@@ -1022,7 +1044,7 @@ Review verdict FIX-FIRST at ffe3a01: F1/F2/F3 blocking, F4-F7 corrections. Each 
 | finding | where the fix lives | falsifying cell |
 |---|---|---|
 | **F1** blocking — §2.4 drop site had no `refused` guard and never called `advanceOnFailure`, so a latched `FORWARD_AGENT_REVOKED` fell through to the hop | §2.4 block rewritten: HOP SITE 1 = `if a.advanceOnFailure(false, err)` (dial), HOP SITE 2 = `if !refused && a.advanceOnFailure(false, hopErr)` (drop); `refused, terminal := a.takePolicyRefused()` lifted so the guard can read it; the refusal branch keeps today's fall-through (no `continue`) so the `Disconnected, reconnecting...` line at :656 is unchanged for a single target. §2.3 states both sites are gated and names the tests that fail on the old text | §7.2 `TestP32_02_RevocationRefusalEndsWalk`, `TestP32_02_PolicyRefusalDoesNotFailover` |
-| **F2** blocking — `PEER_ADMITTED_DENIED` (protocol/admission_refusal.go:39) is sent to an agent (server/relay_ws.go:1368-1374 → forward_policy.go:1007-1014 → relay.go:697-703) and `policyRefusalLine` (agent.go:957-979) returns false for it ⇒ transport by omission ⇒ hop | §2.1 new row for the refusal-code family; §2.2 P1 `IsPeerRefusalCode` + `IsRefusalCode` in internal/protocol/admission_refusal.go, P2 `PEER_*` branch in `policyRefusalLine` (agent.go:972-979); §2.2 table row for `PEER_ADMITTED_DENIED`; §6 row P1, P2; §1.3 "one deliberate single-target difference"; D-10; §14.5 (terminal floor left open) | §7.2 PREMISE (code lines) + `TestP32_02_PeerAdmittedDeniedDoesNotFailover`, `TestP32_02_SingleTargetPeerRefusalLatches` |
+| **F2** blocking — `PEER_ADMITTED_DENIED` (protocol/admission_refusal.go:39) is sent to an agent (server/relay_ws.go:1368-1374 → forward_policy.go:1007-1014 → relay.go:697-703) and `policyRefusalLine` (agent.go:957-979) returns false for it ⇒ transport by omission ⇒ hop | §2.1 new row for the refusal-code family; §2.2 P1 `IsPeerRefusalCode` + `IsRefusalCode` in internal/protocol/admission_refusal.go, P2 `PEER_*` branch in `policyRefusalLine` INSERTED at agent.go:971/972 before the `:972-974` guard (placement corrected in §16.1, P32-03H F1); §2.2 table row for `PEER_ADMITTED_DENIED`; §6 row P1, P2; §1.3 "one deliberate single-target difference"; D-10; §14.5 (terminal floor left open) | §7.2 PREMISE (code lines) + `TestP32_02_PeerAdmittedDeniedDoesNotFailover`, `TestP32_02_SingleTargetPeerRefusalLatches` |
 | **F3** blocking — `secClientState.unsupported` process-wide (agent_sec.go:200-204, read :653, set :678/:697): a `dual` refusal on candidate i suppressed the sealed offer and pin check on candidate i+1 | new §3.3: `unsupportedFor map[string]bool` keyed by `activeTarget().URL`; read :652-654, set :677-679 and :696-698; `refusals` stays process-wide; clearing-on-hop rejected with the reason; §6 row B14; D-11 | §7.3 PREMISE + `TestP32_03_DualRefusalDoesNotLeakAcrossCandidates` |
 | **F4** — `grep '"servers"'` non-test was claimed 3, is 2 | §7.1 premise line names the 2 hits (servers.go:246, openapi.go:541); §15 corrected to 2 | re-run the grep → 2 |
 | **F5** — `frameRevocation` claimed at revoke_propagation.go "104-ish", is :94 | §7.4 premise line → `: 94` (and 95 = revocation_sync); §15 row added | `grep -n 'frameRevocation ' internal/server/revoke_propagation.go` → 94 |
@@ -1030,3 +1052,20 @@ Review verdict FIX-FIRST at ffe3a01: F1/F2/F3 blocking, F4-F7 corrections. Each 
 | **F7** — §1.4 claimed the round-trip test fails on a second struct copy | §1.4 acceptance split: acceptance 1 = the round trip guards the FIELD SET of `connectModePayload` (and cannot see another type); acceptance 2 = the copy guard: `grep -c 'connectModePayload' cmd/probe/main.go` ≥ 4 and `grep -c 'Server: *uc.Client.Server' cmd/probe/main.go` → 0 after (2 today: :148, :291) | §7.6 acceptance lines |
 
 No product code was changed by P32-03F; this file is the only artefact (both copies, byte-identical).
+
+### 16.1 P32-03H — one blocking finding fixed (review P32-03G_DESIGN_REVIEW.md, FIX-FIRST at 8047964 / commit 192dad3)
+
+Review P32-03G: F1 (prior gate) and F3/F4-F7 CLOSED; F2 premise TRUE, fix text defective — one finding.
+
+| finding | old text | fixed text |
+|---|---|---|
+| **F1** blocking — the P2 branch was placed "after the `FORWARD_*` branch" with `IsRefusalCode`, which is unreachable: `agent.go:972-974` is `if !protocol.IsForwardRefusalCode(env.Error.Code) { return "", false }`, an early return rejecting every non-`FORWARD_*` code; and moving `IsRefusalCode` before it would shadow the `:972-978` branch and change its log line | §2.2 P2 said "(`agent.go:972-979`, after the `FORWARD_*` branch …)" with `if protocol.IsRefusalCode(env.Error.Code)`; P1 defined both `IsPeerRefusalCode` and `IsRefusalCode` | P2 is now **inserted at agent.go:971/972, between the `}` at `:971` and the guard at `:972`**, conditioned on `protocol.IsPeerRefusalCode(env.Error.Code)` only; P1 drops the `IsRefusalCode` combinator and states why (it would shadow `:972-978`); `:964-971` and `:972-979` remain byte-identical with their output unchanged. Updated in every place that repeated the old placement: §2.2 P1 + P2 code blocks, §2.2 table rows, §2.1 row, §6 rows P1/P2, §7.2 PREMISE and WRONG-if, D-10, §16 F2 row, header |
+
+Also fixed in the same pass: §7.2 PREMISE comment said the PEER_ side has "only the constant (39)" — it
+is two constants (`:39` CodePeerAdmittedDenied, `:51` CodePeerSecRequired; `:56` is a comment) and no
+predicate; and a new
+premise line quotes `agent.go:964-979` so the guard's position is checkable. New cell
+`TestP32_02_ExistingRefusalLinesUnchanged` (§7.2) asserts the `FORWARD_*` and terminal log lines are
+byte-identical to 8047964, which is what "untouched" has to mean in a test.
+
+No product code was changed by P32-03H; this file is the only artefact (both copies, byte-identical).
