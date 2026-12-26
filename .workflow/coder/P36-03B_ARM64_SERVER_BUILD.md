@@ -10,7 +10,7 @@ head_at_fix: a225d9307eb3e0e5f1f1d00f2073c5f3eed6e2f8 (P36-03B commit; rework r1
 suite: make vet exit 0 | make check-build-matrix exit 0 | make server-arm64 exit 0 on clean a225d93 → 16011155 B / sha256 40502274… (4 builds identical) | go test ./... NOT re-run in this rework
 reviewed_by: pending-P36-03BS
 verdict: NEEDS-REVIEW
-verdict_sha_of_head: a225d93 (graded by P36-03BR; this rework commits on top — new main sha in the close report)
+verdict_sha_of_head: a225d93 (code head graded by P36-03BR) · rework commit d63574a (new main sha in the close report)
 artefact: /opt/data/tmp/probe123/P36/P36-03B_ARM64_SERVER_BUILD.md
 repo_copy: .workflow/coder/P36-03B_ARM64_SERVER_BUILD.md
 ```
@@ -192,4 +192,4 @@ load-sensitive on this host (its flake/timeout history appears in P32-04's log);
 The arm64 server binary is built, recorded and pinned to a clean a225d93 build, but no arm64 host has run it
 (P36-03I: ship `build/probe-server-linux-arm64` to dietpi-arr and exercise a live handshake).
 
-P36-03B REWORK — /opt/data/tmp/probe123/P36/P36-03B_ARM64_SERVER_BUILD.md · sha <<MAINSHA>> · binary 16011155 B / 40502274 · open: arm64 binary not yet executed on dietpi-arr (P36-03I)
+P36-03B REWORK — /opt/data/tmp/probe123/P36/P36-03B_ARM64_SERVER_BUILD.md · sha d63574a · binary 16011155 B / 40502274 · open: arm64 binary not yet executed on dietpi-arr (P36-03I)
