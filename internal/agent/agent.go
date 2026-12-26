@@ -253,6 +253,13 @@ type Config struct {
 	// (P31-13 is the enrollment/mint unit), so a Config that omits it offers
 	// nothing and says why rather than inventing a namespace.
 	AgentSecMinter string
+
+	// P32-04: Targets is the ordered candidate list resolved by
+	// agent.ResolveTargets from the config's `servers[]` (or folded from the
+	// legacy single `server` + `agent_sec_server_pin` when `Targets` is empty
+	// — see New()). URL above stays the ACTIVE target: for a single-target
+	// config Targets[0].URL == URL, so every existing reader is unchanged.
+	Targets []ServerTarget
 }
 
 // Version is the wire form of the version this build reports when Config.Version
@@ -485,6 +492,12 @@ func New(cfg Config) *Agent {
 	// validated value and an unusable string cannot reach the dial loop as
 	// "some unknown posture". The default ("") resolves to off, which is what
 	// keeps this release byte-identical for every existing agent.
+	// P32-04: a Config that carries only the legacy URL/pin fields (every
+	// existing literal) becomes a one-element candidate list, so downstream
+	// readers of the target list never need a second code path.
+	if len(cfg.Targets) == 0 {
+		cfg.Targets = []ServerTarget{{URL: cfg.URL, Pin: cfg.AgentSecServerPin}}
+	}
 	cfgFinal := cfg
 	cfgFinal.AgentSec = resolveAgentSecPosture(cfg.AgentSec)
 	return &Agent{

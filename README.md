@@ -92,6 +92,17 @@ cat > probe-client.json << 'EOF'
 }
 EOF
 
+# A config may name an ordered failover list instead of a single server, with a
+# per-entry pin (the server's K1 public key, hex or base64). `server` stays valid
+# as the one-element alias, and `agent_sec_server_pin` applies to that form only.
+# {
+#   "servers": [
+#     {"url": "wss://server-a:7700", "pin": "<32-byte hex|base64>"},
+#     {"url": "wss://server-b:7700", "pin": "<32-byte hex|base64>"}
+#   ],
+#   "token": "your-auth-token"
+# }
+
 # Run the agent with the config file
 ./cmd/probe-client/probe-client --config probe-client.json
 

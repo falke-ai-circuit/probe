@@ -276,9 +276,13 @@ func (a *Agent) K2Identity() (session.Identity, error) {
 // against the key the peer just handed us proves nothing except that the peer
 // can sign.
 func (a *Agent) serverPin() (ed25519.PublicKey, error) {
-	raw := strings.TrimSpace(a.cfg.AgentSecServerPin)
+	// P32-04: the pin is the ACTIVE candidate's pin (New() folds the legacy
+	// AgentSecServerPin into Targets[0], so a single-`server` config resolves
+	// to the same key as before). Never a process-wide field when a list is
+	// in force: the pin belongs to the server it names.
+	raw := strings.TrimSpace(a.activeTarget().Pin)
 	if raw == "" {
-		return nil, fmt.Errorf("no server K1 pin configured (agent_sec_server_pin): a sealed session is verified against the PINNED key, never against the key the peer presents")
+		return nil, fmt.Errorf("no server K1 pin configured for candidate 1/%d (%s): a sealed session is verified against the PINNED key, never against the key the peer presents", len(a.cfg.Targets), a.activeTarget().URL)
 	}
 	// Hex is what an operator copies out of a key file or a config dump; base64
 	// is what a JSON body carries. BOTH are the 32-byte PUBLIC KEY. They are not

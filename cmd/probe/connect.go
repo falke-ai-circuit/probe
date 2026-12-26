@@ -29,6 +29,10 @@ var configB64 = ""
 // ConfigFile is the JSON structure for the config file.
 type ConfigFile struct {
 	Server       string   `json:"server"`
+	// P32-04: ordered candidate list `servers:[{url,pin}]`. `server` above
+	// stays valid as the one-element legacy alias; ResolveTargets normalises
+	// both into one list.
+	Servers      []agent.ServerTarget `json:"servers,omitempty"`
 	Token        string   `json:"token"`
 	Name         string   `json:"name"`
 	Mode         string   `json:"mode"`
@@ -134,9 +138,23 @@ func runConnect(args []string) {
 		}
 	}
 
-	if fcfg.Server == "" && fcfg.Listen == "" {
+	if fcfg.Server == "" && len(fcfg.Servers) == 0 && fcfg.Listen == "" {
 		printConnectUsage()
 		fmt.Fprintf(os.Stderr, "Error: config file must contain a 'server' or 'listen' field.\n")
+		os.Exit(1)
+	}
+
+	// P31-10A + P32-04: validate the sealed posture and resolve the ordered
+	// target list before anything is dialled. A malformed servers[] list, or
+	// a pinless entry under a sealed posture, exits 1 with the cause named.
+	agentSecPosture, perr := agent.ParseAgentSecPosture(strings.TrimSpace(fcfg.AgentSec))
+	if perr != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", perr)
+		os.Exit(1)
+	}
+	targets, terr := resolveConnectTargets(fcfg, agentSecPosture)
+	if terr != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", terr)
 		os.Exit(1)
 	}
 
@@ -189,7 +207,7 @@ func runConnect(args []string) {
 	cfg := agent.Config{
 		Mode:           "outbound",
 		Version:        version.Display(),
-		URL:            fcfg.Server,
+		URL:            targets[0].URL,
 		Addr:           fcfg.Listen,
 		Token:          tokenVal,
 		CertPath:       fcfg.Cert,
@@ -216,18 +234,16 @@ func runConnect(args []string) {
 		CanaryOldPID:   *canaryOldPID,
 		StatusPath:     *statusFile,
 		// P31-10A: the same operator contract probe-client reads. Validated
-		// before the agent is built so a typo exits here with the value named
-		// rather than becoming a silently-off dial loop.
-		AgentSec:          strings.TrimSpace(fcfg.AgentSec),
-		AgentSecServerPin: strings.TrimSpace(fcfg.AgentSecServerPin),
-		AgentSecMinter:    strings.TrimSpace(fcfg.AgentSecMinter),
-	}
-
-	// P31-10A: refuse an unusable posture at startup, by name. New() would log
-	// and fall back to off; an entrypoint can do better than a log line.
-	if _, perr := agent.ParseAgentSecPosture(cfg.AgentSec); perr != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", perr)
-		os.Exit(1)
+		// above with ParseAgentSecPosture so a typo exits here with the value
+		// named rather than becoming a silently-off dial loop.
+		// P32-04: the pin lives on each candidate (targets[i].Pin);
+		// AgentSecServerPin is no longer assigned here.
+		AgentSec:       agentSecPosture,
+		AgentSecMinter: strings.TrimSpace(fcfg.AgentSecMinter),
+		// P32-04: the resolved ordered candidate list; URL (above) is the
+		// active target, targets[0].URL, so a legacy single-`server` config
+		// dials exactly the same URL as before.
+		Targets: targets,
 	}
 
 	// Ensure the WebSocket URL includes the /ws path the server expects
@@ -312,6 +328,9 @@ Configuration:
 Config file fields:
 
   server       string  WebSocket server URL (e.g. "ws://host:7700" or "wss://host:7700")
+  servers      array   Ordered failover candidates: [{"url":"wss://host:7700","pin":"<hex|base64 32B>"}]
+                       (alternative to "server"; a pin belongs to its own entry; agent_sec_server_pin
+                       applies to the single-"server" form only)
   token        string  Authentication token for the server
   name         string  Display name for this agent (default: "%s")
   mode         string  "silent" (daemon) or "interactive" (CLI prompt) (default: "silent")
@@ -373,4 +392,26 @@ func connectE2EPosture(flagOn bool, flagExplicit bool, cfgVal *bool) bool {
 		return flagOn
 	}
 	return resolveE2EEnabled(true, cfgVal)
+}
+
+// resolveConnectTargets turns the config's `server` / `servers[]` into the
+// ordered candidate list with agent.ResolveTargets, then applies the
+// sealed-posture pin rule: when `servers[]` is in force and agent_sec is
+// sealed (dual or require), every entry must carry a pin. A pinless entry
+// under a sealed posture has nothing to verify against and would fall back to
+// trusting the key the peer presents — the exact trust-on-first-use the pin
+// exists to refuse — so it is a config error here, before any dial. The
+// legacy single-`server` form is not re-validated (unchanged behaviour: its
+// pin check happens at seal time and fails closed with PEER_SEC_REQUIRED).
+func resolveConnectTargets(fcfg ConfigFile, posture string) ([]agent.ServerTarget, error) {
+	targets, err := agent.ResolveTargets(fcfg.Server, fcfg.AgentSecServerPin, fcfg.Servers)
+	if err != nil {
+		return nil, err
+	}
+	if len(fcfg.Servers) > 0 {
+		if err := agent.ValidateSealedPins(targets, posture); err != nil {
+			return nil, err
+		}
+	}
+	return targets, nil
 }

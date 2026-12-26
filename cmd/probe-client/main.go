@@ -135,7 +135,11 @@ var configB64 = ""
 
 // ConfigFile is the JSON structure for the config file.
 type ConfigFile struct {
-	Server       string   `json:"server"`       // e.g. "100.64.0.1:7700"
+	Server string `json:"server"` // e.g. "100.64.0.1:7700"
+	// P32-04: ordered candidate list `servers:[{url,pin}]`. `server` stays
+	// valid as the one-element legacy alias; agent.ResolveTargets normalises
+	// both into one list.
+	Servers      []agent.ServerTarget `json:"servers,omitempty"`
 	Token        string   `json:"token"`        // auth token
 	Name         string   `json:"name"`         // display name for this agent
 	Mode         string   `json:"mode"`         // "silent" or "interactive"
@@ -177,6 +181,27 @@ func agentSecFromFlagOrConfig(flagVal string, flagSeen bool, cfgVal string) stri
 		return strings.TrimSpace(flagVal)
 	}
 	return strings.TrimSpace(cfgVal)
+}
+
+// resolveClientTargets turns probe-client's config `server` / `servers[]` into
+// the ordered candidate list (agent.ResolveTargets) and applies the
+// sealed-posture pin rule when servers[] is in force: with agent_sec sealed
+// (dual or require) every entry must carry its own pin. A pinless entry would
+// leave nothing to verify against and could fall back to trusting the key the
+// peer presents, so it is a config error here, before any dial. The legacy
+// single-`server` form is not re-validated (its pin check is unchanged and
+// fails closed at seal time).
+func resolveClientTargets(fcfg ConfigFile, posture string) ([]agent.ServerTarget, error) {
+	targets, err := agent.ResolveTargets(fcfg.Server, fcfg.AgentSecServerPin, fcfg.Servers)
+	if err != nil {
+		return nil, err
+	}
+	if len(fcfg.Servers) > 0 {
+		if err := agent.ValidateSealedPins(targets, posture); err != nil {
+			return nil, err
+		}
+	}
+	return targets, nil
 }
 
 // resolveE2EEnabled is the P19-01 default-on resolver (single precedence
@@ -358,9 +383,23 @@ func runClient() {
 		}
 	}
 
-	if fcfg.Server == "" && fcfg.Listen == "" {
+	if fcfg.Server == "" && len(fcfg.Servers) == 0 && fcfg.Listen == "" {
 		printUsage()
 		fmt.Fprintf(os.Stderr, "Error: config file must contain a 'server' or 'listen' field.\n")
+		os.Exit(1)
+	}
+
+	// P32-04: resolve the ordered candidate list before anything is dialled.
+	// A malformed servers[] list, or a pinless entry under a sealed posture,
+	// exits 1 with the cause named rather than becoming a silent downgrade.
+	agentSecPosture, perr := agent.ParseAgentSecPosture(agentSecFromFlagOrConfig(opts.agentSec, opts.agentSecSeen, fcfg.AgentSec))
+	if perr != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", perr)
+		os.Exit(1)
+	}
+	targets, terr := resolveClientTargets(fcfg, agentSecPosture)
+	if terr != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", terr)
 		os.Exit(1)
 	}
 
@@ -414,7 +453,7 @@ func runClient() {
 	cfg := agent.Config{
 		Mode:           "outbound",
 		Version:        appVersion,
-		URL:            fcfg.Server,
+		URL:            targets[0].URL,
 		Addr:           fcfg.Listen,
 		Token:          tokenVal,
 		CertPath:       fcfg.Cert,
@@ -440,9 +479,15 @@ func runClient() {
 		CanaryOldPID: opts.canaryOldPID,
 		// P31-10A: the flag, when passed, overrides the config file's
 		// agent_sec; with the flag absent the file decides (absent = off).
-		AgentSec:          agentSecFromFlagOrConfig(opts.agentSec, opts.agentSecSeen, fcfg.AgentSec),
-		AgentSecServerPin: strings.TrimSpace(fcfg.AgentSecServerPin),
-		AgentSecMinter:    strings.TrimSpace(fcfg.AgentSecMinter),
+		// P32-04: parsed above (ParseAgentSecPosture) and the pin now lives
+		// on each candidate (targets[i].Pin), so AgentSecServerPin is not
+		// assigned here.
+		AgentSec:       agentSecPosture,
+		AgentSecMinter: strings.TrimSpace(fcfg.AgentSecMinter),
+		// P32-04: the resolved ordered candidate list; URL above is
+		// targets[0].URL so a legacy single-`server` config dials the same
+		// URL as before.
+		Targets: targets,
 	}
 
 	// Ensure the WebSocket URL includes the /ws path the server expects
