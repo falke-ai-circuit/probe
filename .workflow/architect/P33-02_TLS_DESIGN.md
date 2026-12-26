@@ -1,15 +1,17 @@
 ```
 unit: P33-02
 owner: architect=tls-design
+amended_by: P33-03 F1-F5 (rework r1, this file)
 workflow: wf_probe1
 milestone: P33
 repo: /opt/data/workspace-operative/probe (branch main)
-design_sha: c406af2 (HEAD at write; internal/server, internal/protocol, internal/agent and cmd have no commit between the code read for P33-01 and this sha)
-verdict_sha_of_head: c406af2
-reviewed_by: pending-P33-03
+design_sha: c406af2 (code read; P33-03 re-verified every citation at 969f3fd)
+head_at_fix: 969f3fd (design commit graded by P33-03)
+verdict_sha_of_head: 969f3fd (graded by P33-03; rework r1 commits on top — new main sha in the close report)
+reviewed_by: pending-P33-03R
 verdict: NEEDS-REVIEW
-inputs: P33-01_EXPOSURE_DOSSIER.md at e57d52e (PASS, P33-01R at c406af2)
-open: §9 (3 unmeasured facts — live --ca-dir, live agent transport, host return-route after the MASQUERADE rule is removed)
+inputs: P33-01_EXPOSURE_DOSSIER.md at e57d52e (PASS, P33-01R at c406af2) · P33_03.md at 2716e66 (FIX-FIRST, F1-F5)
+open: §9 (host return-route without the dport-7701 MASQUERADE — A5b at T4; curl|tee shell quoting in A2c/A3b local-pipe rows — see A0 note)
 ```
 
 # P33-02 — TLS DESIGN: server-native wss, cert issuance/distribution, the void CIDR guard
@@ -81,7 +83,7 @@ live container is plaintext today (P33-01 §2) and a live fleet cannot be cut in
 
 | id | what a coder unit must prove | command / expected |
 |---|---|---|
-| A1 | with `--tls-posture off` the server is byte-identical to today (plaintext listener, `ListenAndServe`); with `--tls-posture require --cert-file c --key-file k` the listener speaks TLS 1.3 on the same port and `http://` to it returns a TLS error, not 200 | `go test ./internal/server -run 'TestP33_01_.*' -count=1`; live probe from the Hetzner vantage: `curl -s -o /dev/null -w '%{http_code}' http://<host>:7701/health` → `000`, `curl -s https://<host>:7701/health` → `200`, `openssl s_client -connect <host>:7701` → `Protocol: TLSv1.3` |
+| A1 (config stated — F4/N): measured in TWO named configurations, not a `<host>` placeholder: **(i) `require` + `--cert-file/--key-file` on `--addr`, no `--tls-addr`** and **(ii) the T1 configuration (`require --tls-addr 0.0.0.0:7743 --tls-transition`, 443→7743)**. `off` stays byte-behavioural to today. | `go test ./internal/server -run 'TestP33_01_.*' -count=1` → `ok`; (i) `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:17702/health` → `000`, `curl -s -k https://127.0.0.1:17702/health` → `200`, `openssl s_client -connect 127.0.0.1:17702 </dev/null 2>&1 \| grep -c 'Protocol: TLSv1.3'` → `1`; (ii) the T1 gate row above (`https 443 → 200`, `http 443 → 000`, `http 7701 → 200`) |
 | A1b | `grep -rn 'proxyproto\|PROXY protocol' --include=*.go internal cmd \| wc -l` stays `0` — this design adds no proxy layer | `0` |
 
 ---
@@ -105,23 +107,36 @@ serve.go:199 and main.go:104):
 | value | meaning | behaviour |
 |---|---|---|
 | `off` (default) | today | `serve.go:204` rule unchanged; `--cert-file`/`--key-file` both present ⇒ TLS on `--addr`, else plaintext on `--addr`. No new refusal. An existing deployment that changes nothing keeps working. |
-| `require` | TLS is mandatory | **refuse to start** (exit 1, before any listener binds) when ANY of: (a) no cert+key pair and no CA-issued leaf (§3) is resolvable; (b) exactly one of `--cert-file`/`--key-file` is given; (c) the leaf is unreadable, not a certificate, or `NotAfter` is in the past; (d) `--ca-dir` was not supplied explicitly (§3.3). Then: the plaintext listener is **not** opened — under `require` the ONLY listener is the TLS one. |
+| `require` | TLS is mandatory | certificate resolution runs in ONE order: **(1)** both `--cert-file` AND `--key-file` given → those files are used; **(2)** else `--ca-dir` given explicitly → the CA loads (or is minted when `ca.crt`/`ca.key` are absent) and the leaf is issued/renewed under `--tls-dir` (§3) → used; **(3)** else **refuse to start** (exit 1, before any listener binds). Refusal causes, exhaustively: (a) no pair AND `--ca-dir` not explicit (flag absent and `PROBE_CA_DIR` empty); (b) exactly one of `--cert-file`/`--key-file` given; (c) the resolved `--ca-dir` or `--tls-dir` path is a temporary path (`/tmp`, `/var/tmp`, `os.TempDir()` at any prefix); (d) CA init or issuance failed (unwritable dir, malformed/unreadable `ca.key`/`ca.crt`); (e) a leaf exists but is unreadable or not a certificate. A leaf whose `NotAfter` is in the past is NOT a refusal — it is re-issued from the CA (§3, A3c); only an issuance failure (d) refuses. **`require` + explicit `--ca-dir` + no leaf STARTS and issues** (A3a) — the refusal is the absent `--ca-dir`, never an empty one. Then: the plaintext listener is **not** opened — under `require` the ONLY listener is the TLS one. |
 
 Error text is the contract (one string per cause, naming the flag):
 
 ```
-Error: --tls-posture require: no certificate configured — pass --cert-file/--key-file, or seed the
-CA-issued leaf at <tls-dir>/server.crt; refusing to serve plaintext
+Error: --tls-posture require: no certificate — pass both --cert-file and --key-file, or pass --ca-dir
+on a persistent volume so the leaf can be issued from the CA; refusing to serve plaintext
 Error: --tls-posture require: --cert-file given without --key-file (a half pair is a boot error under
 require, not a plaintext server)
-Error: --tls-posture require: leaf <path> not valid after 2026-12-01T00:00:00Z — renew before serving
-Error: --tls-posture require: --ca-dir not set (default /tmp/probe-ca is container-layer and is lost on
-recreate) — pass --ca-dir on a persistent volume
+Error: --tls-posture require: --ca-dir /tmp/x is a temporary path — the CA there is container-layer and
+is lost on recreate; pass --ca-dir on a persistent volume
+Error: --tls-posture require: CA init failed in <dir>: <err> — refusing to serve plaintext
+Error: --tls-posture require: leaf <path> unreadable or not a certificate: <err>
 ```
 
-**Transition knob (one, and it is loud):** `--tls-transition` (bool, default false). Under `require`,
-`--tls-transition` with `--tls-addr <addr>` additionally opens the plaintext `--addr` listener for the
-rollout window (§6 T1). Each start logs
+A `/tmp/* --ca-dir` (or `/var/tmp/*`, or the OS temp dir) is ITSELF a refusal under `require` (cause c),
+not only an absent flag: the flag being present with a container-layer path is the seal-key failure with
+a flag in front of it.
+
+**Listener flags — `--tls-addr` and `--tls-transition`, every combination defined:**
+
+| posture | `--tls-addr` | `--tls-transition` | what listens |
+|---|---|---|---|
+| `require` | absent | absent | ONE TLS listener on `--addr` |
+| `require` | `X` | absent | ONE TLS listener on `X`; `--addr` is NOT opened (this is the T4 end state, as a boot-time configuration) |
+| `require` | `X` | true | TLS on `X` **and** plaintext on `--addr` (the T1 rollout window) |
+| `require` | absent | true | **boot error**: `--tls-transition requires --tls-addr` — there is no separate plaintext address to keep open |
+| `off` | any | any | **boot error**: `--tls-addr requires --tls-posture require` (off is today's surface, unchanged) |
+
+`--tls-addr` NEVER binds a plaintext listener. In transition mode each start logs
 `[tls] WARNING: transition mode — plaintext listener %s is OPEN alongside TLS %s; --tls-transition must
 be removed to close it`, and `/api/v1/settings` reports `tls.state = "transition"`. Without
 `--tls-transition` there is no plaintext listener under `require` at all.
@@ -129,25 +144,28 @@ be removed to close it`, and `/api/v1/settings` reports `tls.state = "transition
 **Reporting.** `tlsStateFor` (settings_api.go:60-69) gains the posture, so the settings payload
 (:92-100, :137-143) says the truth:
 
-| posture | cert | state string |
+| posture | cert source | state string |
 |---|---|---|
 | off | none | `ok_plain_http` (unchanged — an operator reading today's string has no behaviour change) |
 | off | pair | `tls_without_client_ca` / `ok_tls_mtls` (unchanged) |
-| require | pair, no transition | `require_tls` |
-| require | pair + `--tls-transition` | `transition` |
+| require | pair OR CA-issued leaf, no `--tls-transition` | `require_tls` |
+| require | either, + `--tls-transition` | `transition` |
 | require | none | impossible — process exited 1 at boot |
 
-**Default is `off`.** The live container runs without cert flags and would refuse to start under
-`require`; that refusal is the feature and it is an operator act (§6 T1), never a silent change.
+**Default is `off`.** The live container runs without cert flags (P33-03 measured the full argv: no
+`--cert-file`, `--ca-dir /data/runtime/ca` present) so it would refuse under `require` only for cause (a)
+— which is the feature: it is an operator act (§6 T1), never a silent change.
 
 **Acceptance**
 
 | id | what a coder unit must prove | command / expected |
 |---|---|---|
-| A2a | `ValidateTLSPosture` lives in `internal/server`; both entrypoints call it; unknown value is a boot error | `go test ./internal/server -run 'TestP33_02_TLSPosture' -count=1`; `probe serve --tls-posture yes` → exit 1 naming the flag; `probe-server --tls-posture yes` → same string |
-| A2b | under `require` with no cert the process exits 1 before binding (`ss -ltn` shows no new socket) and the message contains `refusing to serve plaintext` | run the binary with `--tls-posture require --addr 127.0.0.1:17701 --ca-dir /tmp/x --token t --e2e=false` → exit `1`, `ss -ltn \| grep -c 17701` → `0` |
-| A2c | under `require` + `--tls-transition` the settings payload reports `state == "transition"` and the startup log carries the word `WARNING: transition mode` | `curl -s /api/v1/settings \| jq -r .tls.state` → `transition`; `docker logs` → 1 matching line per start |
-| A2d | `off` preserves today: `--cert-file` without `--key-file` starts plaintext, exit 0 (documented non-regression, not a new refusal) | `go test ./internal/server -run 'TestP33_02_OffUnchanged' -count=1` |
+| A0 | every local-pipe row in this design is run as two commands or with `tee` where the harness eats exit codes — the `\|` cells below are shell pipes, expect the exit code of the LAST stage | standing note, no test |
+| A2a | `ValidateTLSPosture` lives in `internal/server`; both entrypoints call it; unknown value is a boot error | `go test ./internal/server -run 'TestP33_02_TLSPosture' -count=1` → `ok`; `probe serve --tls-posture yes` → exit `1`, stderr contains `--tls-posture`; `probe-server --tls-posture yes` → same string |
+| A2b | refusal cause (a): no pair, `--ca-dir` not explicit → exit 1 before any bind; refusal cause (c): `--ca-dir /tmp/x` → exit 1 with the temporary-path message | `(unset PROBE_CA_DIR; probe serve --tls-posture require --addr 127.0.0.1:17701 --token t --e2e=false); echo $?` → `1`, stderr contains `no certificate`; second run with `--ca-dir /tmp/x` → `1`, stderr contains `is a temporary path`; after each: `ss -ltn \| grep -c 17701` → `0` |
+| A2c | under `require` + `--tls-transition` + `--tls-addr` the settings payload reports `state == "transition"` and the startup log carries `WARNING: transition mode` | `curl -s -H "Authorization: Bearer $TOKEN" https://127.0.0.1:17702/api/v1/settings --cacert $CA \| jq -r .tls.state` → `transition`; `docker logs operator-op01-probe-1-v12013 2>&1 \| grep -c 'WARNING: transition mode'` → `1` per start |
+| A2d | `off` preserves today: `--cert-file` without `--key-file` starts plaintext, exit 0 (documented non-regression, not a new refusal) | `go test ./internal/server -run 'TestP33_02_OffUnchanged' -count=1` → `ok` |
+| A2e | the listener gate itself (F4): `require` + explicit `--ca-dir` + NO `--cert-file`/`--key-file` starts a TLS listener only | start `probe serve --tls-posture require --addr 127.0.0.1:17702 --ca-dir $RUN/ca --token t --e2e=false` in a scratch dir; `ss -ltn \| grep -c 17702` → `1`; `openssl s_client -connect 127.0.0.1:17702 </dev/null 2>&1 \| grep -c 'Protocol: TLSv1.3'` → `1`; `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:17702/health` → `000` |
 
 ---
 
@@ -168,22 +186,36 @@ self-signed listener cert, no operator-run openssl.
 
 | material | holder | path | lifetime | rotation |
 |---|---|---|---|---|
-| CA key (`ca.key`) + CA cert (`ca.crt`) | the server process only; never leaves the volume; never sent by itself | `<--ca-dir>/ca.key`, `<--ca-dir>/ca.crt` (existing, enrollment.go:256-257) | 10 years | manual, break-glass: move the dir aside, restart → new CA logged as a break-glass event, every agent's embedded CA becomes stale and those agents fail closed (§4.3) |
-| server leaf (`server.crt` + `server.key`) | the server process; issued by the CA on first start and on renewal | `<--tls-dir>/server.crt`, `<--tls-dir>/server.key`; `--tls-dir` defaults to `<--ca-dir>/tls` | 90 days, ECDSA P-256 (`curveForCA`, enrollment.go:361; used at :211) | at startup: leaf missing, unreadable, or `NotAfter - 30d < now`, or its issuer serial ≠ current CA serial → re-issue from the CA, atomic write, log `[tls] issued server leaf serial=%s notAfter=%s sans=%s` |
+| CA key (`ca.key`) + CA cert (`ca.crt`) | the server process only; never leaves the volume; never sent by itself | `<--ca-dir>/ca.key`, `<--ca-dir>/ca.crt` (existing, enrollment.go:256-257) | 10 years | manual, break-glass: move the dir aside, restart → new CA logged as a break-glass event, every agent's embedded CA becomes stale and those agents fail closed (D-4: TLS verify failure stops the dial) |
+| server leaf (`server.crt` + `server.key`) | the server process; issued by the CA on first start and on renewal — `require` + an explicit `--ca-dir` + no leaf therefore STARTS and issues (A3a); only an ISSUANCE failure refuses (§2 D-2 cause d) | `<--tls-dir>/server.crt`, `<--tls-dir>/server.key`; `--tls-dir` defaults to `<--ca-dir>/tls` | 90 days, ECDSA P-256 (`curveForCA`, enrollment.go:361; used at :211) | at startup: leaf missing, unreadable, or `NotAfter - 30d < now`, or its issuer serial ≠ current CA serial → re-issue from the CA, atomic write, log `[tls] issued server leaf serial=%s notAfter=%s sans=%s` |
 | agent leaf (mTLS) | **not used in this design** — the live server has no `--client-ca` (P33-01 §4) and the design does not add one | — | — | deferred; noted in §9 |
 
-**SANs.** The leaf must verify against the name the agents dial. New flag `--tls-host` (repeatable,
-comma-separated) supplies SANs; with none given, the SANs are the value of `--addr`'s host if it is not
-0.0.0.0 and, else, the server's own advertised host (`ensureServerIdentity`, server.go:956). An
-external agent dials the server by the address its config names — today 139.99.209.235 (P33-01 §1 D3) —
-so the operator sets `--tls-host 139.99.209.235` (or a DNS name once one exists). **A SAN mismatch is a
-refusal, not a warning**: the agent gets `x509.HostnameError` and stops (§4.3).
+**SANs — type rule (F5).** The leaf must verify against the name the agents dial, and Go verifies an IP
+literal against `x509.Certificate.IPAddresses` ONLY and a hostname against `DNSNames` ONLY (there is no
+precedent to copy: `SignAgentCert`, enrollment.go:219-231, sets neither field). So, for every value in
+`--tls-host` (repeatable, comma-separated):
+
+| value | goes to | example |
+|---|---|---|
+| parses as an IP (`net.ParseIP(v) != nil`) | `x509.Certificate.IPAddresses` | `139.99.209.235` → `IP Address:139.99.209.235` |
+| anything else | `x509.Certificate.DNSNames` | `probe.example.net` → `DNS:probe.example.net` |
+
+A value that is neither (a hostname with a port, a malformed literal) is a BOOT ERROR naming the value —
+never silently dropped and never put in both fields. With no `--tls-host` given, the SANs are `--addr`'s
+host when it is not 0.0.0.0, else the server's advertised host (`ensureServerIdentity`, server.go:956),
+classified by the same rule. An external agent dials the server by the address its config names — today
+139.99.209.235 (P33-01 §1 D3) — so the operator sets `--tls-host 139.99.209.235` and the leaf carries
+`IP Address:139.99.209.235`. **A SAN mismatch is a refusal, not a warning**: the agent gets
+`x509.HostnameError` and stops (§4, "What a mismatch does").
 
 **The container-layer rule is enforced, not documented (D-3b).** Under `--tls-posture require` the
 process refuses to start when `--ca-dir` was not given explicitly (`--ca-dir` flag absent and
-`PROBE_CA_DIR` empty) — because the default is `/tmp/probe-ca` (serve.go:123) and a CA that dies with
-the container mints a new CA on the next start, silently invalidating every agent's embedded copy. The
-same check applies to `--tls-dir` when it is given. Under `off` the default is untouched.
+`PROBE_CA_DIR` empty), AND ALSO when the resolved `--ca-dir` or `--tls-dir` is a temporary path (`/tmp`,
+`/var/tmp`, `os.TempDir()` prefix) — a flag pointing at `/tmp/x` is the same container-layer CA with a
+flag in front of it, and is refusal cause (c) of §2. The reason is unchanged: the default is
+`/tmp/probe-ca` (serve.go:123) and a CA that dies with the container mints a new CA on the next start,
+silently invalidating every agent's embedded copy. Under `off` the default is untouched. (The live
+CT100 Cmd passes `--ca-dir /data/runtime/ca` — measured by P33-03 — so this refusal does not fire at T1.)
 
 **CA presence marker for the operator:** on every start the server logs one line with the CA's SHA-256
 fingerprint of the **public** certificate only (`[ca] ca.crt sha256=<hex> serial=<n> notAfter=<t>`),
@@ -193,10 +225,10 @@ never the key. This is the value an operator compares with a built agent's embed
 
 | id | what a coder unit must prove | command / expected |
 |---|---|---|
-| A3a | first start with an empty `--ca-dir` creates CA + leaf; the leaf verifies against the CA (`openssl verify -CAfile ca.crt server.crt` → `server.crt: OK`) and carries every `--tls-host` SAN | `go test ./internal/server -run 'TestP33_03_IssueLeaf' -count=1`; run in a scratch dir; `openssl x509 -in server.crt -noout -ext subjectAltName \| grep 139.99.209.235` |
-| A3b | `--tls-posture require` with `--ca-dir` unset exits 1 with the container-layer message; with `--ca-dir /data/runtime/ca` it starts | exit `1` on the first, log line `[ca] ca.crt sha256=` on the second |
-| A3c | renewal: a leaf whose `NotAfter` is 10 days away is re-issued at startup (new serial, new notAfter ≥ 90d) and the old file is replaced atomically; a leaf valid >30d is not touched (mtime unchanged) | `go test ./internal/server -run 'TestP33_03_LeafRenewal' -count=1` — 2 cases, mtime comparison |
-| A3d | CA files live under the volume in the live stack: `ls -l /data/runtime/ca/ca.key` inside CT100 shows mode `0600` and the file survives `docker compose up -d --force-recreate` | probe command in the deploy unit; expected: `-rw-------` and unchanged CA fingerprint before/after |
+| A3a | first start with an empty but EXPLICIT `--ca-dir` creates CA + leaf; the leaf verifies against the CA; an IP `--tls-host` lands in `IPAddresses` (NOT `DNSNames`) and a hostname in `DNSNames`; Go's own `VerifyHostname` accepts the IP | `go test ./internal/server -run 'TestP33_03_IssueLeaf' -count=1` → `ok` (sub-case: `cert.VerifyHostname("139.99.209.235") == nil`, and `grep -c 'DNS:139.99.209.235'` on the dump → `0`); `openssl x509 -in $RUN/ca/tls/server.crt -noout -ext subjectAltName \| grep -c 'IP Address:139.99.209.235'` → `1` |
+| A3b | `--tls-posture require` with `--ca-dir` unset exits 1 with the `no certificate` message; with `--ca-dir $RUN/ca` it starts and logs the CA fingerprint | `(unset PROBE_CA_DIR; probe serve --tls-posture require --addr 127.0.0.1:17702 --token t --e2e=false); echo $?` → `1`; same with `--ca-dir $RUN/ca` → startup log line matching `^\[ca\] ca.crt sha256=[0-9a-f]{64} serial=` (count `1`) |
+| A3c | renewal: a leaf whose `NotAfter` is 10 days away is re-issued at startup (new serial, notAfter ≥ 90d) and replaced atomically; a leaf valid >30d is not touched | `go test ./internal/server -run 'TestP33_03_LeafRenewal' -count=1` → `ok` (2 sub-cases: `leaf renewed` / `leaf untouched`, mtime equal) |
+| A3d | CA files live under the volume in the live stack and survive a recreate | `pct exec 100 -- stat -c '%a %n' /data/runtime/ca/ca.key /data/runtime/ca/ca.crt` → `600 /data/runtime/ca/ca.key` and `644 /data/runtime/ca/ca.crt`; `pct exec 100 -- sha256sum /data/runtime/ca/ca.crt` before and after `docker compose up -d --force-recreate` → identical hex on both lines |
 
 ---
 
@@ -213,10 +245,16 @@ except the env opt-out, which is exactly the failure mode P19-01 removed for fil
 **Decision (D-4): the CA travels inside the config, as PEM bytes, in a second field `ca_pem`; `cert`
 stays as the path form for hand-run clients.**
 
-| field | form | who sets it | resolution |
+| field | form | who sets it | resolution (ONE order, `ca_pem` first) |
 |---|---|---|---|
-| `cert` | file path (existing) | operator with a config file | wins when set (unchanged behaviour) |
-| `ca_pem` | PEM text of the CA certificate (`-----BEGIN CERTIFICATE-----…`), **never a key** | builder: `generateConfigB64` (builder.go:380-407) sets `configMap["ca_pem"]` from the server CA's `CACertPEM()` (enrollment.go:193-198) at build time; `configMap["server"]` is set to `wss://<tls-host>:<tls-port>/ws` in the same map | used when `cert` is empty |
+| `ca_pem` | PEM text of the CA certificate (`-----BEGIN CERTIFICATE-----…`), **never a key** | builder: `generateConfigB64` (builder.go:380-407) sets `configMap["ca_pem"]` from the server CA's `CACertPEM()` (enrollment.go:193-198) at build time; `configMap["server"]` is set to `wss://<tls-host>:<tls-port>/ws` in the same map | **1st** — used whenever present, even if `cert` is also set |
+| `cert` | file path (existing) | operator with a config file | **2nd** — used when `ca_pem` is empty (unchanged path-form behaviour) |
+
+**Precedence, stated once:** `ca_pem` → `cert` → the P19-01 rule (hard failure, or the logged
+`PROBE_TLS_SKIP_VERIFY=true` opt-out, websocket.go:71-75). A config carrying BOTH fields resolves
+`ca_pem` and never reads the `cert` path. The builder path obeys the same order by construction: it
+emits `ca_pem` and NEVER emits `cert` (a build record's own cert path, if one were added later, is not
+forwarded into `configB64`).
 
 New config field on BOTH schemas — `probe-client/main.go:147` area (`ConfigFile`) and
 `cmd/probe/connect.go:40` area — because they are one operator contract (the comment at
@@ -227,9 +265,10 @@ probe-client/main.go:159-162 says exactly this about the `agent_sec` fields):
 Verify path: add `protocol.TLSConfigForPEM(caPEM []byte) (*tls.Config, error)` beside `TLSConfigFor`
 (websocket.go:55-77) — same body, `certPool.AppendCertsFromPEM(caPEM)` instead of `os.ReadFile`, same
 `MinVersion: tls.VersionTLS13`, **no** skip-verify arm at all. `Dial` (websocket.go:86) gains the
-resolution: `ca_pem` → PEM pool; else `cert` path → existing `TLSConfigFor`; else existing P19-01
-behaviour (hard fail, or the logged `PROBE_TLS_SKIP_VERIFY=true` opt-out at :71-75). No temp file is
-written for the PEM — a file under `/tmp` would be the container-layer mistake in a new place.
+resolution in the same ONE order as the table above: `ca_pem` → `TLSConfigForPEM`; else `cert` path →
+existing `TLSConfigFor`; else existing P19-01 behaviour (hard fail, or the logged
+`PROBE_TLS_SKIP_VERIFY=true` opt-out at :71-75). No temp file is written for the PEM — a file under
+`/tmp` would be the container-layer mistake in a new place.
 
 **Builder refuses to build an unverifiable agent (D-4b).** `generateConfigB64` must emit `ca_pem`
 whenever the build's server URL scheme is `wss`; if the CA is not available (`caManager` nil or empty
@@ -257,7 +296,7 @@ outlives its decommission; if a rollover window is wanted it is a follow-on with
 |---|---|---|
 | A4a | a client config with `ca_pem` and no `cert` completes a wss handshake against the server's leaf and reports `RootCAs` loaded; with `ca_pem` of a DIFFERENT CA it fails with an `x509` error in the dial path, no retry loop reset, exit non-zero under a single-attempt test | `go test ./internal/agent -run 'TestP33_04_CAEmbed' -count=1` (2 sub-cases: match → connected, mismatch → dial error containing `x509`) |
 | A4b | `generateConfigB64` for a `wss://` server URL emits `ca_pem` that `x509.CertPool.AppendCertsFromPEM` accepts, and fails the build when no CA is loaded | `go test ./internal/server -run 'TestP33_04_BuildEmbedsCA' -count=1`; decode `configB64` in a test and assert `ca_pem` parses |
-| A4c | no key material in the emitted config: the decoded `configB64` contains no `PRIVATE KEY` and no `ca.key` bytes | assert on the decoded JSON in the same test |
+| A4c | no key material in the emitted config: the decoded `configB64` contains no `PRIVATE KEY` and no `ca.key` bytes; and a config with BOTH `ca_pem` and `cert` resolves `ca_pem` | `go test ./internal/server -run 'TestP33_04_BuildEmbedsCA' -count=1` → `ok` (sub-case asserts `strings.Contains(decoded, "PRIVATE KEY") == false`); precedence sub-case: `go test ./internal/agent -run 'TestP33_04_CA_PEMWinsOverCert' -count=1` → `ok` (a nonexistent `cert` path + valid `ca_pem` connects) |
 | A4d | a single-attempt dial of a leaf signed by another CA lands on the POLICY class, not transport: candidate-1 dial counter == 0 in the P32 failover test harness | `go test ./internal/agent -run 'TestP32_02_CA_MismatchDoesNotFailover' -count=1` (cross-links P32-02 §2.2 row 253) |
 
 ---
@@ -293,16 +332,25 @@ still admitted by `10.10.10.0/24`. The design therefore also requires the **host
 -A POSTROUTING -d 10.10.10.100/32 -p tcp --dport 7701 -j MASQUERADE
 ```
 
-on falke-ovh, so DNAT preserves the client address to the container. The return path is already intact:
+on falke-ovh, at **T4** and only T4 (§6 — the step is named once, in T4's change column, and nowhere
+else), so DNAT preserves the client address to the container. The return path is already intact:
 the container's own egress is NATed by the *other* rule `-A POSTROUTING -s 10.10.10.0/24 -o vmbr0 -j
 MASQUERADE` (P33-01 §1), and replies to a DNAT'd connection are reverse-translated by conntrack before
 POSTROUTING (this is the standard DNAT-without-SNAT arrangement; the measured check is A5b below,
 because the host routing was NOT measured in P33-01 — §9).
 
-Then, and only then, the allowlist means what it says. **And the vacuous entry goes**: drop
-`10.10.10.0/24` from `--allowed-cidr` (10.10.10.1 is the host — admitting the host's own SNAT address is
-what admitted the world), leaving `100.64.0.0/10` (tailnet operators) and `172.16.0.0/12` (Docker-bridge
-local tooling), plus the localhost ranges the code appends itself (server.go:707-712).
+Then, and only then, the allowlist means what it says. **And BOTH vacuous entries go** (F3): the target
+allowlist is `100.64.0.0/10` (tailnet operators) plus the localhost ranges the code appends itself
+(server.go:707-712), and nothing else. Dropped, with the reason for each:
+
+| entry dropped | why |
+|---|---|
+| `10.10.10.0/24` | 10.10.10.1 is the host — admitting the host's own SNAT address is what admitted the world (P33-01 §5) |
+| `172.16.0.0/12` | the code's own comment forbids it: server.go:705-706 `Do NOT allow 172.16.0.0/12 because Docker NAT makes external requests appear from that range, bypassing the filter` — and CT100 publishes through docker-proxy on 0.0.0.0:7701 (P33-01R §1), so if the post-MASQUERADE source turns out to be a 172.x bridge address, keeping this entry would re-open the guard to the whole internet. Retention is NOT made conditional on A5b: the entry is dropped unconditionally, and A5b's 172.x outcome is a FAILURE of A5b (the source was not restored), not a licence to keep the range. |
+
+A5b therefore has exactly two outcomes: `RemoteAddr == the real client` (pass, guard is meaningful) or
+`RemoteAddr == 10.10.10.1` / `172.x` (fail — the guard stays vacuous, and the public API closes by DNAT
+instead): §9.2.
 
 **Scope statement (so nobody believes the guard protects /ws):** `/ws` and `/ws/` bypass the filter
 (server.go:761-763) by design — agents connect from the internet. The guard's scope is the HTTP
@@ -316,8 +364,8 @@ is out of scope here.
 | id | what a coder unit must prove | command / expected |
 |---|---|---|
 | A5a | with `--trusted-proxy-cidr` empty, a request from 127.0.0.1 with `X-Forwarded-For: 8.8.8.8` is NOT rejected and NOT granted on the header's account: it is evaluated as 127.0.0.1 (localhost, allowed), and the log carries `ignoring X-Forwarded-For`; from a peer outside the allowlist with `X-Forwarded-For: 10.10.10.5` it is 403 | `go test ./internal/server -run 'TestP33_05_XFFIgnored' -count=1` (2 sub-cases) |
-| A5b | on falke-ovh after the MASQUERADE rule is removed: a request from 128.140.61.103 to :7701 appears in the container as `r.RemoteAddr` = 128.140.61.103 (not 10.10.10.1), the response returns 200, and `conntrack -L` shows the reply tuple going back to 128.140.61.103 | host probe: `pct exec 100 -- docker logs operator-op01-probe-1-v12013 \| tail` shows the client IP; `curl -s -m 6 http://139.99.209.235:7701/health` → `200`; `conntrack -L \| grep dport=7701` shows `dst=128.140.61.103` on the reply |
-| A5c | with `10.10.10.0/24` removed from `--allowed-cidr`, a request from the host itself (10.10.10.1) to the API is 403 while a tailnet client (100.64.x) is not | two `curl`s from the two vantages; expected `403` and `200` |
+| A5b | at T4, after the dport-7701 MASQUERADE rule is deleted: a request from 128.140.61.103 to the TLS doorway (443→7743) appears in the container as `r.RemoteAddr` = 128.140.61.103 (NOT 10.10.10.1, NOT 172.x), the response returns 200, and the reply tuple returns to 128.140.61.103 | from the Hetzner vantage: `curl -s -m 6 -o /dev/null -w '%{http_code}' https://139.99.209.235/api/v1/health --cacert /tmp/ca.crt` → `200`; `pct exec 100 -- docker logs --since 60s operator-op01-probe-1-v12013 2>&1 \| grep -c '128.140.61.103'` → `≥1`; `conntrack -L 2>/dev/null \| grep -c 'dst=128.140.61.103'` (on falke-ovh) → `≥1` |
+| A5c | with `10.10.10.0/24` and `172.16.0.0/12` removed from `--allowed-cidr`, the API is 403 from the host and from a public source, 200 from the tailnet | `ssh root@10.10.10.1 'curl -s -o /dev/null -w "%{http_code}" http://10.10.10.100:7743/api/v1/health -H "Authorization: Bearer $TOKEN"'` → `403`; from Hetzner: `curl -s -o /dev/null -w '%{http_code}' https://139.99.209.235/api/v1/health --cacert /tmp/ca.crt` → `403`; from the tailnet operator: same URL over the tailnet address → `200` |
 | A5d | `--trusted-proxy-cidr 10.10.10.1` restores header trust ONLY for a peer in that range and logs no `ignoring` line | `go test ./internal/server -run 'TestP33_05_TrustedProxy' -count=1` |
 
 ---
@@ -328,14 +376,21 @@ The cut is staged because the fleet is live on `ws://` today (P33-01 §2) and on
 TLS and plaintext at once (server.go:809 vs :895). Each step is reversible in one command; each step
 has a gate that must be measured before the next.
 
-| step | change (what) | gate to pass before the next step |
-|---|---|---|
-| **T0 — measure** | no change | `docker inspect --format '{{json .Config.Cmd}}'` on CT100 shows the FULL argv, incl. whether `--ca-dir` is passed (§9); `ls -l /data/runtime/ca` shows whether a CA exists today; registry shows how many agents are live and which ones are embedded builds (`configB64 != ""`) |
-| **T1 — TLS up beside plaintext** | compose Cmd: `--tls-posture require --ca-dir /data/runtime/ca --tls-dir /data/runtime/tls --tls-host 139.99.209.235 --tls-addr 0.0.0.0:7743 --tls-transition`; publish `7743:7743` (compose:59-60 beside 7701); host: `iptables -t nat -A PREROUTING -i vmbr0 -p tcp --dport 443 -j DNAT --to-destination 10.10.10.100:7743` (replacing the 443→7701 rule) | A1 probe green on `https://139.99.209.235:443/health` from Hetzner; `ws://…:7701` still answers; `curl http://139.99.209.235:443/health` → `000` (443 is no longer plaintext) |
-| **T2 — new agents carry wss + CA** | any agent built or re-enrolled after T1 gets `server: wss://139.99.209.235:443/ws` and `ca_pem` (§4); no server change | `[tls]` handshakes logged for the rebuilt agents; their `configB64` decodes with `ca_pem` present |
-| **T3 — close 80 and 7703** | host: delete the DNAT rules `-i vmbr0 --dport 80 → 10.10.10.100:7701` and `-i vmbr0 --dport 7703 → 10.10.10.100:7703` (P33-01 §1 rules 3 and 2); 80 and 7703 become closed ports | from Hetzner: `curl -m 6 http://139.99.209.235:80/health` → connection refused/`000`; `:7703` refused (it already is — the rule was dangling) |
-| **T4 — close the plaintext listener** | remove `--tls-transition`; the plaintext `--addr` listener stops existing; host: delete the two remaining 7701 DNAT rules (vmbr0:7701 and vmbr1:7701) and the `-d 10.10.10.100 --dport 7701 MASQUERADE` rule (§5.2, already removed at T1 or here if the source-IP probe is deferred); compose: drop the `7701:7701` publish (compose:59-60), move the healthcheck (compose:114) to `https://localhost:7743/api/v1/health` with `--cacert /data/runtime/ca/ca.crt`; end state: **one doorway — 443 → 10.10.10.100:7743, TLS only** — or move TLS back to 7701 and drop 443 as well, which is the same state with the port renamed | from Hetzner: `curl http://139.99.209.235:7701/health` → `000`; `curl https://139.99.209.235:443/api/v1/health` → `200`; `ss -ltn` in CT100 shows no plaintext 7701 listener; `curl -s /api/v1/settings \| jq -r .tls.state` → `require_tls` |
-| **T5 — prove the void is closed** | no change; re-run the P33-01 §4 XFF matrix against the TLS doorway | `X-Forwarded-For: 10.10.10.5` from Hetzner → `403` (was `200`); `X-Forwarded-For: 8.8.8.8` → `403`; no header → `403` on the API from a public source IP (was `200`) |
+| step | change (what) | owner | gate to pass before the next step |
+|---|---|---|---|
+| **T0 — measure** | no change | operator (read-only probe) | MEASURED by P33-03: the CT100 argv passes `--ca-dir /data/runtime/ca` and no `--cert-file`/`--key-file`; `ls -l /data/runtime/ca` (CA files present?); `pct exec 100 -- docker ps --format '{{.Names}}'` → `operator-op01-probe-1-v12013`; registry live-agent count and which are embedded builds (`configB64 != ""`) |
+| **T1 — open the TLS doorway beside plaintext** | compose Cmd adds `--tls-posture require --tls-dir /data/runtime/tls --tls-host 139.99.209.235 --tls-addr 0.0.0.0:7743 --tls-transition` (keeps the existing `--ca-dir /data/runtime/ca` and `--addr 0.0.0.0:7701`); publish `7743:7743` (compose:59-60 beside 7701); host: replace the 443→7701 DNAT with `iptables -t nat -A PREROUTING -i vmbr0 -p tcp --dport 443 -j DNAT --to-destination 10.10.10.100:7743` | coder (flags, leaf issuance, A2e) then operator (compose + one host rule) | A1-in-T1-config (below): `curl -s -o /dev/null -w '%{http_code}' https://139.99.209.235/api/v1/health --cacert /tmp/ca.crt` → `200`; `curl -s -o /dev/null -w '%{http_code}' http://139.99.209.235:7701/health` → `200` (plaintext still up, transition running); `curl -s -o /dev/null -w '%{http_code}' http://139.99.209.235:443/health` → `000` |
+| **T2 — agents move to wss + ca_pem** | rebuild/re-enroll the fleet: built agents get `server: wss://139.99.209.235:443/ws` and `ca_pem` (§4); no server change | operator | from the server log: `pct exec 100 -- docker logs --since 24h operator-op01-probe-1-v12013 2>&1 \| grep -c 'TLS'` ≥ live agent count; one agent's `configB64` decoded in a throwaway Go test yields `ca_pem` with `BEGIN CERTIFICATE` (`grep -c` → 1) |
+| **T3 — close 80 and 7703** | host: delete the DNAT rules `-i vmbr0 --dport 80 → 10.10.10.100:7701` and `-i vmbr0 --dport 7703 → 10.10.10.100:7703` (P33-01 §1 rules 3 and 2) | operator (falke-ovh iptables) | from Hetzner: `curl -s -m 6 -o /dev/null -w '%{http_code}' http://139.99.209.235:80/health` → `000`; same on `:7703` → `000` |
+| **T4 — close the plaintext doorway AND the SNAT that voided the guard** | compose Cmd: remove `--tls-transition` (and `--tls-addr` may stay: TLS on 7743, `--addr` no longer opened); drop the `7701:7701` publish (compose:59-60); healthcheck (compose:114) → `curl -sf --cacert /data/runtime/ca/ca.crt https://localhost:7743/api/v1/health`; host: delete the two 7701 DNAT rules (vmbr0:7701, vmbr1:7701) and delete `-A POSTROUTING -d 10.10.10.100/32 -p tcp --dport 7701 -j MASQUERADE` (the §5.2 rule — this is the ONE step that deletes it) | operator (host + compose) · coder (healthcheck line) | `curl -s -o /dev/null -w '%{http_code}' http://139.99.209.235:7701/health` → `000`; `pct exec 100 -- ss -ltnp \| grep -c ':7701'` → `0` and `grep -c ':7743'` → `1`; A5b passes (RemoteAddr is the real client, NOT 10.10.10.1 / 172.x); `curl -s -H "Authorization: Bearer $TOKEN" https://139.99.209.235/api/v1/settings --cacert /tmp/ca.crt \| jq -r .tls.state` → `require_tls`; `docker inspect --format '{{.State.Health.Status}}' operator-op01-probe-1-v12013` → `healthy` |
+| **T5 — end-state proof (no change)** | no change; run the P33-01 §4 XFF matrix against the TLS doorway and prove no plaintext path remains | operator (probe) | A5c matrix (host `403`, public `403`, tailnet `200`); `X-Forwarded-For: 10.10.10.5` from Hetzner → `403`; `X-Forwarded-For: 8.8.8.8` → `403`; no header from a public IP → `403`; `pct exec 100 -- docker logs --since 24h operator-op01-probe-1-v12013 2>&1 \| grep -c '\[ws\] plaintext upgrade'` → `0`; `curl http://139.99.209.235/health` → `000` |
+
+**Who closes 80/443, and what proves it.** 80 and 443 are closed by the **host firewall owner (operator,
+falke-ovh iptables)** — not by the probe image. 443 is rewritten to the TLS port at **T1** (it never
+closes; it stops being plaintext), 80 is deleted at **T3**, and both proofs are Hetzner-vantage curls
+whose `%{http_code}` is `000` (T1 gate for 443-plaintext, T3 gate for 80). 7703 (dangling) closes in the
+same T3 change. 7701 (plaintext) and the dport-7701 MASQUERADE rule close at **T4**, one step, and the
+proof is the T4 gate above.
 
 Ordering rule that makes T3 safe: 80 and 7703 close only after T1 proved 443 is TLS (a plaintext 80 is a
 bypass of a TLS-only 443 — an attacker takes the ws:// path he can still reach). T4 removes the
@@ -347,10 +402,10 @@ upgrades in the server log over 24h is the criterion; the design adds one counte
 
 | id | what a coder unit must prove | command / expected |
 |---|---|---|
-| A6a | the server logs `[ws] plaintext upgrade from <ip>` for every non-TLS `/ws` upgrade and does NOT log it for TLS ones | `go test ./internal/server -run 'TestP33_06_PlaintextUpgradeLine' -count=1`; live: `docker logs … \| grep -c '\[ws\] plaintext upgrade'` → 0 at T4 |
+| A6a | the server logs `[ws] plaintext upgrade from <ip>` for every non-TLS `/ws` upgrade and NOT for TLS ones; after T4 the count is 0 | `go test ./internal/server -run 'TestP33_06_PlaintextUpgradeLine' -count=1` → `ok`; live at T4/T5: `pct exec 100 -- docker logs --since 24h operator-op01-probe-1-v12013 2>&1 \| grep -c '\[ws\] plaintext upgrade'` → `0` |
 | A6b | the healthcheck in compose works over TLS with the CA (`--cacert`), exit 0 | `pct exec 100 -- docker inspect --format '{{.State.Health.Status}}' operator-op01-probe-1-v12013` → `healthy` after T4 |
-| A6c | end state: no plaintext listener and one TLS doorway | `pct exec 100 -- ss -ltnp \| grep -c ':7701'` → `0` (or only 7743); Hetzner `curl` matrix of T5 gives the expected status per row |
-| A6d | the transition knob cannot be left on silently: with `--tls-transition` and `--tls-posture off` the process exits 1 (the flag is only meaningful under require), and with require it always logs the WARNING line | `probe serve --tls-posture off --tls-transition …` → exit `1`, message names `--tls-transition requires --tls-posture require` |
+| A6c | end state: no plaintext listener, one TLS listener, and the closed doorways answer nothing | `pct exec 100 -- ss -ltnp \| grep -c ':7701'` → `0`; `pct exec 100 -- ss -ltnp \| grep -c ':7743'` → `1`; Hetzner: `curl -s -o /dev/null -w '%{http_code}' http://139.99.209.235/health` → `000`, `curl -s -o /dev/null -w '%{http_code}' http://139.99.209.235:80/health` → `000` |
+| A6d | the flags cannot be left on silently: `--tls-transition` + `--tls-posture off` → exit 1; `--tls-addr` + `--tls-posture off` → exit 1; `--tls-transition` with no `--tls-addr` under require → exit 1 | three runs of `probe serve …`; each `echo $?` → `1`; stderr contains `--tls-addr requires --tls-posture require` (both off-cases) and `--tls-transition requires --tls-addr` (third) |
 
 ---
 
@@ -359,14 +414,14 @@ upgrades in the server log over 24h is the criterion; the design adds one counte
 | id | decision | why | cost accepted |
 |---|---|---|---|
 | D-1 | TLS terminates in the probe server (`StartTLS`, server.go:895), no reverse proxy | one listener, one mux (server.go:781), one middleware chain (:947-953); client already speaks wss (websocket.go:99); a proxy covers 2 of 7 doorways and adds a second TLS surface | no ACME/public CA; operators must carry the server CA (D-4). A public CA later changes only the RootCAs source |
-| D-2 | `--tls-posture off\|require`, validated in `internal/server`, default `off` | today's "two optional flags" cannot express "must be TLS": half a pair is silent plaintext (serve.go:204) and the state says `ok_plain_http` (settings_api.go:63) | one new flag on both entrypoints; `off` keeps every existing deployment byte-identical |
+| D-2 | `--tls-posture off\|require`, validated in `internal/server`, default `off`; refusal set = §2 causes (a)-(e); `require` + explicit `--ca-dir` + no leaf STARTS and issues | today's "two optional flags" cannot express "must be TLS": half a pair is silent plaintext (serve.go:204) and the state says `ok_plain_http` (settings_api.go:63) | one new flag on both entrypoints; `off` keeps every existing deployment byte-behavioural (N4) |
 | D-3 | server leaf issued by the existing CA (`CAManager`), 90d, ECDSA P-256, SANs from `--tls-host`; CA 10y; both under the volume | reuses the CA that already exists (enrollment.go:185-273) and the volume that already exists (compose:102-103); no operator openssl step | CA rotation invalidates every embedded CA copy (D-4) |
-| D-3b | under `require`, an unset `--ca-dir` is a boot refusal | the default is `/tmp/probe-ca` (serve.go:123) — the seal-key lesson (servers.go:572): a key under `/tmp` is container-layer and dies on recreate, silently re-minting a CA | one explicit flag on every deployment that wants TLS |
+| D-3b | under `require`, an unset `--ca-dir` OR a `--ca-dir`/`--tls-dir` resolving under `/tmp`, `/var/tmp` or `os.TempDir()` is a boot refusal | the default is `/tmp/probe-ca` (serve.go:123) — the seal-key lesson (servers.go:572): a key under `/tmp` is container-layer and dies on recreate, silently re-minting a CA | one explicit flag on every deployment that wants TLS |
 | D-4 | CA travels as `ca_pem` (PEM bytes) in the agent config; `cert` (path) stays; new `protocol.TLSConfigForPEM`; builder must emit `ca_pem` for `wss://` or fail the build | an embedded single-EXE agent (probe-client/main.go:134) has no file to point at; the builder today emits no TLS field at all (builder.go:380-407) | one new config field on both schemas; CA rotation ⇒ rebuild |
 | D-4b | no TOFU, no skip-verify in the PEM path; a CA/SAN/expiry failure is a POLICY class verdict (no failover hop) | P19-01 removed silent skip-verify (websocket.go:76); P32-02 §2.2 already classifies TLS verification failure as policy | an embedded agent with a stale CA stops instead of hopping — intentional |
 | D-5 | `clientIP` ignores `X-Forwarded-For` unless the peer is in `--trusted-proxy-cidr` (default empty) | the header is caller-set (P33-01 §4); measured 403/200 flip on one header value | a real proxy deployment must set the flag — none exists today |
-| D-6 | delete the dport-7701 MASQUERADE rule on the host and drop `10.10.10.0/24` from `--allowed-cidr` | with SNAT in place every external request is 10.10.10.1 ∈ the list (P33-01 §5) — the guard is vacuous until the source is real | a host change and one routing risk (A5b measures it; §9 lists it as unmeasured) |
-| D-7 | staged cutover T0→T5 with `--tls-transition` as the only plaintext allowance, and a `[ws] plaintext upgrade` log line as the T4 gate | one listener cannot be TLS and plaintext (server.go:809/:895); the gate must be a count, not a judgement | one boolean flag and one log line |
+| D-6 | delete the dport-7701 MASQUERADE rule on the host (at T4, §6) and drop BOTH vacuous entries `10.10.10.0/24` and `172.16.0.0/12` from `--allowed-cidr`; target allowlist = `100.64.0.0/10` + localhost | with SNAT in place every external request is 10.10.10.1 ∈ the list (P33-01 §5); and server.go:705-706 forbids 172.16.0.0/12 by name because Docker NAT makes external requests appear from it — CT100 publishes through docker-proxy (P33-01R §1) | a host change and one routing risk (A5b measures it at T4; §9.2 keeps the fallback) |
+| D-7 | staged cutover T0→T5, one change per step, owner per step; `--tls-transition` is the only plaintext allowance; a `[ws] plaintext upgrade` log line is the T4 gate | one listener cannot be TLS and plaintext (server.go:809/:895); the gate must be a count, not a judgement | one boolean flag and one log line |
 
 ---
 
@@ -374,31 +429,38 @@ upgrades in the server log over 24h is the criterion; the design adds one counte
 
 | site | change |
 |---|---|
-| `internal/server/server.go:661-672` (beside `ValidateTokenTTL`) | NEW `ValidateTLSPosture(posture string, certFile, keyFile string, caDirSet bool) error` — the one rule both entrypoints call |
-| `cmd/probe/serve.go:27-29, :35, :119-123, :199-215` | add `--tls-posture`, `--tls-addr`, `--tls-dir`, `--tls-host`, `--tls-transition`, `--trusted-proxy-cidr`; call the validator before any listener; refuse the `/tmp` ca-dir default under require |
-| `cmd/probe-server/main.go:32-34, :40, :104, :135-139, :217-228` | same flags and same validator (parity with `serve.go`) |
-| `internal/server/server.go:522-538, :895-979` | `NewServerWithTLS*` already carries cert/key/clientCA; add leaf resolution (`--tls-dir`, issue/renew via CA) and the second listener for `--tls-addr` + transition |
+| `internal/server/server.go:661-672` (beside `ValidateTokenTTL`) | NEW `ValidateTLSPosture(posture string, certFile, keyFile string, caDir, tlsDir string, caDirExplicit, transition, tlsAddrSet bool) error` — the one rule both entrypoints call; the temporary-path check lives here too |
+| **`cmd/probe/serve.go:204`** (the listener gate — F4) | `useTLS := *certFile != "" && *keyFile != ""` → **`useTLS := posture == "require" \|\| (*certFile != "" && *keyFile != "")`**, and the resolved pair fed into the TLS constructor: when `useTLS` is true the call at `:215` (`NewServerWithTLSRateLimit`) receives the resolved leaf paths (`--cert-file/--key-file`, or the CA-issued `server.crt/server.key` from `--tls-dir`), never the empty flag pair. The `:217` (`NewServerWithRateLimit`) branch is reachable only when `posture == "off"` and the pair is empty. Without this line a `require` server with a CA leaf still starts plaintext — this is the gate, the validator is only the refusal |
+| **`cmd/probe-server/main.go:217`** (the same gate on the other entrypoint) | same expression, same constructor at `:228`; the `:230` plaintext branch only under `off` |
+| `cmd/probe/serve.go:27-29, :35, :41, :119-123, :199-215` | add `--tls-posture`, `--tls-addr`, `--tls-dir`, `--tls-host`, `--tls-transition`, `--trusted-proxy-cidr`; call the validator before any listener; refuse the `/tmp` ca-dir path under require |
+| `cmd/probe-server/main.go:32-34, :40, :104, :135-139` | same flags and same validator (parity with `serve.go`) |
+| `internal/server/server.go:522-538, :895-979` | `NewServerWithTLS*` already carries cert/key/clientCA; add leaf resolution (`--tls-dir`, issue/renew via CA) and the two-listener case (`--tls-addr` + `--tls-transition`: TLS on `--tls-addr`, plaintext on `--addr`, both `http.Server` instances from one `registerRoutes`) |
 | `internal/server/enrollment.go:185-273` | NEW `IssueServerCert(sans []string) (certPEM, keyPEM []byte, err error)` on `CAManager`; log line with the CA public sha256/serial in `loadOrGenerate` |
 | `internal/server/settings_api.go:60-69, :92-100, :137-143` | posture in `tlsStateFor`; state strings `require_tls`, `transition`, `ok_plain_http` (unchanged for off) |
-| `internal/server/server.go:718-734` (clientIP), `:758-777` (middleware), `:680-714` (SetAllowedCIDR) | `--trusted-proxy-cidr`; XFF only from a trusted peer; the `ignoring X-Forwarded-For` log line |
+| `internal/server/server.go:718-734` (clientIP), `:758-777` (middleware), `:680-714` (SetAllowedCIDR) + `cmd/probe/serve.go:41` default | `--trusted-proxy-cidr`; XFF only from a trusted peer; the `ignoring X-Forwarded-For` log line; the `--allowed-cidr` default and the live Cmd become `100.64.0.0/10` (drop `10.10.10.0/24` and `172.16.0.0/12`) |
 | `internal/protocol/websocket.go:55-77, :86-112` | NEW `TLSConfigForPEM([]byte)`; `Dial` resolution order `ca_pem` → `cert` → P19-01 fail/opt-out |
 | `cmd/probe-client/main.go:137-169, :420` · `cmd/probe/connect.go:40-44, :189-224` | `CAPEM string \`json:"ca_pem"\`` on both schemas; `agent.Config.CAPEM` beside `CertPath` (agent.go:151) |
-| `internal/server/builder.go:380-407` | `configMap["ca_pem"]` from `CACertPEM()`; `server` becomes `wss://…`; build FAILS when `wss` and no CA |
+| `internal/server/builder.go:380-407` | `configMap["ca_pem"]` from `CACertPEM()`; `server` becomes `wss://…`; `cert` is never emitted into `configB64`; build FAILS when `wss` and no CA |
+| `internal/server/enrollment.go:219-231` (`SignAgentCert` — the no-precedent site) | the new `IssueServerCert` sets `IPAddresses` for IP-parsing `--tls-host` values and `DNSNames` otherwise (§3 SAN table) — do not copy `SignAgentCert`, it sets neither |
 | `internal/agent/agent.go:543` | pass the PEM to `Dial` (the single dial site) |
 | `docker-compose.yml:59-60, :69-109, :114` | publish 7743 during transition; `--tls-*` flags; healthcheck over TLS with `--cacert` at T4 |
-| host (falke-ovh iptables) | T1 DNAT 443→7743; T3 delete 80, 7703; T4 delete 7701 ×2 and the dport-7701 MASQUERADE |
+| host (falke-ovh iptables, owner: operator) | T1 DNAT 443→7743; T3 delete 80, 7703; T4 delete 7701 ×2 and the dport-7701 MASQUERADE (the only step that deletes it) |
 
 ---
 
 ## 9. Open items (UNMEASURED — a coder unit must not assume these)
 
-1. **Live `--ca-dir`**: P33-01 §4 quoted a subset of the live Cmd. Whether CT100 passes `--ca-dir
-   /data/runtime/ca` today is unmeasured; T0 measures it with the full `docker inspect`. If it is
-   passed, a CA already exists and §3 reuses it; if not, `require` refuses to start until it is added.
-2. **Host return path after removing the dport-7701 MASQUERADE rule** (§5.2): P33-01 measured the SNAT
+1. **Live `--ca-dir` — MEASURED by P33-03, closed.** The full CT100 Cmd passes `--ca-dir
+   /data/runtime/ca` and no `--cert-file`/`--key-file` (`serve --addr 0.0.0.0:7701 --token ***
+   --admin-password *** --allowed-cidr 100.64.0.0/10,10.10.10.0/24,172.16.0.0/12 --require-api-auth
+   --token-ttl 0 --allow-disabled-token-ttl --e2e=true --registry /data/runtime/registry.json …
+   --ca-dir /data/runtime/ca --audit-log /data/logs/audit.jsonl --flows-path /data/runtime/flows.json
+   --blacklist-cidr ""`). So §2 cause (a) does not fire at T1; the CA directory exists on the volume.
+2. **Host return path after removing the dport-7701 MASQUERADE rule** (§5.2, deleted at T4): P33-01 measured the SNAT
    mechanism, not the no-SNAT path. A5b is the measuring cell; if replies do not return, the fallback is
    D-5 only (guard uses RemoteAddr, which stays 10.10.10.1) and the public API must close by DNAT
-   rather than by CIDR — named here so the design is not treated as proven on this point.
+   rather than by CIDR — named here so the design is not treated as proven on this point. A 172.x
+   outcome fails A5b and is NOT a reason to restore `172.16.0.0/12` (§5.2).
 3. **Tailnet doorways** (tailscale0 9223, 9130:9140 → bare 10.10.10.100): non-probe services, not this
    listener, not covered by this TLS design; P33-01 §7 also leaves `ts-postrouting` (mark 0x40000)
    unmeasured. Out of scope, named so the boundary is explicit.
@@ -412,3 +474,39 @@ upgrades in the server log over 24h is the criterion; the design adds one counte
 6. **`PROBE_TLS_SKIP_VERIFY`**: still honoured in the `cert` path (websocket.go:71-75) and absent from
    the `ca_pem` path (D-4). The server cannot detect a client that skips verification; the setting is
    the client's own risk and stays logged on the client side.
+
+---
+
+## 10. Rework r1 — P33-03 F1-F5, change table
+
+Gate: `/opt/data/tmp/probe123/P33/P33_03.md` (14949 B, commit 2716e66), verdict FIX-FIRST, F1-F5. Every
+row below is a change made IN THIS FILE; section numbers are this file's own.
+
+| id | gate finding | section changed | change made (quoted) | method | verdict |
+|---|---|---|---|---|---|
+| F1 | §2 D-2 / §3 / A2b contradiction: `require` + explicit `--ca-dir` + no leaf | §2 D-2 row, §2 error block, §3 leaf row, §3 D-3b, A2b, A3b | §2 D-2 now states the resolution order "**(1)** both `--cert-file` AND `--key-file` given → those files are used; **(2)** else `--ca-dir` given explicitly → … the leaf is issued/renewed under `--tls-dir` …; **(3)** else **refuse to start**", and "**`require` + explicit `--ca-dir` + no leaf STARTS and issues** (A3a) — the refusal is the absent `--ca-dir`, never an empty one." A2b runs cause (a) with `unset PROBE_CA_DIR` and no `--ca-dir` → exit 1 `no certificate`, and cause (c) `--ca-dir /tmp/x` → exit 1 `is a temporary path`. `/tmp/*` stated as its own refusal: "A `/tmp/* --ca-dir` (or `/var/tmp/*`, or the OS temp dir) is ITSELF a refusal under `require` (cause c), not only an absent flag" | read-back of the three sections | addressed |
+| F2 | §4 precedence stated twice in opposite orders | §4 field table + new precedence paragraph + `Dial` paragraph, A4c | "**Precedence, stated once:** `ca_pem` → `cert` → the P19-01 rule"; table column now reads "**1st** — used whenever present, even if `cert` is also set" / "**2nd** — used when `ca_pem` is empty"; builder: "it emits `ca_pem` and NEVER emits `cert`" | read-back + A4c sub-case | addressed |
+| F3 | §5.2 keeps `172.16.0.0/12`; MASQUERADE deletion has no fixed step | §5.2 allowlist table + new par., §5.2 MASQUERADE para, §6 T4 change+owner column, §7 D-6, §8 host row, A5b, A5c, §9.2 | "the target allowlist is `100.64.0.0/10` (tailnet operators) plus the localhost ranges … and nothing else"; 172.16.0.0/12 dropped with the code's own comment quoted (server.go:705-706) and "Retention is NOT made conditional on A5b"; the MASQUERADE rule is "at **T4** and only T4 (§6 — the step is named once, in T4's change column, and nowhere else)" and T4's change column now lists it | read-back + §6 table | addressed |
+| F4 | §8 misses the `useTLS` gate; `--tls-addr` without `--tls-transition` undefined | §8 site map (new bold rows), §2 listener table, A2e, A1 | §8: "**`cmd/probe/serve.go:204`** (the listener gate — F4) `useTLS := *certFile != "" && *keyFile != ""` → **`useTLS := posture == "require" || (*certFile != "" && *keyFile != "")`**, and the resolved pair fed into the TLS constructor"; same for `main.go:217`; §2 listener table row "`require` / `X` / absent / ONE TLS listener on `X`; `--addr` is NOT opened"; new A2e starts `require` + `--ca-dir` + no `--cert-file` and expects `ss -ltn … 17702 → 1` + `Protocol: TLSv1.3` | read-back + A2e | addressed |
+| F5 | §3 SAN type unspecified; A3a check passes on `DNS:139.99.209.235` | §3 SAN paragraph + new type table, A3a | "parses as an IP (`net.ParseIP(v) != nil`) → `x509.Certificate.IPAddresses` … anything else → `x509.Certificate.DNSNames`"; A3a now asserts `grep -c 'IP Address:139.99.209.235'` → `1` AND `grep -c 'DNS:139.99.209.235'` → `0` AND a Go `cert.VerifyHostname("139.99.209.235") == nil` sub-case | read-back + A3a | addressed |
+
+**Reconciled sentences (R2) — the rule, once each:**
+
+- postures/refusal: "`(1)` … `(2)` … `(3)` else **refuse to start**"; "`require` + explicit `--ca-dir` + no leaf STARTS and issues"; "`require` / `X` / absent / ONE TLS listener on `X`; `--addr` is NOT opened".
+- CA path: "A `/tmp/* --ca-dir` (or `/var/tmp/*`, or the OS temp dir) is ITSELF a refusal under `require` (cause c), not only an absent flag."
+- CA source: "**Precedence, stated once:** `ca_pem` → `cert` → the P19-01 rule".
+- allowlist: "the target allowlist is `100.64.0.0/10` (tailnet operators) plus the localhost ranges the code appends itself (server.go:707-712), and nothing else."
+- host change: "at **T4** and only T4 (§6 — the step is named once, in T4's change column, and nowhere else)".
+- listener gate: "`useTLS := posture == "require" || (*certFile != "" && *keyFile != "")`" (§8, both entrypoints), echoed by A2e.
+
+**Acceptance items of this rework**
+
+| item | method | verdict |
+|---|---|---|
+| R1 F1-F5 addressed with section cited | the table above (section column + quoted change) | 5/5 |
+| R2 no rule stated twice in opposite orders | "Reconciled sentences" list: one sentence per rule, quoted from the section that owns it | met — §4 table and paragraph now carry the same order; §5.2 drops 172.16/12 unconditionally; T4 is the single MASQUERADE step |
+| R3 every A* row is a runnable command or a named test with a quoted expected output | all rows rewritten as `go test -run '…'` or a curl/openssl/ss/stat command with `→ <literal>`; A0 records the local-pipe convention; A3d and A5c now carry full commands; A1 names its two configurations | met |
+| R4 T0-T5: one change per step, one owner column, proof for who closes 80/443 | §6 table now has an `owner` column and a "Who closes 80/443, and what proves it" paragraph: host firewall owner = operator, 443 rewritten at T1, 80 deleted at T3, proofs = Hetzner `%{http_code}` → `000` | met |
+| R5 header | `verdict: NEEDS-REVIEW`, `reviewed_by: pending-P33-03R`, `verdict_sha_of_head: 969f3fd (graded by P33-03; rework r1 commits on top — new main sha in the close report)` | met |
+
+P33-02 REWORK — /opt/data/tmp/probe123/P33/P33_02.md · sha 969f3fd · F1-F5 addressed 5/5 · open: host return-route without the dport-7701 MASQUERADE (A5b at T4)
