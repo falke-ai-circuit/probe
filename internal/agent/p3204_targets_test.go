@@ -99,6 +99,15 @@ func TestP3204_ResolveTargetsRefusals(t *testing.T) {
 			},
 			wantSub: "mixes pinned and unpinned entries",
 		},
+		{
+			// P32-04RW F1.2: an explicit `"servers": []` decodes to a non-nil
+			// empty slice. It must be refused, NOT read as "no list, use the
+			// legacy single `server` alias" — even when `server` is set.
+			name:    "explicit empty servers[]",
+			legacy:  "ws://legacy.example:7700",
+			servers: []ServerTarget{},
+			wantSub: "servers[] is present but empty",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,6 +119,34 @@ func TestP3204_ResolveTargetsRefusals(t *testing.T) {
 				t.Fatalf("error = %q, want it to contain %q", err.Error(), tc.wantSub)
 			}
 		})
+	}
+}
+
+// TestP3204_ResolveTargetsDuplicatesCollapse: rule 2d — the SAME (url,pin) pair
+// listed twice collapses to ONE target, the first occurrence kept, and the
+// order of the surviving list preserved. (Same url with a DIFFERENT pin is the
+// refusal cell above.)
+func TestP3204_ResolveTargetsDuplicatesCollapse(t *testing.T) {
+	servers := []ServerTarget{
+		{URL: "wss://first.example:7700", Pin: p3204Pin1},
+		{URL: "wss://first.example:7700/ws", Pin: p3204Pin1}, // same after /ws normalisation
+		{URL: "wss://second.example:7700", Pin: p3204Pin2},
+	}
+	got, err := ResolveTargets("", "", servers)
+	if err != nil {
+		t.Fatalf("duplicate pair refused: %v", err)
+	}
+	want := []ServerTarget{
+		{URL: "wss://first.example:7700/ws", Pin: p3204Pin1},
+		{URL: "wss://second.example:7700/ws", Pin: p3204Pin2},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("resolved %d targets, want %d (duplicates collapse to one, order kept): %#v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("targets[%d] = %#v, want %#v", i, got[i], want[i])
+		}
 	}
 }
 

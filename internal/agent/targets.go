@@ -52,8 +52,15 @@ func NormalizeWSURL(u string) string {
 // Any error is a config error: the caller prints `Error: <err>` and exits 1
 // before any dial.
 func ResolveTargets(legacyURL, legacyPin string, servers []ServerTarget) ([]ServerTarget, error) {
-	if len(servers) == 0 {
+	// nil means the key is absent: the legacy single-`server` branch. A non-nil
+	// empty slice is an explicit `"servers": []` in the config (encoding/json
+	// decodes `[]` to a non-nil empty slice and an absent key to nil) and is
+	// refused rather than being read as "use the legacy server alias".
+	if servers == nil {
 		return []ServerTarget{{URL: NormalizeWSURL(legacyURL), Pin: strings.TrimSpace(legacyPin)}}, nil
+	}
+	if len(servers) == 0 {
+		return nil, fmt.Errorf("servers[] is present but empty: remove servers[] to use the single \"server\" alias, or list at least one {url,pin} entry")
 	}
 	legacyURL = strings.TrimSpace(legacyURL)
 	legacyPin = strings.TrimSpace(legacyPin)

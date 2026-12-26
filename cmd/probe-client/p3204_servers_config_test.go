@@ -112,3 +112,25 @@ func TestP3204_ProbeClient_PinlessUnderSealedFailsLoud(t *testing.T) {
 		t.Fatalf("off posture targets = %#v, want one pinless candidate", targets)
 	}
 }
+
+// TestP3204_ProbeClient_ExplicitEmptyServersRefused: P32-04RW F1.2 — an
+// explicit `"servers": []` in the config file is refused by probe-client with
+// the cause named, even when the legacy `server` alias is also set (no silent
+// fallback to the single-server path).
+func TestP3204_ProbeClient_ExplicitEmptyServersRefused(t *testing.T) {
+	var fcfg ConfigFile
+	raw := `{"server":"ws://legacy.example:7700","servers":[],"token":"t"}`
+	if err := json.Unmarshal([]byte(raw), &fcfg); err != nil {
+		t.Fatalf("decode explicit-empty config: %v", err)
+	}
+	if fcfg.Servers == nil || len(fcfg.Servers) != 0 {
+		t.Fatalf("explicit \"servers\": [] decoded as %#v (nil=%v), want a non-nil empty slice", fcfg.Servers, fcfg.Servers == nil)
+	}
+	_, err := resolveClientTargets(fcfg, "off")
+	if err == nil {
+		t.Fatal("explicit servers[]:[] was accepted (fell back to the legacy server alias), want loud refusal")
+	}
+	if !strings.Contains(err.Error(), "servers[] is present but empty") {
+		t.Fatalf("refusal = %q, want the named explicit-empty error", err.Error())
+	}
+}
