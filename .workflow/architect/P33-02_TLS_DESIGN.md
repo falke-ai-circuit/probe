@@ -1,17 +1,17 @@
 ```
 unit: P33-02
 owner: architect=tls-design
-amended_by: P33-03 F1-F5 (rework r1, this file)
+amended_by: P33-03 F1-F5 (rework r1) · P33-03R F1-F4 (rework r2), this file
 workflow: wf_probe1
 milestone: P33
 repo: /opt/data/workspace-operative/probe (branch main)
 design_sha: c406af2 (code read; P33-03 re-verified every citation at 969f3fd)
-head_at_fix: 969f3fd (design commit graded by P33-03)
-verdict_sha_of_head: 969f3fd (graded by P33-03; rework r1 commits on top — new main sha in the close report)
-reviewed_by: pending-P33-03R
+head_at_fix: 79e368d (rework r1, graded by P33-03R)
+verdict_sha_of_head: 79e368d (graded by P33-03R; rework r2 commits on top — new main sha in the close report)
+reviewed_by: pending-P33-03R2
 verdict: NEEDS-REVIEW
-inputs: P33-01_EXPOSURE_DOSSIER.md at e57d52e (PASS, P33-01R at c406af2) · P33_03.md at 2716e66 (FIX-FIRST, F1-F5)
-open: §9 (host return-route without the dport-7701 MASQUERADE — A5b at T4; curl|tee shell quoting in A2c/A3b local-pipe rows — see A0 note)
+inputs: P33-01_EXPOSURE_DOSSIER.md at e57d52e (PASS, P33-01R at c406af2) · P33_03.md at 2716e66 (FIX-FIRST, F1-F5) · P33_03R.md at 869b21f (FIX-FIRST, F1-F4)
+open: §9.2 (host return-route without the dport-7701 MASQUERADE — A5b at T4) · §9 tailnet address `<TSIP>` is read at the T4 gate (`tailscale ip -4`)
 ```
 
 # P33-02 — TLS DESIGN: server-native wss, cert issuance/distribution, the void CIDR guard
@@ -83,7 +83,7 @@ live container is plaintext today (P33-01 §2) and a live fleet cannot be cut in
 
 | id | what a coder unit must prove | command / expected |
 |---|---|---|
-| A1 (config stated — F4/N): measured in TWO named configurations, not a `<host>` placeholder: **(i) `require` + `--cert-file/--key-file` on `--addr`, no `--tls-addr`** and **(ii) the T1 configuration (`require --tls-addr 0.0.0.0:7743 --tls-transition`, 443→7743)**. `off` stays byte-behavioural to today. | `go test ./internal/server -run 'TestP33_01_.*' -count=1` → `ok`; (i) `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:17702/health` → `000`, `curl -s -k https://127.0.0.1:17702/health` → `200`, `openssl s_client -connect 127.0.0.1:17702 </dev/null 2>&1 \| grep -c 'Protocol: TLSv1.3'` → `1`; (ii) the T1 gate row above (`https 443 → 200`, `http 443 → 000`, `http 7701 → 200`) |
+| A1 (config stated — F4/N): measured in TWO named configurations, not a `<host>` placeholder: **(i) `require` + `--cert-file/--key-file` on `--addr`, no `--tls-addr`** and **(ii) the T1 configuration (`require --tls-addr 0.0.0.0:7743 --tls-transition`, 443→7743)**. `off` stays byte-behavioural to today. | `go test ./internal/server -run 'TestP33_01_.*' -count=1` → `ok`; (i) `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:17702/health` → `000`, `curl -s -k https://127.0.0.1:17702/health` → `200`, `openssl s_client -connect 127.0.0.1:17702 </dev/null 2>&1 \| grep -c 'Protocol: TLSv1.3'` → `1`; (ii) the §6 T1 gate row (`https 443 → 200`, `http 443 → 000`, `http 7701 → 200`) |
 | A1b | `grep -rn 'proxyproto\|PROXY protocol' --include=*.go internal cmd \| wc -l` stays `0` — this design adds no proxy layer | `0` |
 
 ---
@@ -107,7 +107,7 @@ serve.go:199 and main.go:104):
 | value | meaning | behaviour |
 |---|---|---|
 | `off` (default) | today | `serve.go:204` rule unchanged; `--cert-file`/`--key-file` both present ⇒ TLS on `--addr`, else plaintext on `--addr`. No new refusal. An existing deployment that changes nothing keeps working. |
-| `require` | TLS is mandatory | certificate resolution runs in ONE order: **(1)** both `--cert-file` AND `--key-file` given → those files are used; **(2)** else `--ca-dir` given explicitly → the CA loads (or is minted when `ca.crt`/`ca.key` are absent) and the leaf is issued/renewed under `--tls-dir` (§3) → used; **(3)** else **refuse to start** (exit 1, before any listener binds). Refusal causes, exhaustively: (a) no pair AND `--ca-dir` not explicit (flag absent and `PROBE_CA_DIR` empty); (b) exactly one of `--cert-file`/`--key-file` given; (c) the resolved `--ca-dir` or `--tls-dir` path is a temporary path (`/tmp`, `/var/tmp`, `os.TempDir()` at any prefix); (d) CA init or issuance failed (unwritable dir, malformed/unreadable `ca.key`/`ca.crt`); (e) a leaf exists but is unreadable or not a certificate. A leaf whose `NotAfter` is in the past is NOT a refusal — it is re-issued from the CA (§3, A3c); only an issuance failure (d) refuses. **`require` + explicit `--ca-dir` + no leaf STARTS and issues** (A3a) — the refusal is the absent `--ca-dir`, never an empty one. Then: the plaintext listener is **not** opened — under `require` the ONLY listener is the TLS one. |
+| `require` | TLS is mandatory | certificate resolution runs in ONE order: **(1)** both `--cert-file` AND `--key-file` given → those files are used; **(2)** else `--ca-dir` given explicitly → the CA loads (or is minted when `ca.crt`/`ca.key` are absent) and the leaf is issued/renewed under `--tls-dir` (§3) → used; **(3)** else **refuse to start** (exit 1, before any listener binds). Refusal causes, exhaustively: (a) no pair AND `--ca-dir` not explicit (flag absent and `PROBE_CA_DIR` empty); (b) exactly one of `--cert-file`/`--key-file` given; (c) the resolved `--ca-dir` or `--tls-dir` path is a temporary path (`/tmp`, `/var/tmp`, `os.TempDir()` at any prefix) — evaluated ONLY when the CA is the certificate source, i.e. under step (2); a `--cert-file`/`--key-file` pair with a stray `--ca-dir /tmp/x` is not refused by (c); (d) CA init or leaf ISSUANCE failed — unwritable `--ca-dir`/`--tls-dir`, malformed or unreadable `ca.key`/`ca.crt`, or an existing leaf that is unreadable / not a certificate and whose RE-ISSUE failed. **A bad leaf is never its own refusal**: a leaf that is missing, unreadable, malformed, past `NotAfter`, or signed by a superseded CA is re-issued from the CA at startup (§3, A3c); the refusal is cause (d) only when that re-issue cannot be written. **`require` + explicit `--ca-dir` + no leaf STARTS and issues** (A3a) — the refusal is the absent `--ca-dir`, never an empty one. Then: the plaintext listener is **not** opened — under `require` the ONLY listener is the TLS one. |
 
 Error text is the contract (one string per cause, naming the flag):
 
@@ -119,7 +119,7 @@ require, not a plaintext server)
 Error: --tls-posture require: --ca-dir /tmp/x is a temporary path — the CA there is container-layer and
 is lost on recreate; pass --ca-dir on a persistent volume
 Error: --tls-posture require: CA init failed in <dir>: <err> — refusing to serve plaintext
-Error: --tls-posture require: leaf <path> unreadable or not a certificate: <err>
+Error: --tls-posture require: leaf <path> unusable and re-issue failed: <err> — refusing to serve plaintext
 ```
 
 A `/tmp/* --ca-dir` (or `/var/tmp/*`, or the OS temp dir) is ITSELF a refusal under `require` (cause c),
@@ -152,15 +152,17 @@ be removed to close it`, and `/api/v1/settings` reports `tls.state = "transition
 | require | either, + `--tls-transition` | `transition` |
 | require | none | impossible — process exited 1 at boot |
 
-**Default is `off`.** The live container runs without cert flags (P33-03 measured the full argv: no
-`--cert-file`, `--ca-dir /data/runtime/ca` present) so it would refuse under `require` only for cause (a)
-— which is the feature: it is an operator act (§6 T1), never a silent change.
+**Default is `off`.** The live container runs without cert flags and PASSES `--ca-dir /data/runtime/ca`
+(P33-03 measured the full argv, §9.1), so under `require` it would take resolution step **(2)** — the CA
+loads and a leaf is issued under `--tls-dir` — and it would START, not refuse. No refusal cause fires at
+the live config. The default stays `off` because switching the posture is an operator act (§6 T1), never
+a silent change: nothing flips `off` → `require` except editing the compose Cmd.
 
 **Acceptance**
 
 | id | what a coder unit must prove | command / expected |
 |---|---|---|
-| A0 | every local-pipe row in this design is run as two commands or with `tee` where the harness eats exit codes — the `\|` cells below are shell pipes, expect the exit code of the LAST stage | standing note, no test |
+| A0 | (i) every local-pipe row is run as two commands or with `tee` where the harness eats exit codes — the `\|` cells below are shell pipes, expect the exit code of the LAST stage; (ii) the shell variables used in the rows are defined once here: `RUN=$(mktemp -d /opt/data/profiles/architect/cache/scratch/p33run.XXXX)` (a scratch dir, NEVER under /tmp — a /tmp `--ca-dir` is cause (c)), `CA=$RUN/ca/ca.crt`, `TOKEN` = the instance's `--token` value | standing note, no test |
 | A2a | `ValidateTLSPosture` lives in `internal/server`; both entrypoints call it; unknown value is a boot error | `go test ./internal/server -run 'TestP33_02_TLSPosture' -count=1` → `ok`; `probe serve --tls-posture yes` → exit `1`, stderr contains `--tls-posture`; `probe-server --tls-posture yes` → same string |
 | A2b | refusal cause (a): no pair, `--ca-dir` not explicit → exit 1 before any bind; refusal cause (c): `--ca-dir /tmp/x` → exit 1 with the temporary-path message | `(unset PROBE_CA_DIR; probe serve --tls-posture require --addr 127.0.0.1:17701 --token t --e2e=false); echo $?` → `1`, stderr contains `no certificate`; second run with `--ca-dir /tmp/x` → `1`, stderr contains `is a temporary path`; after each: `ss -ltn \| grep -c 17701` → `0` |
 | A2c | under `require` + `--tls-transition` + `--tls-addr` the settings payload reports `state == "transition"` and the startup log carries `WARNING: transition mode` | `curl -s -H "Authorization: Bearer $TOKEN" https://127.0.0.1:17702/api/v1/settings --cacert $CA \| jq -r .tls.state` → `transition`; `docker logs operator-op01-probe-1-v12013 2>&1 \| grep -c 'WARNING: transition mode'` → `1` per start |
@@ -187,7 +189,7 @@ self-signed listener cert, no operator-run openssl.
 | material | holder | path | lifetime | rotation |
 |---|---|---|---|---|
 | CA key (`ca.key`) + CA cert (`ca.crt`) | the server process only; never leaves the volume; never sent by itself | `<--ca-dir>/ca.key`, `<--ca-dir>/ca.crt` (existing, enrollment.go:256-257) | 10 years | manual, break-glass: move the dir aside, restart → new CA logged as a break-glass event, every agent's embedded CA becomes stale and those agents fail closed (D-4: TLS verify failure stops the dial) |
-| server leaf (`server.crt` + `server.key`) | the server process; issued by the CA on first start and on renewal — `require` + an explicit `--ca-dir` + no leaf therefore STARTS and issues (A3a); only an ISSUANCE failure refuses (§2 D-2 cause d) | `<--tls-dir>/server.crt`, `<--tls-dir>/server.key`; `--tls-dir` defaults to `<--ca-dir>/tls` | 90 days, ECDSA P-256 (`curveForCA`, enrollment.go:361; used at :211) | at startup: leaf missing, unreadable, or `NotAfter - 30d < now`, or its issuer serial ≠ current CA serial → re-issue from the CA, atomic write, log `[tls] issued server leaf serial=%s notAfter=%s sans=%s` |
+| server leaf (`server.crt` + `server.key`) | the server process; issued by the CA on first start and on renewal — `require` + an explicit `--ca-dir` + no leaf therefore STARTS and issues (A3a); only an ISSUANCE failure refuses (§2 D-2 cause d) — same rule for an unusable leaf: re-issue, refuse only if the re-issue cannot be written | `<--tls-dir>/server.crt`, `<--tls-dir>/server.key`; `--tls-dir` defaults to `<--ca-dir>/tls` | 90 days, ECDSA P-256 (`curveForCA`, enrollment.go:361; used at :211) | at startup: leaf missing, unreadable, malformed, `NotAfter - 30d < now`, or its issuer serial ≠ current CA serial → **re-issue from the CA** (the ONLY recovery; never refuse on the old leaf), atomic write, log `[tls] issued server leaf serial=%s notAfter=%s sans=%s`. If the re-issue cannot be written, that is a boot refusal of §2 cause (d) — there is no separate "unreadable leaf" refusal |
 | agent leaf (mTLS) | **not used in this design** — the live server has no `--client-ca` (P33-01 §4) and the design does not add one | — | — | deferred; noted in §9 |
 
 **SANs — type rule (F5).** The leaf must verify against the name the agents dial, and Go verifies an IP
@@ -341,7 +343,10 @@ because the host routing was NOT measured in P33-01 — §9).
 
 Then, and only then, the allowlist means what it says. **And BOTH vacuous entries go** (F3): the target
 allowlist is `100.64.0.0/10` (tailnet operators) plus the localhost ranges the code appends itself
-(server.go:707-712), and nothing else. Dropped, with the reason for each:
+(server.go:707-712), and nothing else. **Scheduled and owned (P33-03R F2):** the live value becomes
+`--allowed-cidr 100.64.0.0/10` in **T4**'s compose Cmd (owner: operator), the T4 gate carries A5c and
+greps the compose Cmd value; the code default at `cmd/probe/serve.go:41` becomes `100.64.0.0/10` in
+**T1**'s coder change (owner: coder, inert while the live Cmd passes the explicit string). Dropped, with the reason for each:
 
 | entry dropped | why |
 |---|---|
@@ -365,7 +370,7 @@ is out of scope here.
 |---|---|---|
 | A5a | with `--trusted-proxy-cidr` empty, a request from 127.0.0.1 with `X-Forwarded-For: 8.8.8.8` is NOT rejected and NOT granted on the header's account: it is evaluated as 127.0.0.1 (localhost, allowed), and the log carries `ignoring X-Forwarded-For`; from a peer outside the allowlist with `X-Forwarded-For: 10.10.10.5` it is 403 | `go test ./internal/server -run 'TestP33_05_XFFIgnored' -count=1` (2 sub-cases) |
 | A5b | at T4, after the dport-7701 MASQUERADE rule is deleted: a request from 128.140.61.103 to the TLS doorway (443→7743) appears in the container as `r.RemoteAddr` = 128.140.61.103 (NOT 10.10.10.1, NOT 172.x), the response returns 200, and the reply tuple returns to 128.140.61.103 | from the Hetzner vantage: `curl -s -m 6 -o /dev/null -w '%{http_code}' https://139.99.209.235/api/v1/health --cacert /tmp/ca.crt` → `200`; `pct exec 100 -- docker logs --since 60s operator-op01-probe-1-v12013 2>&1 \| grep -c '128.140.61.103'` → `≥1`; `conntrack -L 2>/dev/null \| grep -c 'dst=128.140.61.103'` (on falke-ovh) → `≥1` |
-| A5c | with `10.10.10.0/24` and `172.16.0.0/12` removed from `--allowed-cidr`, the API is 403 from the host and from a public source, 200 from the tailnet | `ssh root@10.10.10.1 'curl -s -o /dev/null -w "%{http_code}" http://10.10.10.100:7743/api/v1/health -H "Authorization: Bearer $TOKEN"'` → `403`; from Hetzner: `curl -s -o /dev/null -w '%{http_code}' https://139.99.209.235/api/v1/health --cacert /tmp/ca.crt` → `403`; from the tailnet operator: same URL over the tailnet address → `200` |
+| A5c | at the T4 state (allowlist = `100.64.0.0/10` + localhost; TLS on 7743), the API answers 403 from the host and from a public source and 200 from a tailnet peer — all three legs over HTTPS to the TLS listener | host leg: `pct exec 100 -- cat /data/runtime/ca/ca.crt > /tmp/ca.crt` then `ssh root@10.10.10.1 'curl -s -o /dev/null -w "%{http_code}" https://10.10.10.100:7743/api/v1/health --cacert /tmp/ca.crt'` → `403` (host source 10.10.10.1, no longer in the list); public leg from Hetzner: `curl -s -o /dev/null -w '%{http_code}' https://139.99.209.235/api/v1/health --cacert /tmp/ca.crt` → `403`; tailnet leg: `ssh root@10.10.10.1 'tailscale ip -4'` → `<TSIP>` (100.x.y.z), then from a tailnet host `curl -s -o /dev/null -w '%{http_code}' https://<TSIP>:7743/api/v1/health --cacert ca.crt` → `200` (there is no tailscale0 DNAT for 443/7743 — §0 lists 9223 and 9130:9140 only — so the tailnet leg dials the host's OWN tailnet address on the published 7743 port; source as seen by the server is the 100.x peer address, which is in the list) |
 | A5d | `--trusted-proxy-cidr 10.10.10.1` restores header trust ONLY for a peer in that range and logs no `ignoring` line | `go test ./internal/server -run 'TestP33_05_TrustedProxy' -count=1` |
 
 ---
@@ -379,11 +384,11 @@ has a gate that must be measured before the next.
 | step | change (what) | owner | gate to pass before the next step |
 |---|---|---|---|
 | **T0 — measure** | no change | operator (read-only probe) | MEASURED by P33-03: the CT100 argv passes `--ca-dir /data/runtime/ca` and no `--cert-file`/`--key-file`; `ls -l /data/runtime/ca` (CA files present?); `pct exec 100 -- docker ps --format '{{.Names}}'` → `operator-op01-probe-1-v12013`; registry live-agent count and which are embedded builds (`configB64 != ""`) |
-| **T1 — open the TLS doorway beside plaintext** | compose Cmd adds `--tls-posture require --tls-dir /data/runtime/tls --tls-host 139.99.209.235 --tls-addr 0.0.0.0:7743 --tls-transition` (keeps the existing `--ca-dir /data/runtime/ca` and `--addr 0.0.0.0:7701`); publish `7743:7743` (compose:59-60 beside 7701); host: replace the 443→7701 DNAT with `iptables -t nat -A PREROUTING -i vmbr0 -p tcp --dport 443 -j DNAT --to-destination 10.10.10.100:7743` | coder (flags, leaf issuance, A2e) then operator (compose + one host rule) | A1-in-T1-config (below): `curl -s -o /dev/null -w '%{http_code}' https://139.99.209.235/api/v1/health --cacert /tmp/ca.crt` → `200`; `curl -s -o /dev/null -w '%{http_code}' http://139.99.209.235:7701/health` → `200` (plaintext still up, transition running); `curl -s -o /dev/null -w '%{http_code}' http://139.99.209.235:443/health` → `000` |
+| **T1 — open the TLS doorway beside plaintext** | compose Cmd adds `--tls-posture require --tls-dir /data/runtime/tls --tls-host 139.99.209.235 --tls-addr 0.0.0.0:7743 --tls-transition` (keeps the existing `--ca-dir /data/runtime/ca` and `--addr 0.0.0.0:7701`); publish `7743:7743` (compose:59-60 beside 7701); host: replace the 443→7701 DNAT with `iptables -t nat -A PREROUTING -i vmbr0 -p tcp --dport 443 -j DNAT --to-destination 10.10.10.100:7743`; **code default**: `cmd/probe/serve.go:41` `--allowed-cidr` default becomes `100.64.0.0/10` (the live Cmd still passes the explicit old string until T4, so the default change is inert until then) | coder (flags, leaf issuance, A2e, `serve.go:41` default) then operator (compose + one host rule) | A1-in-T1-config (below): `curl -s -o /dev/null -w '%{http_code}' https://139.99.209.235/api/v1/health --cacert /tmp/ca.crt` → `200`; `curl -s -o /dev/null -w '%{http_code}' http://139.99.209.235:7701/health` → `200` (plaintext still up, transition running); `curl -s -o /dev/null -w '%{http_code}' http://139.99.209.235:443/health` → `000` |
 | **T2 — agents move to wss + ca_pem** | rebuild/re-enroll the fleet: built agents get `server: wss://139.99.209.235:443/ws` and `ca_pem` (§4); no server change | operator | from the server log: `pct exec 100 -- docker logs --since 24h operator-op01-probe-1-v12013 2>&1 \| grep -c 'TLS'` ≥ live agent count; one agent's `configB64` decoded in a throwaway Go test yields `ca_pem` with `BEGIN CERTIFICATE` (`grep -c` → 1) |
 | **T3 — close 80 and 7703** | host: delete the DNAT rules `-i vmbr0 --dport 80 → 10.10.10.100:7701` and `-i vmbr0 --dport 7703 → 10.10.10.100:7703` (P33-01 §1 rules 3 and 2) | operator (falke-ovh iptables) | from Hetzner: `curl -s -m 6 -o /dev/null -w '%{http_code}' http://139.99.209.235:80/health` → `000`; same on `:7703` → `000` |
-| **T4 — close the plaintext doorway AND the SNAT that voided the guard** | compose Cmd: remove `--tls-transition` (and `--tls-addr` may stay: TLS on 7743, `--addr` no longer opened); drop the `7701:7701` publish (compose:59-60); healthcheck (compose:114) → `curl -sf --cacert /data/runtime/ca/ca.crt https://localhost:7743/api/v1/health`; host: delete the two 7701 DNAT rules (vmbr0:7701, vmbr1:7701) and delete `-A POSTROUTING -d 10.10.10.100/32 -p tcp --dport 7701 -j MASQUERADE` (the §5.2 rule — this is the ONE step that deletes it) | operator (host + compose) · coder (healthcheck line) | `curl -s -o /dev/null -w '%{http_code}' http://139.99.209.235:7701/health` → `000`; `pct exec 100 -- ss -ltnp \| grep -c ':7701'` → `0` and `grep -c ':7743'` → `1`; A5b passes (RemoteAddr is the real client, NOT 10.10.10.1 / 172.x); `curl -s -H "Authorization: Bearer $TOKEN" https://139.99.209.235/api/v1/settings --cacert /tmp/ca.crt \| jq -r .tls.state` → `require_tls`; `docker inspect --format '{{.State.Health.Status}}' operator-op01-probe-1-v12013` → `healthy` |
-| **T5 — end-state proof (no change)** | no change; run the P33-01 §4 XFF matrix against the TLS doorway and prove no plaintext path remains | operator (probe) | A5c matrix (host `403`, public `403`, tailnet `200`); `X-Forwarded-For: 10.10.10.5` from Hetzner → `403`; `X-Forwarded-For: 8.8.8.8` → `403`; no header from a public IP → `403`; `pct exec 100 -- docker logs --since 24h operator-op01-probe-1-v12013 2>&1 \| grep -c '\[ws\] plaintext upgrade'` → `0`; `curl http://139.99.209.235/health` → `000` |
+| **T4 — close the plaintext doorway, the SNAT, and the vacuous CIDR entries** | compose Cmd: remove `--tls-transition` (and `--tls-addr` may stay: TLS on 7743, `--addr` no longer opened); **change `--allowed-cidr 100.64.0.0/10,10.10.10.0/24,172.16.0.0/12` → `--allowed-cidr 100.64.0.0/10`** (§5.2, §7 D-6); drop the `7701:7701` publish (compose:59-60); healthcheck (compose:114) → `curl -sf --cacert /data/runtime/ca/ca.crt https://localhost:7743/api/v1/health`; host: delete the two 7701 DNAT rules (vmbr0:7701, vmbr1:7701) and delete `-A POSTROUTING -d 10.10.10.100/32 -p tcp --dport 7701 -j MASQUERADE` (the §5.2 rule — this is the ONE step that deletes it) | operator (host + compose, incl. the `--allowed-cidr` value) · coder (healthcheck line) | `curl -s -o /dev/null -w '%{http_code}' http://139.99.209.235:7701/health` → `000`; `pct exec 100 -- ss -ltnp \| grep -c ':7701'` → `0` and `grep -c ':7743'` → `1`; **A5c** (host `403`, public `403`, tailnet `200`); A5b passes (RemoteAddr is the real client, NOT 10.10.10.1 / 172.x); `pct exec 100 -- docker inspect --format '{{json .Config.Cmd}}' operator-op01-probe-1-v12013 \| grep -c '100.64.0.0/10'` → `1` and `grep -c '10.10.10.0/24\|172.16.0.0/12'` → `0`; `curl -s -H "Authorization: Bearer $TOKEN" https://139.99.209.235/api/v1/settings --cacert /tmp/ca.crt \| jq -r .tls.state` → `require_tls`; `docker inspect --format '{{.State.Health.Status}}' operator-op01-probe-1-v12013` → `healthy` |
+| **T5 — end-state proof (no change)** | no change; run the P33-01 §4 XFF matrix against the TLS doorway and prove no plaintext path remains | operator (probe) | `X-Forwarded-For: 10.10.10.5` from Hetzner → `403`; `X-Forwarded-For: 8.8.8.8` → `403`; no header from a public IP → `403`; `pct exec 100 -- docker logs --since 24h operator-op01-probe-1-v12013 2>&1 \| grep -c '\[ws\] plaintext upgrade'` → `0`; `curl http://139.99.209.235/health` → `000` |
 
 **Who closes 80/443, and what proves it.** 80 and 443 are closed by the **host firewall owner (operator,
 falke-ovh iptables)** — not by the probe image. 443 is rewritten to the TLS port at **T1** (it never
@@ -393,7 +398,11 @@ same T3 change. 7701 (plaintext) and the dport-7701 MASQUERADE rule close at **T
 proof is the T4 gate above.
 
 Ordering rule that makes T3 safe: 80 and 7703 close only after T1 proved 443 is TLS (a plaintext 80 is a
-bypass of a TLS-only 443 — an attacker takes the ws:// path he can still reach). T4 removes the
+bypass of a TLS-only 443 — an attacker takes the ws:// path he can still reach). **The exposure window is
+named, not glossed (N1): from T1 until T3, 80 is still DNATed to plaintext 7701, so the public plaintext
+path exists for the whole T1→T3 interval and not only "after T1"; 7701 itself stays plaintext until T4.
+That is why T3 follows T1 in the same operator session — the gate it must pass is the T1 gate, and the
+window closes the moment the 80 rule is deleted.** T4 removes the
 plaintext listener only after every live agent is on `wss://` (gate: the count of plaintext `/ws`
 upgrades in the server log over 24h is the criterion; the design adds one counter line for it —
 `[ws] plaintext upgrade from %s` — so the gate is a `grep -c`, not an opinion).
@@ -414,7 +423,7 @@ upgrades in the server log over 24h is the criterion; the design adds one counte
 | id | decision | why | cost accepted |
 |---|---|---|---|
 | D-1 | TLS terminates in the probe server (`StartTLS`, server.go:895), no reverse proxy | one listener, one mux (server.go:781), one middleware chain (:947-953); client already speaks wss (websocket.go:99); a proxy covers 2 of 7 doorways and adds a second TLS surface | no ACME/public CA; operators must carry the server CA (D-4). A public CA later changes only the RootCAs source |
-| D-2 | `--tls-posture off\|require`, validated in `internal/server`, default `off`; refusal set = §2 causes (a)-(e); `require` + explicit `--ca-dir` + no leaf STARTS and issues | today's "two optional flags" cannot express "must be TLS": half a pair is silent plaintext (serve.go:204) and the state says `ok_plain_http` (settings_api.go:63) | one new flag on both entrypoints; `off` keeps every existing deployment byte-behavioural (N4) |
+| D-2 | `--tls-posture off\|require`, validated in `internal/server`, default `off`; refusal set = §2 causes (a)-(d) (a bad leaf is re-issued, never its own refusal); `require` + explicit `--ca-dir` + no leaf STARTS and issues | today's "two optional flags" cannot express "must be TLS": half a pair is silent plaintext (serve.go:204) and the state says `ok_plain_http` (settings_api.go:63) | one new flag on both entrypoints; `off` keeps every existing deployment byte-behavioural (N4) |
 | D-3 | server leaf issued by the existing CA (`CAManager`), 90d, ECDSA P-256, SANs from `--tls-host`; CA 10y; both under the volume | reuses the CA that already exists (enrollment.go:185-273) and the volume that already exists (compose:102-103); no operator openssl step | CA rotation invalidates every embedded CA copy (D-4) |
 | D-3b | under `require`, an unset `--ca-dir` OR a `--ca-dir`/`--tls-dir` resolving under `/tmp`, `/var/tmp` or `os.TempDir()` is a boot refusal | the default is `/tmp/probe-ca` (serve.go:123) — the seal-key lesson (servers.go:572): a key under `/tmp` is container-layer and dies on recreate, silently re-minting a CA | one explicit flag on every deployment that wants TLS |
 | D-4 | CA travels as `ca_pem` (PEM bytes) in the agent config; `cert` (path) stays; new `protocol.TLSConfigForPEM`; builder must emit `ca_pem` for `wss://` or fail the build | an embedded single-EXE agent (probe-client/main.go:134) has no file to point at; the builder today emits no TLS field at all (builder.go:380-407) | one new config field on both schemas; CA rotation ⇒ rebuild |
@@ -509,4 +518,31 @@ row below is a change made IN THIS FILE; section numbers are this file's own.
 | R4 T0-T5: one change per step, one owner column, proof for who closes 80/443 | §6 table now has an `owner` column and a "Who closes 80/443, and what proves it" paragraph: host firewall owner = operator, 443 rewritten at T1, 80 deleted at T3, proofs = Hetzner `%{http_code}` → `000` | met |
 | R5 header | `verdict: NEEDS-REVIEW`, `reviewed_by: pending-P33-03R`, `verdict_sha_of_head: 969f3fd (graded by P33-03; rework r1 commits on top — new main sha in the close report)` | met |
 
-P33-02 REWORK — /opt/data/tmp/probe123/P33/P33_02.md · sha 969f3fd · F1-F5 addressed 5/5 · open: host return-route without the dport-7701 MASQUERADE (A5b at T4)
+### Rework r2 — P33-03R F1-F4 (gate /opt/data/tmp/probe123/P33/P33_03R.md, 12439 B, commit 869b21f, verdict FIX-FIRST)
+
+| id | gate finding | section changed | change made (quoted) | method | verdict |
+|---|---|---|---|---|---|
+| F1 | §2 line 155-157 said the live container would REFUSE under `require` for cause (a) | §2 "Default is `off`" paragraph (was lines 155-157) | rewritten: "under `require` it would take resolution step **(2)** — the CA loads and a leaf is issued under `--tls-dir` — and it would START, not refuse. No refusal cause fires at the live config. The default stays `off` because switching the posture is an operator act (§6 T1), never a silent change" | read-back against §3 D-3b and §9.1 | addressed |
+| F2 | `--allowed-cidr` edit had no T-step and no owner; `serve.go:41` default unscheduled | §6 T1 change + owner, §6 T4 change + owner + gate, §5.2 allowlist paragraph | T4 change column: "**change `--allowed-cidr 100.64.0.0/10,10.10.10.0/24,172.16.0.0/12` → `--allowed-cidr 100.64.0.0/10`** (§5.2, §7 D-6)"; T4 owner "operator (host + compose, incl. the `--allowed-cidr` value)"; T4 gate adds "**A5c** (host `403`, public `403`, tailnet `200`)" plus `docker inspect --format '{{json .Config.Cmd}}' … \| grep -c '100.64.0.0/10'` → `1` and `grep -c '10.10.10.0/24\|172.16.0.0/12'` → `0`; T1 change column adds "**code default**: `cmd/probe/serve.go:41` `--allowed-cidr` default becomes `100.64.0.0/10` (the live Cmd still passes the explicit old string until T4, so the default change is inert until then)" with owner "coder (… `serve.go:41` default)"; §5.2: "**Scheduled and owned (P33-03R F2):** the live value becomes `--allowed-cidr 100.64.0.0/10` in **T4**'s compose Cmd (owner: operator) … the code default at `cmd/probe/serve.go:41` becomes `100.64.0.0/10` in **T1**'s coder change" | read-back of §6 table | addressed |
+| F3 | A5c not runnable (plain `http://` to a TLS listener; tailnet leg had no address and no command) | A5c row (§5.2 acceptance) | all three legs HTTPS: host leg "`pct exec 100 -- cat /data/runtime/ca/ca.crt > /tmp/ca.crt` then `ssh root@10.10.10.1 'curl -s -o /dev/null -w \"%{http_code}\" https://10.10.10.100:7743/api/v1/health --cacert /tmp/ca.crt'` → `403`"; public leg unchanged (`https://139.99.209.235/api/v1/health --cacert /tmp/ca.crt` → `403`); tailnet leg now names the address and the command: "`ssh root@10.10.10.1 'tailscale ip -4'` → `<TSIP>` (100.x.y.z), then from a tailnet host `curl -s -o /dev/null -w '%{http_code}' https://<TSIP>:7743/api/v1/health --cacert ca.crt` → `200`", with "there is no tailscale0 DNAT for 443/7743 — §0 lists 9223 and 9130:9140 only — so the tailnet leg dials the host's OWN tailnet address on the published 7743 port" | read-back + §10 R3 restated | addressed |
+| F4 | §2 cause (e) (refuse on unreadable leaf) contradicted §3 rotation (re-issue on unreadable leaf) | §2 D-2 row (causes), §2 error block, §3 leaf row (holder + rotation columns) | cause (e) deleted; cause (d) owns it: "(d) CA init or leaf ISSUANCE failed — unwritable `--ca-dir`/`--tls-dir`, malformed or unreadable `ca.key`/`ca.crt`, or an existing leaf that is unreadable / not a certificate and whose RE-ISSUE failed. **A bad leaf is never its own refusal**: a leaf that is missing, unreadable, malformed, past `NotAfter`, or signed by a superseded CA is re-issued from the CA at startup (§3, A3c); the refusal is cause (d) only when that re-issue cannot be written."; error string now "`leaf <path> unusable and re-issue failed: <err> — refusing to serve plaintext`"; §3 rotation column: "**re-issue from the CA** (the ONLY recovery; never refuse on the old leaf) … If the re-issue cannot be written, that is a boot refusal of §2 cause (d) — there is no separate \"unreadable leaf\" refusal" | read-back of §2 and §3 | addressed |
+| N1-N5 | ordering-window wording, `$RUN`/`$CA` undefined, A1(ii) pointer, cause (c) scope, §3 note | §6 ordering paragraph, A0, A1(ii), §2 cause (c), §3 D-3b | ordering paragraph now states the window: "from T1 until T3, 80 is still DNATed to plaintext 7701, so the public plaintext path exists for the whole T1→T3 interval"; A0 defines "`RUN=$(mktemp -d /opt/data/profiles/architect/cache/scratch/p33run.XXXX)` … `CA=$RUN/ca/ca.crt`, `TOKEN` = the instance's `--token` value"; A1(ii) now points at "the §6 T1 gate row"; cause (c) now reads "evaluated ONLY when the CA is the certificate source, i.e. under step (2); a `--cert-file`/`--key-file` pair with a stray `--ca-dir /tmp/x` is not refused by (c)" | read-back | addressed |
+
+**Reconciled sentences (r2 R2) — one statement per question:**
+
+- live config under `require`: "the live container … PASSES `--ca-dir /data/runtime/ca` …, so under `require` it would take resolution step **(2)** … and it would START, not refuse" (§2) · "this refusal does not fire at T1" (§3 D-3b — kept, N5 satisfied: its antecedent is now the absent-`--ca-dir` refusal, not a refusal that fires) · "So §2 cause (a) does not fire at T1" (§9.1). Three sections, one answer.
+- allowlist: "the target allowlist is `100.64.0.0/10` … and nothing else" (§5.2) · "the live value becomes `--allowed-cidr 100.64.0.0/10` in **T4**'s compose Cmd (owner: operator)" (§5.2) · T4 change column and T4 gate (§6) · D-6 (§7) · §8 row. One value, one step, one owner.
+- bad leaf: "**A bad leaf is never its own refusal** … the refusal is cause (d) only when that re-issue cannot be written" (§2) · "**re-issue from the CA** (the ONLY recovery; never refuse on the old leaf)" (§3). No surviving "refuse on an unreadable leaf" text.
+- A5c: one scheme (https, `--cacert`) on all three legs; the tailnet address is a command output (`tailscale ip -4`), not an assumption.
+
+**Acceptance items of rework r2**
+
+| item | method | verdict |
+|---|---|---|
+| R1 each of the four findings addressed with the exact section changed | the r2 table above (id → section → quoted change) | 4/4 |
+| R2 §2 / §3 / §9.1 re-read for consistency, reconciled sentences quoted | "Reconciled sentences (r2 R2)" above | met — F1's sentence now agrees with §3 D-3b and §9.1 |
+| R3 grep of the design for `refuse` / `re-issue` / `allowed-cidr` shows no surviving contradiction | r2 grep: one rule per question; the only remaining refusal causes are (a)-(d), and "unreadable" appears only beside re-issue / cause (d) | met |
+| R4 §10 change table has one row per rework | this r2 table (F1, F2, F3, F4 + the N-notes row) | met |
+| R5 header | `reviewed_by: pending-P33-03R2`, `verdict: NEEDS-REVIEW`, `verdict_sha_of_head: 79e368d (graded by P33-03R; rework r2 commits on top — new main sha in the close report)` | met |
+
+P33-02 REWORK r2 — /opt/data/tmp/probe123/P33/P33_02.md · sha 79e368d · findings addressed 4/4 · open: host return-route without the dport-7701 MASQUERADE (A5b at T4)
