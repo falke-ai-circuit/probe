@@ -1,7 +1,10 @@
-.PHONY: build vet test cross clean windows check-build-matrix check-version-artifact
+.PHONY: build vet test cross server-arm64 clean windows check-build-matrix check-version-artifact
 
-GOCMD=/opt/data/go/bin/go1.23.12
-GO123=/opt/data/go/bin/go1.23.12
+# The pinned go1.23.12 toolchain lives under /opt/data/sdk on this container;
+# /opt/data/go/bin is kept as the fallback for hosts that still carry it
+# (P31-154 open item 3: make vet/build/cross died on the stale path).
+GO123:=$(shell [ -x /opt/data/sdk/go1.23.12/bin/go ] && echo /opt/data/sdk/go1.23.12/bin/go || echo /opt/data/go/bin/go1.23.12)
+GOCMD=$(GO123)
 GOBUILD=$(GOCMD) build
 GOVET=$(GOCMD) vet
 
@@ -21,6 +24,15 @@ cross: check-version-artifact
 	GOOS=windows GOARCH=amd64 $(GOBUILD) -ldflags "-X main.configB64=" -o ./build/probe-client-windows-amd64.exe ./cmd/probe-client/
 	GOOS=darwin GOARCH=amd64 $(GOBUILD) -o ./build/probe-client-darwin-amd64 ./cmd/probe-client/
 	GOOS=darwin GOARCH=arm64 $(GOBUILD) -o ./build/probe-client-darwin-arm64 ./cmd/probe-client/
+
+# server-arm64 builds the probe-server for a linux/arm64 peer (P36-03B: dietpi-arr,
+# a Pi 5). The client already had an arm64 target but the server did not, so a
+# server<->server test against an arm64 box had nothing to run. The server is pure
+# Go (no cgo imports), so CGO_ENABLED=0 yields a static binary with no host libc
+# dependency; GOARCH=arm64 applies to both the linked binary and the Go linker's
+# recorded build info.
+server-arm64:
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GOBUILD) -trimpath -o ./build/probe-server-linux-arm64 ./cmd/probe-server/
 
 clean:
 	rm -rf ./build/
