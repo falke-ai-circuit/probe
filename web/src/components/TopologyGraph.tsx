@@ -86,12 +86,17 @@ function NodeShape({ node, onClick, onDragStart }: {
     )
   }
 
-  // Agent = circle
+  // Client = circle (P36-01). Every probe client — a direct agent or one
+  // carried through a relay — paints as a CIRCLE with a filled core. The
+  // circle is the client's silhouette (the server keeps its wide rect, the
+  // relay its rounded square) and the core marks it on the hop rings; the
+  // core reuses the node's own colour, so no new colour enters the graph.
   const r = 22
   return (
-    <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart}>
+    <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart} data-node-kind="client">
       <circle cx={node.x} cy={node.y} r={r} fill="rgba(0,255,65,0.08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
         style={{ filter: `drop-shadow(${glow})` }} />
+      <circle cx={node.x} cy={node.y} r={7} fill={color} fillOpacity={active ? 0.35 : 0.15} />
       <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} fontFamily="monospace">{label}</text>
       {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
       {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
