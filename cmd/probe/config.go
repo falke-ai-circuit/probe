@@ -285,7 +285,11 @@ func (uc *UnifiedConfig) applyDefaults() {
 			uc.Server.RegistryPath = "/tmp/probe-registry.json"
 		}
 		if uc.Server.AllowedCIDR == "" {
-			uc.Server.AllowedCIDR = "100.64.0.0/10,10.10.10.0/24,172.16.0.0/12"
+			// P33-06B (design §5.2 / P33-06G N1): the supervisor/unified-config
+			// default must match the two entrypoint code defaults — tailnet
+			// only. The dropped 10.10.10.0/24 and 172.16.0.0/12 admitted the
+			// host's SNAT address and the Docker bridge ranges.
+			uc.Server.AllowedCIDR = "100.64.0.0/10"
 		}
 		if uc.Server.EnrollmentPath == "" {
 			uc.Server.EnrollmentPath = "/tmp/probe-enrollment.json"
