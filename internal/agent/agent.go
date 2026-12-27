@@ -585,14 +585,14 @@ func (a *Agent) runOutbound() error {
 	for {
 		i := a.startCandidate()
 		// Single target: dial cfg.URL exactly as before (the field is the
-		// active target and existing callers/tests mutate it). A list in force
-		// dials the walked candidate and keeps cfg.URL equal to it.
+		// active target and existing callers/tests mutate it) with the same
+		// 10s bound. A list in force dials the walked candidate (candIdx is
+		// moved only by hopTo) with the walk's per-candidate bound.
 		targetURL := a.cfg.URL
 		if len(a.cfg.Targets) > 1 {
-			a.setActiveCandidate(i)
 			targetURL = a.cfg.Targets[i].URL
 		}
-		conn, err := protocol.DialWithTimeout(targetURL, a.cfg.CertPath, a.cfg.ClientCertFile, a.cfg.ClientKeyFile, a.cfg.Token, a.candidateTimeout())
+		conn, err := protocol.DialWithTimeout(targetURL, a.cfg.CertPath, a.cfg.ClientCertFile, a.cfg.ClientKeyFile, a.cfg.Token, a.dialBound())
 		if isUnauthorizedDialErr(err) {
 			// P19-04: the server answered the handshake with 401 — the
 			// presented token is dead. NEVER a silent retry of the same
@@ -626,8 +626,7 @@ func (a *Agent) runOutbound() error {
 			a.failStreak++
 			if a.advanceOnFailure(false, err) {
 				if next := a.nextCandidate(i); next != i {
-					a.emitHop(i, next, err, a.backoffAttempt)
-					a.setActiveCandidate(next)
+					a.hopTo(i, next, err, a.backoffAttempt)
 					if a.failStreak%len(a.cfg.Targets) != 0 {
 						// one pass through the candidate list per backoff step
 						continue
@@ -730,8 +729,7 @@ func (a *Agent) runOutbound() error {
 		// nothing changes.
 		if a.advanceOnFailure(refused, errSessionDropped) {
 			if next := a.nextCandidate(i); next != i {
-				a.emitHop(i, next, errSessionDropped, a.backoffAttempt)
-				a.setActiveCandidate(next)
+				a.hopTo(i, next, errSessionDropped, a.backoffAttempt)
 			}
 		}
 		select {

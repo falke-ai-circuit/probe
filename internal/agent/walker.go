@@ -124,6 +124,20 @@ func (a *Agent) initCandidateStateLocked() {
 	}
 }
 
+// singleTargetDialTimeout is the pre-P32-05 per-attempt upgrade bound for a
+// one-candidate config (protocol.Dial's HandshakeTimeout). P32-05R F2: the walk
+// must not shorten it; only a candidate LIST walks with the shorter bound.
+const singleTargetDialTimeout = 10 * time.Second
+
+// dialBound is the upgrade bound for the attempt about to be made: the
+// unchanged 10s for a single target, the walk's per-candidate bound otherwise.
+func (a *Agent) dialBound() time.Duration {
+	if len(a.cfg.Targets) <= 1 {
+		return singleTargetDialTimeout
+	}
+	return a.candidateTimeout()
+}
+
 // candidateTimeout is the per-candidate upgrade bound in force.
 func (a *Agent) candidateTimeout() time.Duration {
 	if a.candidateDialTimeout > 0 {
@@ -201,8 +215,9 @@ func (a *Agent) candidateAvailableLocked(i int, now time.Time) bool {
 // nextCandidate is the walk step: from candidate `from`, the next candidate in
 // list order that is not down, wrapping from the last to index 0 (the relay's
 // "re-entered from the top", one arithmetic rule). When every candidate is
-// down the next index is returned anyway — the cooldown suppresses a known-dead
-// candidate only while another is available; a full pass must still happen.
+// down the walk still rotates by one: the cooldown suppresses a known-dead
+// candidate only while another is available, and a full pass must still
+// happen. Every index change goes through hopTo, so the rotation is logged.
 func (a *Agent) nextCandidate(from int) int {
 	a.candMu.Lock()
 	defer a.candMu.Unlock()
@@ -212,44 +227,45 @@ func (a *Agent) nextCandidate(from int) int {
 		return 0
 	}
 	now := time.Now()
-	for k := 1; k <= n; k++ {
+	// pass 1: any candidate other than `from` that is available
+	for k := 1; k < n; k++ {
 		j := (from + k) % n
-		if j == from {
-			// came all the way round: the only candidate left is the one that
-			// just failed. Returning it would be "advance" without movement.
-			break
-		}
 		if a.candidateAvailableLocked(j, now) {
 			return j
 		}
 	}
-	return from
+	// nothing else is available: stay on `from` while it is still usable
+	// (a single live candidate is not hopped away from just because it dropped).
+	if a.candidateAvailableLocked(from, now) {
+		return from
+	}
+	// every candidate is down: rotate by one so the walk keeps moving; the
+	// caller hops through hopTo and the change is logged.
+	return (from + 1) % n
 }
 
-// startCandidate picks the index the loop dials next. The active index wins if
-// it is available; otherwise the walk moves forward to the first available
-// candidate. For a single-target config it is always 0 and nothing changes.
+// startCandidate is READ-ONLY: it reports the index the loop dials next but
+// never changes candIdx. The active candidate is where the last hop put it;
+// hopTo is the only mover (F1, P32-05R). A single-target config is always 0.
 func (a *Agent) startCandidate() int {
 	a.candMu.Lock()
 	defer a.candMu.Unlock()
 	a.initCandidateStateLocked()
-	n := len(a.cfg.Targets)
-	if n <= 1 {
+	if len(a.cfg.Targets) <= 1 {
 		return 0
 	}
-	now := time.Now()
-	if a.candidateAvailableLocked(a.candIdx, now) {
-		return a.candIdx
-	}
-	for k := 1; k < n; k++ {
-		j := (a.candIdx + k) % n
-		if a.candidateAvailableLocked(j, now) {
-			a.candIdx = j
-			return j
-		}
-	}
-	a.candIdx = (a.candIdx + 1) % n
 	return a.candIdx
+}
+
+// hopTo is the ONLY place the active candidate index changes (after the first
+// dial). It logs the [failover] line and counts the hop, so an index change is
+// never silent; from == to is a no-op.
+func (a *Agent) hopTo(from, to int, err error, attempts int) {
+	if from == to || to < 0 || to >= len(a.cfg.Targets) {
+		return
+	}
+	a.emitHop(from, to, err, attempts)
+	a.setActiveCandidate(to)
 }
 
 // setActiveCandidate records i as the active candidate and keeps cfg.URL equal
@@ -312,8 +328,12 @@ func (a *Agent) emitHop(from, to int, err error, attempts int) {
 	if from >= 0 && from < len(a.cfg.Targets) {
 		fromURL = a.cfg.Targets[from].URL
 	}
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
 	log.Printf("[failover] hop=%d agent=%s from_index=%d to_index=%d from=%s to=%s trigger=transport attempts=%d err=%q",
-		hop, a.cfg.Name, from, to, fromURL, toURL, attempts, err.Error())
+		hop, a.cfg.Name, from, to, fromURL, toURL, attempts, msg)
 }
 
 // FailoverHops returns the number of candidate hops this process has taken.
