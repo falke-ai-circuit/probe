@@ -197,11 +197,12 @@ type secClientState struct {
 	// live is the session negotiated on the CURRENT socket, nil when this
 	// connection is plaintext.
 	live *sealedClientSession
-	// unsupported is set once a peer has failed to answer an offer. It stops
-	// this process offering again: the answer cannot change for a peer that
-	// speaks no sealing, and re-offering would cost a phantom registration on
-	// every reconnect.
-	unsupported bool
+	// unsupportedFor records, PER CANDIDATE URL, that the peer at that URL did
+	// not answer a sealed offer (or refused it): a fact about THAT endpoint,
+	// not about this process. Keyed by activeTarget().URL. P32-06 (design §3.3):
+	// a dual-mode refusal on candidate 0 must not make candidate 1 register
+	// plaintext with its own pin unchecked.
+	unsupportedFor map[string]bool
 	// refusals is how many offers this process has had refused, for the log.
 	refusals int
 }
@@ -653,8 +654,9 @@ func (a *Agent) openSealed(conn *websocket.Conn) (*sealedClientSession, error) {
 		return nil, nil // off: no offer, no key read, no frame
 	}
 	st := a.agentSec()
+	candURL := a.activeTarget().URL
 	st.mu.Lock()
-	skip := st.unsupported
+	skip := st.unsupportedFor[candURL]
 	st.mu.Unlock()
 	if skip {
 		if posture == AgentSecRequire {
@@ -668,9 +670,12 @@ func (a *Agent) openSealed(conn *websocket.Conn) (*sealedClientSession, error) {
 
 	rec, err := a.offerSealedHandshake(conn)
 	if err == nil {
-		st.mu.Lock()
+		// live is guarded by a.secMu everywhere else (SecState, liveL3,
+		// writeRegistration, clearSealedSession); st.mu guards the per-candidate
+		// facts (unsupportedFor, refusals, identity), NOT the live label.
+		a.secMu.Lock()
 		st.live = rec
-		st.mu.Unlock()
+		a.secMu.Unlock()
 		return rec, nil
 	}
 	var refusal *SealedRefusal
@@ -679,7 +684,10 @@ func (a *Agent) openSealed(conn *websocket.Conn) (*sealedClientSession, error) {
 		// socket — the old server registered a phantom fallback row from our hello
 		// and its own teardown drops it — and remember the fact.
 		st.mu.Lock()
-		st.unsupported = true
+		if st.unsupportedFor == nil {
+			st.unsupportedFor = map[string]bool{}
+		}
+		st.unsupportedFor[candURL] = true
 		st.mu.Unlock()
 		_ = conn.Close()
 		if posture == AgentSecRequire {
@@ -698,7 +706,10 @@ func (a *Agent) openSealed(conn *websocket.Conn) (*sealedClientSession, error) {
 		return nil, refusal
 	}
 	st.mu.Lock()
-	st.unsupported = true
+	if st.unsupportedFor == nil {
+		st.unsupportedFor = map[string]bool{}
+	}
+	st.unsupportedFor[candURL] = true
 	st.mu.Unlock()
 	log.Printf("[agent-sec] server REFUSED the sealed handshake: %s — %s; posture=%s, so this agent will reconnect plaintext (the session is NOT sealed and says so)", refusal.Code, refusal.Reason, posture)
 	return nil, errFallbackPlaintext

@@ -56,6 +56,13 @@ func ClassifyDialFailure(err error) failureClass {
 	if isUnauthorizedDialErr(err) {
 		return failurePolicy
 	}
+	var sref *SealedRefusal
+	if errors.As(err, &sref) {
+		// Design §2.2: a sealed-handshake refusal (missing/mismatched pin, a
+		// peer that answers a posture with a code) is a POLICY answer, never a
+		// transport fault — the walk must not move past it.
+		return failurePolicy
+	}
 	var certErr *tls.CertificateVerificationError
 	if errors.As(err, &certErr) {
 		return failurePolicy
