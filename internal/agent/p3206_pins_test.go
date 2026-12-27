@@ -58,6 +58,13 @@ type p3206SealedPeer struct {
 	// client falls back plaintext and then loses the link (a transport drop).
 	refuseOnce bool
 	refused    atomic.Bool
+	// silentOnce (P32-09F F3): answer the FIRST sec_hello by closing without a
+	// word — the v1.20.5 peer that ignores the offer. The next plaintext
+	// connection is read and dropped, giving the walk a transport reason to
+	// move on. Used by the per-candidate `unsupportedFor` cell because a NAMED
+	// refusal on a pinned candidate now fails closed under `dual`.
+	silentOnce bool
+	silenced   atomic.Bool
 }
 
 func p3206StartPeer(t *testing.T, k1 session.Identity, serverID string, refuseOnce bool) (*p3206SealedPeer, string) {
@@ -98,9 +105,20 @@ func p3206Serve(conn *websocket.Conn, p *p3206SealedPeer) {
 				// to move to the next candidate.
 				return
 			}
+			if p.silentOnce && p.silenced.Load() {
+				// plaintext after a silent (no answer) offer: drop the link so
+				// the walk has a transport reason to move on.
+				return
+			}
 			continue
 		}
 		p.hellos.Add(1)
+		if p.silentOnce {
+			// no answer at all: close the socket; the client's offer times out
+			// as errSealedNoAnswer and `dual` records the candidate unsupported.
+			p.silenced.Store(true)
+			return
+		}
 		if p.refuseOnce && !p.refused.Swap(true) {
 			_ = conn.WriteMessage(websocket.TextMessage, mustJSONEnv(protocol.Envelope{
 				Type:  "error",
@@ -374,15 +392,23 @@ func TestP3206_HopCandidate1PinMismatchRefused(t *testing.T) {
 	t.Logf("hop pin mismatch: %s %v (cand1 hellos=%d)", code, err, peerB.hellos.Load())
 }
 
-// Cell 3 — dual: candidate 0 refuses the sealed offer, falls back plaintext,
-// then the link drops → hop to candidate 1, which MUST get its own sec_hello
-// and seal against its own pin. Fails on a process-wide `unsupported` bool
-// (candidate 1 would be skipped and register plaintext with its pin unchecked).
+// Cell 3 — dual: candidate 0 does not answer the sealed offer (the old-server
+// case), falls back plaintext, then the link drops → hop to candidate 1, which
+// MUST get its own sec_hello and seal against its own pin. Fails on a
+// process-wide `unsupported` bool (candidate 1 would be skipped and register
+// plaintext with its pin unchecked).
+//
+// P32-09F F3 changed the NAMED-refusal half of this rig: a peer that answers
+// the offer with a refusal on a PINNED candidate now fails closed under dual
+// (never falls back plaintext) — that is TestP3209F_F3_DualPinnedRefusalFailsClosed.
+// The per-candidate `unsupportedFor` map is measured here through the
+// silent-peer path, which still falls back for `dual`.
 func TestP3206_DualRefusalDoesNotLeakAcrossCandidates(t *testing.T) {
 	p3110aShortWait(t)
 	k1a := p3206Identity(t, "srv-a", 7)
 	k1b := p3206Identity(t, "srv-b", 8)
-	peerA, urlA := p3206StartPeer(t, k1a, "p3206-srv-a", true)
+	peerA, urlA := p3206StartPeer(t, k1a, "p3206-srv-a", false)
+	peerA.silentOnce = true
 	peerB, urlB := p3206StartPeer(t, k1b, "p3206-srv-b", false)
 
 	a := p3206Agent(t,

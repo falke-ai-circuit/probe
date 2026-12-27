@@ -293,6 +293,9 @@ func (a *Agent) setActiveCandidate(i int) {
 	a.candMu.Unlock()
 	a.mu.Lock()
 	a.cfg.URL = url
+	// P32-09F F2: the index actually changed — the walk-ending refusal latch
+	// belongs to the candidate that refused, not to the new one.
+	a.refusalEndsWalk = false
 	a.mu.Unlock()
 }
 
@@ -315,7 +318,7 @@ func (a *Agent) activeCandidateIndex() int {
 // BOTH HOP SITES of runOutbound — the dial-failure site and the drop site.
 // There is no third place that changes the candidate index.
 func (a *Agent) advanceOnFailure(refused bool, err error) bool {
-	if refused {
+	if refused || a.refusalEndsWalkActive() {
 		return false
 	}
 	if len(a.cfg.Targets) <= 1 {
@@ -325,6 +328,27 @@ func (a *Agent) advanceOnFailure(refused bool, err error) bool {
 		return false
 	}
 	return ClassifyDialFailure(err) == failureTransport
+}
+
+// refusalEndsWalkActive reports whether a policy refusal latched on the
+// current candidate still ends the walk there (P32-09F F2, design §2.3). The
+// momentary policyRefused latch is cleared by takePolicyRefused on the next
+// loop iteration; this one persists until the candidate index changes or a
+// session the peer admitted lifts it, so a later transport failure on the SAME
+// candidate cannot advance the walk.
+func (a *Agent) refusalEndsWalkActive() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.refusalEndsWalk
+}
+
+// clearRefusalEndsWalk lifts the walk-ending latch: called when the candidate
+// index changes (setActiveCandidate) or a session the peer admitted carried no
+// refusal (runOutbound after handleConnection).
+func (a *Agent) clearRefusalEndsWalk() {
+	a.mu.Lock()
+	a.refusalEndsWalk = false
+	a.mu.Unlock()
 }
 
 // emitHop writes the one failover line for an index change. A hop is never

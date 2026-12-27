@@ -91,6 +91,15 @@ func IsForwardRefusalCode(code string) bool {
 	return strings.HasPrefix(code, "FORWARD_")
 }
 
+// IsPeerRefusalCode reports whether code belongs to the PEER_* refusal family
+// (P32-02 design §2.1 P1/P2): the peer refused this client (e.g.
+// PEER_ADMITTED_DENIED, PEER_SEC_REQUIRED). One prefix classifier, no
+// combinator — a combinator would shadow the FORWARD_* branch that prints the
+// admission-refused line with its limit/current detail.
+func IsPeerRefusalCode(code string) bool {
+	return strings.HasPrefix(code, "PEER_")
+}
+
 // IsTerminalRefusalCode reports whether a refusal code is a POSTURE statement
 // rather than a transient admission decision: the peer is telling this client
 // that the shape of its configuration is not acceptable at this endpoint.

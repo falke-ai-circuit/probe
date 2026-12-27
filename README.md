@@ -102,6 +102,16 @@ EOF
 #   ],
 #   "token": "your-auth-token"
 # }
+#
+# Sealed sessions (`agent_sec` = `dual` | `require`): a `servers[]` entry with no
+# pin is rejected before any dial — a sealed session is verified against the
+# PINNED key, never against the key the peer presents. Under `dual`, a pinned
+# candidate whose sealed handshake is REFUSED (pin mismatch, peer error) never
+# falls back to plaintext: the agent fails closed. Only a peer that does not
+# answer the offer at all (a pre-seal server) is dialled in the clear, and that
+# per-candidate exception stays with that candidate. A `PEER_*` refusal frame
+# (`PEER_ADMITTED_DENIED`, `PEER_SEC_REQUIRED`) is a policy refusal: the walk
+# ends at that candidate, it never advances to the next server.
 
 # Run the agent with the config file
 ./cmd/probe-client/probe-client --config probe-client.json

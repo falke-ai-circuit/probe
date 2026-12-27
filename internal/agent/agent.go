@@ -306,6 +306,14 @@ type Agent struct {
 	// change. The reconnect loop applies a floor to these instead of the
 	// ordinary first-attempt delay.
 	policyRefusalTerminal bool
+	// P32-09F F2 (design §2.3): a policy refusal on candidate i ENDS THE WALK
+	// at candidate i. policyRefused is momentary — takePolicyRefused clears it
+	// on the next loop iteration — so this latch persists the decision: set
+	// when policyRefusalLine latches a refusal, read by advanceOnFailure at
+	// both hop sites regardless of the `refused` argument, cleared only when
+	// the candidate index actually changes or a session the peer admitted
+	// (no refusal latched) lifts it. Guarded by mu.
+	refusalEndsWalk bool
 	// P31-173: the wire code of the most recent policy refusal the read path
 	// classified (policyRefusalLine). Unlike policyRefused/policyRefusalTerminal
 	// this latch is never cleared by the reconnect loop, so a caller can wait
@@ -716,6 +724,12 @@ func (a *Agent) runOutbound() error {
 		// was undecodable, this branch never ran, and the client redialed at
 		// zero delay (~1,600 dials/s measured).
 		refused, terminal := a.takePolicyRefused()
+		if !refused {
+			// P32-09F F2: this session carried no policy refusal — the peer
+			// admitted it, so a walk-ending latch from an earlier refusal is
+			// lifted (design §2.3).
+			a.clearRefusalEndsWalk()
+		}
 		if refused {
 			a.backoffAttempt++
 			backoff := a.computeBackoff()
@@ -1064,6 +1078,14 @@ func policyRefusalLine(env protocol.Envelope) (string, bool) {
 		return fmt.Sprintf("[policy] terminal refusal: %s — %s; %s",
 			env.Error.Code, env.Error.Message, remediation), true
 	}
+	// P32-09F F1 (design §2.1 P1/P2): the PEER_* family is a policy refusal
+	// too. Without this branch a PEER_ADMITTED_DENIED frame fell through the
+	// FORWARD_* guard below as "not a refusal", the following close was
+	// classified transport, and the walk hopped to the next candidate.
+	if protocol.IsPeerRefusalCode(env.Error.Code) {
+		return fmt.Sprintf("[policy] refusal: %s — %s; refused by policy, not a handshake/auth/TLS failure",
+			env.Error.Code, env.Error.Message), true
+	}
 	if !protocol.IsForwardRefusalCode(env.Error.Code) {
 		return "", false
 	}
@@ -1110,6 +1132,9 @@ func (a *Agent) handleCommand(conn *websocket.Conn, env protocol.Envelope) {
 		a.policyRefusalTerminal = protocol.IsTerminalRefusalCode(env.Error.Code)
 		a.policyRefusalCode = env.Error.Code
 		a.policyRefusalCodeTerminal = a.policyRefusalTerminal
+		// P32-09F F2: the refusal ends the walk at this candidate until the
+		// index changes or a session the peer admits lifts it.
+		a.refusalEndsWalk = true
 		a.mu.Unlock()
 		return
 	}

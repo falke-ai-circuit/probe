@@ -702,7 +702,12 @@ func (a *Agent) openSealed(conn *websocket.Conn) (*sealedClientSession, error) {
 	st.refusals++
 	st.mu.Unlock()
 	_ = conn.Close()
-	if posture == AgentSecRequire {
+	// P32-09F F3 (§14.4 ruling): a candidate that carries a pin never gets a
+	// plaintext session after its sealed handshake was REFUSED. A pin binds
+	// the peer's K1; falling back to plaintext on a mismatch would make the
+	// pin advisory under `dual`. The silent-peer fallback above stays: a peer
+	// that does not answer the offer is the old-server compatibility case.
+	if posture == AgentSecRequire || strings.TrimSpace(a.activeTarget().Pin) != "" {
 		return nil, refusal
 	}
 	st.mu.Lock()
