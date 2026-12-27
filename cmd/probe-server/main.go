@@ -43,7 +43,8 @@ func main() {
 	filesDir := flag.String("files-dir", "", "managed artifacts directory for builds, downloads, transfers and updates — must live on a persistent volume (default: PROBE_FILES_DIR env or /data/files)")
 	filesKeep := flag.Int("files-keep", 0, "artifacts retained per (agent|name) (default: PROBE_FILES_KEEP env or 5)")
 	profilesPath := flag.String("profiles-db", "", "build profiles file path (default: PROBE_PROFILES_DB env or /tmp/probe-profiles.json)")
-	allowedCIDR := flag.String("allowed-cidr", "100.64.0.0/10,10.10.10.0/24,172.16.0.0/12", "CIDR ranges allowed for WebUI/API HTTP routes (default: Tailscale 100.64.0.0/10 + subnet-routed 10.10.10.0/24 + Docker bridges 172.16.0.0/12). Comma-separated for multiple. /ws is always open from any IP. Set to 0.0.0.0/0 to disable.")
+	allowedCIDR := flag.String("allowed-cidr", "100.64.0.0/10", "CIDR ranges allowed for WebUI/API HTTP routes (default: Tailscale 100.64.0.0/10). Comma-separated for multiple. /ws is always open from any IP. Set to 0.0.0.0/0 to disable.")
+	trustedProxyCIDR := flag.String("trusted-proxy-cidr", "", "comma-separated CIDRs of peers whose X-Forwarded-For header is trusted (default empty: the header is NEVER read — the peer address from RemoteAddr is the only source). A request from an untrusted peer that carries the header is evaluated as its own address and logged: [server] IP filter: ignoring X-Forwarded-For ...")
 	adminPassword := flag.String("admin-password", "", "password for the default admin operator created on startup if no operators exist")
 	operatorPath := flag.String("operator-db", "", "operator database file path (default: PROBE_OPERATOR_DB env or /tmp/probe-operators.json)")
 	relayStatus := flag.String("relay-status", "", "loopback address (host:port) of the relay serving this server's uplink; enables the uplink edge in /api/v1/topology (default: PROBE_RELAY_STATUS env). Empty = no uplink configured.")
@@ -321,6 +322,7 @@ func main() {
 	srv.SetProfilesPath(*profilesPath)
 	srv.SetOperatorPath(*operatorPath)
 	srv.SetAllowedCIDR(*allowedCIDR)
+	srv.SetTrustedProxyCIDR(*trustedProxyCIDR)
 
 	// Configure VirusTotal scanner if API key is provided.
 	if *vtAPIKey != "" {

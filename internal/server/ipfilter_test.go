@@ -121,7 +121,10 @@ func TestIPFilter_TailscaleAllowed(t *testing.T) {
 	}
 }
 
-// TestIPFilter_XForwardedFor verifies that X-Forwarded-For is parsed.
+// TestIPFilter_XForwardedFor verifies that X-Forwarded-For is NOT parsed from an
+// untrusted peer (P33-06, design §5.1): 127.0.0.1 + X-Forwarded-For: 8.8.8.8 is
+// evaluated as 127.0.0.1 (localhost → allowed) and the header is logged as
+// ignored. Header trust for a configured proxy lives in TestP33_05_TrustedProxy.
 func TestIPFilter_XForwardedFor(t *testing.T) {
 	srv := NewServer("127.0.0.1:0", "tok", "")
 	srv.SetAllowedCIDR("100.64.0.0/10")
@@ -131,18 +134,19 @@ func TestIPFilter_XForwardedFor(t *testing.T) {
 		called = true
 	}))
 
-	// Request from 127.0.0.1 but XFF says 8.8.8.8 → should be blocked.
+	// Request from 127.0.0.1 with XFF 8.8.8.8 → the header is ignored, the
+	// peer is localhost → allowed.
 	req := httptest.NewRequest("GET", "/api/v1/health", nil)
 	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set("X-Forwarded-For", "8.8.8.8")
 	rec := httptest.NewRecorder()
 	mw.ServeHTTP(rec, req)
 
-	if called {
-		t.Error("handler should NOT be called when XFF IP is blocked")
+	if !called {
+		t.Error("handler should be called: an untrusted X-Forwarded-For must be ignored and the peer 127.0.0.1 is allowed")
 	}
-	if rec.Code != http.StatusForbidden {
-		t.Errorf("expected 403, got %d", rec.Code)
+	if rec.Code != 200 {
+		t.Errorf("expected 200, got %d", rec.Code)
 	}
 }
 

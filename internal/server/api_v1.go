@@ -809,7 +809,7 @@ func (s *Server) handleV1DeleteOperator(w http.ResponseWriter, r *http.Request) 
 // Security: login attempts are rate-limited per IP (5 failures in 5 min →
 // 15-min lockout). Every attempt is recorded in the audit log.
 func (s *Server) handleV1Login(w http.ResponseWriter, r *http.Request) {
-	sourceIP := clientIP(r)
+	sourceIP := s.clientIP(r)
 	userAgent := r.Header.Get("User-Agent")
 
 	// Check IP lockout from previous failures.

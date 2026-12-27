@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -245,6 +246,11 @@ type Server struct {
 	// When empty or "0.0.0.0/0", filtering is disabled (allow all).
 	allowedCIDRs   []*net.IPNet // user CIDRs + localhost
 	ipFilterActive bool
+
+	// P33-06 (§5.1, D-5): peers whose X-Forwarded-For header is honoured.
+	// Empty (the default) = the header is never read; the peer address from
+	// r.RemoteAddr is the only source. Set via SetTrustedProxyCIDR.
+	trustedProxyCIDRs []*net.IPNet
 
 	// IP blacklist: blocks specific IPs/CIDRs from ALL routes (including /ws).
 	blacklistMu      sync.RWMutex
@@ -713,24 +719,114 @@ func (s *Server) SetAllowedCIDR(cidr string) {
 	log.Printf("[server] IP filtering enabled: allowed CIDRs %s (+ localhost)", cidr)
 }
 
-// clientIP extracts the client IP from a request, preferring X-Forwarded-For
-// (for proxy setups) over r.RemoteAddr.
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		// Use the first IP in the list (closest to the client).
-		for _, ip := range strings.Split(xff, ",") {
-			ip = strings.TrimSpace(ip)
-			if ip != "" {
-				return ip
-			}
-		}
-	}
+// clientIP extracts the client IP from a request: the host part of
+// r.RemoteAddr.
+//
+// P33-06 (§5.1 of the P33-02 TLS design, D-5): X-Forwarded-For is a header the
+// caller chooses, so it is consulted ONLY when the peer itself (the
+// RemoteAddr host) is inside --trusted-proxy-cidr (SetTrustedProxyCIDR). With
+// the default (empty trusted set) the header is never read: an untrusted
+// request that carries it is evaluated as its own address and one log line
+// names the dropped value and the peer it came from.
+func (s *Server) clientIP(r *http.Request) string {
 	// Strip port from RemoteAddr.
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	xff := r.Header.Get("X-Forwarded-For")
+	if xff == "" {
+		return host
+	}
+	if !s.isTrustedProxy(host) {
+		warnIgnoredXFF(r, xff, host)
+		return host
+	}
+	// A trusted peer's header: use the first IP in the list (closest to the
+	// client).
+	for _, ip := range strings.Split(xff, ",") {
+		ip = strings.TrimSpace(ip)
+		if ip != "" {
+			return ip
+		}
 	}
 	return host
+}
+
+// SetTrustedProxyCIDR configures the peers whose X-Forwarded-For header
+// clientIP honours (P33-06, §5.1). Comma-separated CIDRs, same parsing rules
+// as SetAllowedCIDR. Empty (the default) means the header is NEVER read.
+// Must be called before Start/StartTLS.
+func (s *Server) SetTrustedProxyCIDR(cidr string) {
+	s.trustedProxyCIDRs = nil
+	for _, c := range strings.Split(cidr, ",") {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		// A bare IP is a single-host CIDR: the design's own example is
+		// --trusted-proxy-cidr 10.10.10.1 (no mask).
+		if !strings.Contains(c, "/") {
+			if ip := net.ParseIP(c); ip != nil {
+				if ip.To4() != nil {
+					c += "/32"
+				} else {
+					c += "/128"
+				}
+			}
+		}
+		_, ipNet, err := net.ParseCIDR(c)
+		if err != nil {
+			log.Printf("[server] WARNING: invalid --trusted-proxy-cidr %q: %v — skipping", c, err)
+			continue
+		}
+		s.trustedProxyCIDRs = append(s.trustedProxyCIDRs, ipNet)
+	}
+	if len(s.trustedProxyCIDRs) > 0 {
+		log.Printf("[server] IP filter: trusting X-Forwarded-For from proxies in %s", cidr)
+	}
+}
+
+// isTrustedProxy reports whether host (a bare IP) is inside
+// --trusted-proxy-cidr. An empty set trusts nobody.
+func (s *Server) isTrustedProxy(host string) bool {
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	for _, cidr := range s.trustedProxyCIDRs {
+		if cidr.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// xffWarnOnceKey carries a per-request flag through the middleware chain so the
+// "ignoring X-Forwarded-For" line is emitted at most once per request even
+// though clientIP is called by more than one layer (blacklist, IP filter, the
+// login handler).
+type xffWarnOnceKey struct{}
+
+// withXFFWarnOnce attaches the per-request flag when the request carries the
+// header. Called by the outermost middleware so every inner layer sees the same
+// flag.
+func withXFFWarnOnce(r *http.Request) *http.Request {
+	if r.Header.Get("X-Forwarded-For") == "" {
+		return r
+	}
+	return r.WithContext(context.WithValue(r.Context(), xffWarnOnceKey{}, &atomic.Bool{}))
+}
+
+// warnIgnoredXFF logs, at most once per request, that a client-supplied header
+// was dropped because the peer is not in --trusted-proxy-cidr.
+func warnIgnoredXFF(r *http.Request, xff, host string) {
+	if st, ok := r.Context().Value(xffWarnOnceKey{}).(*atomic.Bool); ok && st != nil {
+		if !st.CompareAndSwap(false, true) {
+			return
+		}
+	}
+	log.Printf("[server] IP filter: ignoring X-Forwarded-For %q from untrusted peer %s", xff, host)
 }
 
 // isIPAllowed checks whether the given IP is within any allowed CIDR
@@ -766,7 +862,7 @@ func (s *Server) ipFilterMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		ip := clientIP(r)
+		ip := s.clientIP(r)
 		if !s.isIPAllowed(ip) {
 			log.Printf("[server] IP filter: 403 %s for %s", ip, r.URL.Path)
 			http.Error(w, "forbidden", http.StatusForbidden)

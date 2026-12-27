@@ -102,7 +102,7 @@ func (s *Server) isBlacklisted(ipStr string) bool {
 // and before any route-specific handler.
 func (s *Server) blacklistMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := clientIP(r)
+		ip := s.clientIP(r)
 		if s.isBlacklisted(ip) {
 			log.Printf("[server] IP blacklist: 403 %s for %s", ip, r.URL.Path)
 			http.Error(w, "forbidden", http.StatusForbidden)
@@ -120,6 +120,10 @@ func (s *Server) blacklistMiddleware(next http.Handler) http.Handler {
 // These prevent content-type sniffing, clickjacking, and enforce HTTPS.
 func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// P33-06: this is the outermost layer — attach the per-request
+		// "ignored X-Forwarded-For already logged" flag here so the blacklist,
+		// IP filter and login handler share one warning per request.
+		r = withXFFWarnOnce(r)
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")

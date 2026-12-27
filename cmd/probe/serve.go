@@ -38,7 +38,8 @@ func runServe(args []string) {
 	builderGoPath := fs.String("builder-go", "", "path to the go binary for agent cross-compilation (default: /opt/data/go/bin/go1.23.12)")
 	builderSource := fs.String("builder-source", "", "path to the probe-client package for cross-compilation (default: ./cmd/probe-client/)")
 	profilesPath := fs.String("profiles-db", "", "build profiles file path (default: PROBE_PROFILES_DB env or /tmp/probe-profiles.json)")
-	allowedCIDR := fs.String("allowed-cidr", "100.64.0.0/10,10.10.10.0/24,172.16.0.0/12", "CIDR ranges allowed for WebUI/API HTTP routes (default: Tailscale 100.64.0.0/10 + subnet-routed 10.10.10.0/24 + Docker bridges 172.16.0.0/12). Comma-separated for multiple. /ws is always open from any IP. Set to 0.0.0.0/0 to disable.")
+	allowedCIDR := fs.String("allowed-cidr", "100.64.0.0/10", "CIDR ranges allowed for WebUI/API HTTP routes (default: Tailscale 100.64.0.0/10). Comma-separated for multiple. /ws is always open from any IP. Set to 0.0.0.0/0 to disable.")
+	trustedProxyCIDR := fs.String("trusted-proxy-cidr", "", "comma-separated CIDRs of peers whose X-Forwarded-For header is trusted (default empty: the header is NEVER read — the peer address from RemoteAddr is the only source). A request from an untrusted peer that carries the header is evaluated as its own address and logged: [server] IP filter: ignoring X-Forwarded-For ...")
 	blacklistCIDR := fs.String("blacklist-cidr", "", "Comma-separated CIDR ranges to block from ALL routes including /ws (e.g., \"1.2.3.0/24,5.6.7.8/32\"). Blocks known-bad IPs from connecting.")
 	auditLogPath := fs.String("audit-log", "", "Path to audit log file (JSONL format). Logs every command, login, and access decision. Default: /tmp/probe-audit.jsonl")
 	flowsPath := fs.String("flows-path", "", "Path to flow definitions JSON file (persistent). Default: /data/runtime/flows.json. Created if missing.")
@@ -297,6 +298,7 @@ func runServe(args []string) {
 	srv.SetProfilesPath(*profilesPath)
 	srv.SetOperatorPath(*operatorPath)
 	srv.SetAllowedCIDR(*allowedCIDR)
+	srv.SetTrustedProxyCIDR(*trustedProxyCIDR)
 
 	// Configure audit logging (every command, login, and access decision).
 	srv.SetAuditPath(*auditLogPath)
