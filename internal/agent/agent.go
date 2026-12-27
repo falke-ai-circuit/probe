@@ -383,6 +383,29 @@ type Agent struct {
 	// own mutex guards its contents.
 	secMu sync.Mutex
 	sec   *secClientState
+
+	// P32-05: the candidate walker's per-candidate health record (walker.go).
+	// candState is index-aligned with cfg.Targets: how many times each
+	// candidate was dialled, why it last failed, and until when it is marked
+	// down. candIdx is the active candidate — 0 before the first walk step, so
+	// a single-target config reads exactly as it did.
+	candMu    sync.Mutex
+	candState []candidateHealth
+	candIdx   int
+	// failStreak counts failed candidate dials in the current walk; a full pass
+	// through the list (failStreak % len == 0) earns one backoff step, so a
+	// dead list cannot spin.
+	failStreak int
+
+	// P32-05: failover telemetry — one [failover] hop= line per index change.
+	hopMu        sync.Mutex
+	failoverHops int
+
+	// P32-05: per-candidate dial bound and down-cooldown. Zero means the
+	// package defaults (candidateDialTimeoutDefault / candidateCooldownDefault).
+	// Test seams: the walk cells set them short.
+	candidateDialTimeout time.Duration
+	candCooldown         time.Duration
 }
 
 // writeMessage sends a WebSocket message with write mutex protection.
@@ -552,8 +575,24 @@ func (a *Agent) Run() error {
 
 func (a *Agent) runOutbound() error {
 	log.Printf("Connecting to %s (mode: outbound)", a.cfg.URL)
+	// P32-05: the candidate walk. A single-target config has one candidate:
+	// startCandidate() is always 0, advanceOnFailure is false, and every branch
+	// below behaves exactly as it did before the walk existed.
+	a.initCandidateState()
+	if len(a.cfg.Targets) > 1 {
+		log.Printf("Connect candidates: %d [%s]", len(a.cfg.Targets), a.candidateSummary())
+	}
 	for {
-		conn, err := protocol.Dial(a.cfg.URL, a.cfg.CertPath, a.cfg.ClientCertFile, a.cfg.ClientKeyFile, a.cfg.Token)
+		i := a.startCandidate()
+		// Single target: dial cfg.URL exactly as before (the field is the
+		// active target and existing callers/tests mutate it). A list in force
+		// dials the walked candidate and keeps cfg.URL equal to it.
+		targetURL := a.cfg.URL
+		if len(a.cfg.Targets) > 1 {
+			a.setActiveCandidate(i)
+			targetURL = a.cfg.Targets[i].URL
+		}
+		conn, err := protocol.DialWithTimeout(targetURL, a.cfg.CertPath, a.cfg.ClientCertFile, a.cfg.ClientKeyFile, a.cfg.Token, a.candidateTimeout())
 		if isUnauthorizedDialErr(err) {
 			// P19-04: the server answered the handshake with 401 — the
 			// presented token is dead. NEVER a silent retry of the same
@@ -579,6 +618,22 @@ func (a *Agent) runOutbound() error {
 			if a.cfg.MaxRetries > 0 && a.backoffAttempt > a.cfg.MaxRetries {
 				return fmt.Errorf("max retries (%d) exceeded: %w", a.cfg.MaxRetries, err)
 			}
+			// P32-05: the walk advances on a TRANSPORT failure only. A refusal
+			// (HTTP non-101/401, a TLS trust failure) is recorded but must not
+			// move to the next candidate.
+			transport := ClassifyDialFailure(err) == failureTransport
+			a.recordCandidateFailure(i, err, transport)
+			a.failStreak++
+			if a.advanceOnFailure(false, err) {
+				if next := a.nextCandidate(i); next != i {
+					a.emitHop(i, next, err, a.backoffAttempt)
+					a.setActiveCandidate(next)
+					if a.failStreak%len(a.cfg.Targets) != 0 {
+						// one pass through the candidate list per backoff step
+						continue
+					}
+				}
+			}
 			backoff := a.computeBackoff()
 			log.Printf("Connection failed (attempt %d): %v, retrying in %v", a.backoffAttempt, err, backoff)
 			select {
@@ -589,6 +644,8 @@ func (a *Agent) runOutbound() error {
 			continue
 		}
 		log.Printf("Connected.")
+		a.recordCandidateUp(i)
+		a.failStreak = 0
 		// P31-10A: the sealed offer, if this agent's posture makes one. The
 		// posture is applied HERE, before registration, because the handshake
 		// must complete on the socket the registration will ride: a session
@@ -642,7 +699,8 @@ func (a *Agent) runOutbound() error {
 		// operator fixes the client's posture. Before P28-03 the refusal frame
 		// was undecodable, this branch never ran, and the client redialed at
 		// zero delay (~1,600 dials/s measured).
-		if refused, terminal := a.takePolicyRefused(); refused {
+		refused, terminal := a.takePolicyRefused()
+		if refused {
 			a.backoffAttempt++
 			backoff := a.computeBackoff()
 			if terminal {
@@ -667,6 +725,15 @@ func (a *Agent) runOutbound() error {
 			return nil
 		}
 		log.Printf("Disconnected, reconnecting...")
+		// P32-05: a drop of a LIVE session is a transport event — the walk may
+		// move on, never from a latched refusal. Single target: next == i and
+		// nothing changes.
+		if a.advanceOnFailure(refused, errSessionDropped) {
+			if next := a.nextCandidate(i); next != i {
+				a.emitHop(i, next, errSessionDropped, a.backoffAttempt)
+				a.setActiveCandidate(next)
+			}
+		}
 		select {
 		case <-a.stopped:
 			return nil

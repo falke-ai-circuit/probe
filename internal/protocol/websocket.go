@@ -84,13 +84,26 @@ func TLSConfigFor(certPath string) (*tls.Config, error) {
 // P19-01: a wss:// URL with an empty certPath FAILS LOUDLY unless the
 // explicit PROBE_TLS_SKIP_VERIFY=true opt-out is set (see tlsConfigFor).
 func Dial(rawURL string, certPath string, clientCertFile string, clientKeyFile string, token string) (*websocket.Conn, error) {
+	return DialWithTimeout(rawURL, certPath, clientCertFile, clientKeyFile, token, 10*time.Second)
+}
+
+// DialWithTimeout is Dial with an explicit bound on the WHOLE upgrade attempt:
+// the TCP connect, the TLS handshake and the HTTP upgrade must all complete
+// inside timeout (gorilla's HandshakeTimeout covers the lot). A candidate that
+// accepts TCP and never answers must not stall a candidate walk, so the walk
+// calls this with its per-candidate bound. timeout <= 0 falls back to Dial's
+// 10s.
+func DialWithTimeout(rawURL string, certPath string, clientCertFile string, clientKeyFile string, token string, timeout time.Duration) (*websocket.Conn, error) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse url: %w", err)
 	}
 
 	dialer := &websocket.Dialer{
-		HandshakeTimeout: 10 * time.Second,
+		HandshakeTimeout: timeout,
 		ReadBufferSize:   65536,
 		WriteBufferSize:  65536,
 	}

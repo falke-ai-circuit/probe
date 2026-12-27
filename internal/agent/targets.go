@@ -159,9 +159,17 @@ func ValidateSealedPins(targets []ServerTarget, posture string) error {
 // activeTarget is the candidate the agent is currently dialling. New() folds
 // the legacy single-target fields into a one-element Targets list, so the
 // fallback here only covers a Config built without going through New().
+// P32-05: the active candidate is the walker's index, not always Targets[0] —
+// the sealed handshake must verify against the pin of the candidate actually
+// dialled.
 func (a *Agent) activeTarget() ServerTarget {
-	if len(a.cfg.Targets) > 0 {
-		return a.cfg.Targets[0]
+	if n := len(a.cfg.Targets); n > 0 {
+		if n == 1 {
+			// single target: cfg.URL stays the live field (existing callers
+			// rewrite it after New); the pin is the folded one.
+			return ServerTarget{URL: a.cfg.URL, Pin: a.cfg.Targets[0].Pin}
+		}
+		return a.cfg.Targets[a.activeCandidateIndex()]
 	}
 	return ServerTarget{URL: a.cfg.URL, Pin: a.cfg.AgentSecServerPin}
 }
