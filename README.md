@@ -111,7 +111,11 @@ EOF
 # answer the offer at all (a pre-seal server) is dialled in the clear, and that
 # per-candidate exception stays with that candidate. A `PEER_*` refusal frame
 # (`PEER_ADMITTED_DENIED`, `PEER_SEC_REQUIRED`) is a policy refusal: the walk
-# ends at that candidate, it never advances to the next server.
+# ends at that candidate and does not advance to the next server, even if that
+# candidate then becomes unreachable — a socket that closes before the peer
+# sends any frame is not an admission and does not lift the latch. The latch is
+# lifted only by a session the peer admitted (a server frame read) or by the
+# candidate index changing.
 
 # Run the agent with the config file
 ./cmd/probe-client/probe-client --config probe-client.json

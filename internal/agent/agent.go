@@ -311,9 +311,17 @@ type Agent struct {
 	// on the next loop iteration — so this latch persists the decision: set
 	// when policyRefusalLine latches a refusal, read by advanceOnFailure at
 	// both hop sites regardless of the `refused` argument, cleared only when
-	// the candidate index actually changes or a session the peer admitted
-	// (no refusal latched) lifts it. Guarded by mu.
+	// the candidate index actually changes (setActiveCandidate) or a session
+	// the peer ADMITTED lifts it (policyAdmitted, below). Guarded by mu.
 	refusalEndsWalk bool
+	// P32-09H (P32-09G residual F1): evidence that the peer admitted THIS
+	// session — the first server frame was read on a socket the agent had
+	// registered on. Set once per connection in handleConnection's read loop,
+	// reset at dial time. A session that upgrades and closes before any frame
+	// (or whose registration write fails) never sets it, so it cannot lift
+	// refusalEndsWalk: "returned without a refusal frame" is not admission.
+	// Guarded by mu.
+	policyAdmitted bool
 	// P31-173: the wire code of the most recent policy refusal the read path
 	// classified (policyRefusalLine). Unlike policyRefused/policyRefusalTerminal
 	// this latch is never cleared by the reconnect loop, so a caller can wait
@@ -712,6 +720,9 @@ func (a *Agent) runOutbound() error {
 		a.connectedAt = time.Now()
 		a.pingMisses = 0
 		a.backoffAttempt = 0
+		// P32-09H: per-connection admission evidence starts false; only a
+		// server frame read on this socket can set it (handleConnection).
+		a.policyAdmitted = false
 		a.authRefusals = 0 // P19-04: a live session resets the refusal bound
 		a.mu.Unlock()
 		a.handleConnection(conn)
@@ -724,10 +735,13 @@ func (a *Agent) runOutbound() error {
 		// was undecodable, this branch never ran, and the client redialed at
 		// zero delay (~1,600 dials/s measured).
 		refused, terminal := a.takePolicyRefused()
-		if !refused {
-			// P32-09F F2: this session carried no policy refusal — the peer
-			// admitted it, so a walk-ending latch from an earlier refusal is
-			// lifted (design §2.3).
+		// P32-09H (P32-09G F1): the walk-ending latch is lifted ONLY on
+		// evidence that the peer admitted this session — at least one server
+		// frame arrived on the socket we registered on. A session that
+		// half-closes, or closes before any frame, was never admitted and must
+		// not clear the latch: otherwise a refusal on candidate i followed by a
+		// dead socket hops to the next candidate one loop later.
+		if admitted := a.takePolicyAdmitted(); admitted && !refused {
 			a.clearRefusalEndsWalk()
 		}
 		if refused {
@@ -876,11 +890,20 @@ func (a *Agent) handleConnection(conn *websocket.Conn) {
 	// Read messages
 	readErr := make(chan error, 1)
 	go func() {
+		sawFrame := false
 		for {
 			_, msg, err := conn.ReadMessage()
 			if err != nil {
 				readErr <- err
 				return
+			}
+			if !sawFrame {
+				// P32-09H: the first server frame on a socket the agent
+				// registered on is the evidence that the peer admitted it.
+				sawFrame = true
+				a.mu.Lock()
+				a.policyAdmitted = true
+				a.mu.Unlock()
 			}
 			agentMsgRecv.Add(1)
 			// P23-13: symmetric inbound decrypt. With the E2E posture active
@@ -1108,6 +1131,18 @@ func (a *Agent) takePolicyRefused() (refused, terminal bool) {
 	a.policyRefused = false
 	a.policyRefusalTerminal = false
 	return refused, terminal
+}
+
+// takePolicyAdmitted reports (and clears) whether the session that just ended
+// read at least one server frame on a socket the agent registered on — the
+// P32-09H evidence of admission. Per connection: runOutbound resets it at dial
+// time and this read consumes it, so it can never leak into the next loop.
+func (a *Agent) takePolicyAdmitted() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	admitted := a.policyAdmitted
+	a.policyAdmitted = false
+	return admitted
 }
 
 // PolicyRefusal reports the wire code of the most recent policy refusal the
