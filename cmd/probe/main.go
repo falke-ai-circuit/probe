@@ -122,12 +122,12 @@ func runSupervisor(args []string) {
 			}
 		} else if startServe {
 			cfgJSON, _ := json.Marshal(map[string]interface{}{
-				"addr":          "localhost:7700",
-				"rate_limit":    10.0,
-				"rate_burst":    20,
+				"addr":           "localhost:7700",
+				"rate_limit":     10.0,
+				"rate_burst":     20,
 				"max_concurrent": 5,
-				"registry_path": "/tmp/probe-registry.json",
-				"allowed_cidr":  "0.0.0.0/0",
+				"registry_path":  "/tmp/probe-registry.json",
+				"allowed_cidr":   "0.0.0.0/0",
 			})
 			if err := mgr.StartMode("serve", cfgJSON); err != nil {
 				fmt.Fprintf(os.Stderr, "Failed to start serve: %v\n", err)
@@ -138,19 +138,22 @@ func runSupervisor(args []string) {
 
 		if startConnect && uc.Client != nil {
 			cfgJSON, _ := json.Marshal(struct {
-				Server      string             `json:"server"`
-				Token       string             `json:"token"`
-				Name        string             `json:"name"`
-				Mode        string             `json:"mode"`
-				Permissions string             `json:"permissions"`
-				ConfigPath  string             `json:"config_path"`
+				Server      string `json:"server"`
+				Token       string `json:"token"`
+				Name        string `json:"name"`
+				Mode        string `json:"mode"`
+				Permissions string `json:"permissions"`
+				ConfigPath  string `json:"config_path"`
+				// P32-07: the failover_revocation knob rides the supervisor payload.
+				FailoverRevocation string `json:"failover_revocation"`
 			}{
-				Server:      uc.Client.Server,
-				Token:       uc.Client.Token,
-				Name:        uc.Client.Name,
-				Mode:        uc.Client.Mode,
-				Permissions: uc.Client.Permissions,
-				ConfigPath:  *configPath,
+				Server:             uc.Client.Server,
+				Token:              uc.Client.Token,
+				Name:               uc.Client.Name,
+				Mode:               uc.Client.Mode,
+				Permissions:        uc.Client.Permissions,
+				ConfigPath:         *configPath,
+				FailoverRevocation: uc.Client.FailoverRevocation,
 			})
 			if err := mgr.StartMode("connect", cfgJSON); err != nil {
 				fmt.Fprintf(os.Stderr, "Failed to start connect: %v\n", err)
@@ -262,12 +265,12 @@ func runSupervisorWithAutoStart(uc *UnifiedConfig, configPath string) {
 	} else if startServe {
 		// Default server config
 		cfgJSON, _ := json.Marshal(map[string]interface{}{
-			"addr":          "localhost:7700",
-			"rate_limit":    10.0,
-			"rate_burst":    20,
+			"addr":           "localhost:7700",
+			"rate_limit":     10.0,
+			"rate_burst":     20,
 			"max_concurrent": 5,
-			"registry_path": "/tmp/probe-registry.json",
-			"allowed_cidr":  "0.0.0.0/0",
+			"registry_path":  "/tmp/probe-registry.json",
+			"allowed_cidr":   "0.0.0.0/0",
 		})
 		if err := mgr.StartMode("serve", cfgJSON); err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to start serve: %v\n", err)
@@ -281,19 +284,22 @@ func runSupervisorWithAutoStart(uc *UnifiedConfig, configPath string) {
 		agentCfg := uc.ToAgentConfig()
 		// Wrap agent.Config in JSON for the factory
 		cfgJSON, _ := json.Marshal(struct {
-			Server      string             `json:"server"`
-			Token       string             `json:"token"`
-			Name        string             `json:"name"`
-			Mode        string             `json:"mode"`
-			Permissions string             `json:"permissions"`
-			ConfigPath  string             `json:"config_path"`
+			Server      string `json:"server"`
+			Token       string `json:"token"`
+			Name        string `json:"name"`
+			Mode        string `json:"mode"`
+			Permissions string `json:"permissions"`
+			ConfigPath  string `json:"config_path"`
+			// P32-07: the failover_revocation knob rides the supervisor payload.
+			FailoverRevocation string `json:"failover_revocation"`
 		}{
-			Server:      uc.Client.Server,
-			Token:       uc.Client.Token,
-			Name:        uc.Client.Name,
-			Mode:        uc.Client.Mode,
-			Permissions: uc.Client.Permissions,
-			ConfigPath:  configPath,
+			Server:             uc.Client.Server,
+			Token:              uc.Client.Token,
+			Name:               uc.Client.Name,
+			Mode:               uc.Client.Mode,
+			Permissions:        uc.Client.Permissions,
+			ConfigPath:         configPath,
+			FailoverRevocation: uc.Client.FailoverRevocation,
 		})
 		if err := mgr.StartMode("connect", cfgJSON); err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to start connect: %v\n", err)
@@ -380,13 +386,15 @@ func registerFactories(mgr *modes.Manager) {
 
 	mgr.RegisterFactory("connect", func(cfg json.RawMessage) (modes.Mode, error) {
 		var c struct {
-			Server      string             `json:"server"`
-			Token       string             `json:"token"`
-			Name        string             `json:"name"`
-			Mode        string             `json:"mode"`
-			Permissions string             `json:"permissions"`
-			ConfigPath  string             `json:"config_path"`
-			E2EEnabled  *bool              `json:"e2e_enabled"`
+			Server      string `json:"server"`
+			Token       string `json:"token"`
+			Name        string `json:"name"`
+			Mode        string `json:"mode"`
+			Permissions string `json:"permissions"`
+			ConfigPath  string `json:"config_path"`
+			E2EEnabled  *bool  `json:"e2e_enabled"`
+			// P32-07: the failover_revocation knob rides the supervisor payload.
+			FailoverRevocation string `json:"failover_revocation"`
 		}
 		if len(cfg) > 0 {
 			if err := json.Unmarshal(cfg, &c); err != nil {
@@ -420,6 +428,9 @@ func registerFactories(mgr *modes.Manager) {
 			// P19-01 §11.4: E2E defaults ON for agents started via supervisor
 			// connect config; e2e_enabled in the JSON overrides explicitly.
 			E2EEnabled: resolveE2EEnabled(true, c.E2EEnabled),
+			// P32-07: failover_revocation from the supervisor payload; New()
+			// resolves it (unknown falls back to degraded there).
+			FailoverRevocation: c.FailoverRevocation,
 		}
 		return modes.NewConnectMode(ac), nil
 	})

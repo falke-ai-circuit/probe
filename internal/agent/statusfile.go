@@ -42,6 +42,22 @@ func (p *statusPublisher) heartbeat(now time.Time) error {
 	return lifecycle.Write(p.path, st)
 }
 
+// failover records the degraded failover state on the published record
+// (P32-07 §4.2/§5): revocation_state, active_server and failover_hops, then
+// republishes immediately so a reader does not wait a heartbeat to see that
+// the session is degraded. Called only after a hop — a no-hop run never
+// touches these fields and their omitempty tags keep its record byte-identical.
+func (p *statusPublisher) failover(revocationState, activeServer string, hops int) error {
+	p.mu.Lock()
+	p.st.RevocationState = revocationState
+	p.st.ActiveServer = activeServer
+	p.st.FailoverHops = hops
+	p.st.UpdatedAt = time.Now()
+	st := p.st
+	p.mu.Unlock()
+	return lifecycle.Write(p.path, st)
+}
+
 // startStatusFile publishes the running-state record that `probe
 // --service-status` reads, and returns the function that retires it.
 //

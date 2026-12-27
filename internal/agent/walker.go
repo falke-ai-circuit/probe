@@ -266,13 +266,19 @@ func (a *Agent) startCandidate() int {
 
 // hopTo is the ONLY place the active candidate index changes (after the first
 // dial). It logs the [failover] line and counts the hop, so an index change is
-// never silent; from == to is a no-op.
+// never silent; from == to is a no-op. P32-07: the hop is the degraded case —
+// the session is marked revocation_state=unconfirmed (never cleared in-process)
+// and the run-state record is republished so the degraded state is observable.
 func (a *Agent) hopTo(from, to int, err error, attempts int) {
 	if from == to || to < 0 || to >= len(a.cfg.Targets) {
 		return
 	}
+	a.mu.Lock()
+	a.revocationState = revocationUnconfirmed
+	a.mu.Unlock()
 	a.emitHop(from, to, err, attempts)
 	a.setActiveCandidate(to)
+	a.publishFailoverState()
 }
 
 // setActiveCandidate records i as the active candidate and keeps cfg.URL equal
@@ -303,9 +309,11 @@ func (a *Agent) activeCandidateIndex() int {
 
 // advanceOnFailure reports whether the walk may move to the next candidate.
 // false when a refusal was latched, when ClassifyDialFailure(err) is
-// failurePolicy, or when there is only one candidate. CALLED AT BOTH HOP SITES
-// of runOutbound — the dial-failure site and the drop site. There is no third
-// place that changes the candidate index.
+// failurePolicy, when there is only one candidate, or when failover_revocation
+// is "strict": with no revocation-propagation proof a hop is refused and the
+// walk stays on the current candidate and retries it (P32-07 §4.3). CALLED AT
+// BOTH HOP SITES of runOutbound — the dial-failure site and the drop site.
+// There is no third place that changes the candidate index.
 func (a *Agent) advanceOnFailure(refused bool, err error) bool {
 	if refused {
 		return false
@@ -313,12 +321,16 @@ func (a *Agent) advanceOnFailure(refused bool, err error) bool {
 	if len(a.cfg.Targets) <= 1 {
 		return false
 	}
+	if a.cfg.FailoverRevocation == FailoverRevocationStrict {
+		return false
+	}
 	return ClassifyDialFailure(err) == failureTransport
 }
 
 // emitHop writes the one failover line for an index change. A hop is never
 // silent; a single-candidate config never reaches here (advanceOnFailure is
-// false), so an unchanged config emits no new line.
+// false), so an unchanged config emits no new line. P32-07: the line carries
+// revocation_state so the degraded state is visible on the log surface too.
 func (a *Agent) emitHop(from, to int, err error, attempts int) {
 	if from == to {
 		return
@@ -327,6 +339,7 @@ func (a *Agent) emitHop(from, to int, err error, attempts int) {
 	a.failoverHops++
 	hop := a.failoverHops
 	a.hopMu.Unlock()
+	agentFailoverHops.Add(1)
 	toURL := ""
 	if to >= 0 && to < len(a.cfg.Targets) {
 		toURL = a.cfg.Targets[to].URL
@@ -339,8 +352,38 @@ func (a *Agent) emitHop(from, to int, err error, attempts int) {
 	if err != nil {
 		msg = err.Error()
 	}
-	log.Printf("[failover] hop=%d agent=%s from_index=%d to_index=%d from=%s to=%s trigger=transport attempts=%d err=%q",
-		hop, a.cfg.Name, from, to, fromURL, toURL, attempts, msg)
+	log.Printf("[failover] hop=%d agent=%s from_index=%d to_index=%d from=%s to=%s trigger=transport attempts=%d revocation_state=%s err=%q",
+		hop, a.cfg.Name, from, to, fromURL, toURL, attempts, a.RevocationState(), msg)
+}
+
+// RevocationState reports whether the revocation state is known to have
+// reached the active candidate (design §4.2). revocationPropagated until the
+// first hop; revocationUnconfirmed from then on — never cleared in-process,
+// because there is no server→agent revocation watermark at this sha. Mirrors
+// PolicyRefusal().
+func (a *Agent) RevocationState() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.revocationState == "" {
+		return revocationPropagated
+	}
+	return a.revocationState
+}
+
+// publishFailoverState writes the degraded failover record to the run-state
+// file (P32-07 §4.2/§5): revocation_state, active_server and failover_hops. A
+// no-hop run never calls this, so its record is byte-identical to before the
+// fields existed (omitempty).
+func (a *Agent) publishFailoverState() {
+	a.mu.Lock()
+	pub := a.statusPub
+	a.mu.Unlock()
+	if pub == nil {
+		return
+	}
+	if err := pub.failover(a.RevocationState(), a.ActiveServer(), a.FailoverHops()); err != nil {
+		log.Printf("[status] failover state write failed: %v", err)
+	}
 }
 
 // FailoverHops returns the number of candidate hops this process has taken.

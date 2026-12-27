@@ -28,27 +28,27 @@ var configB64 = ""
 
 // ConfigFile is the JSON structure for the config file.
 type ConfigFile struct {
-	Server       string   `json:"server"`
+	Server string `json:"server"`
 	// P32-04: ordered candidate list `servers:[{url,pin}]`. `server` above
 	// stays valid as the one-element legacy alias; ResolveTargets normalises
 	// both into one list.
 	Servers      []agent.ServerTarget `json:"servers,omitempty"`
-	Token        string   `json:"token"`
-	Name         string   `json:"name"`
-	Mode         string   `json:"mode"`
-	Listen       string   `json:"listen"`
-	MaxRetries   int      `json:"maxRetries"`
-	BackoffMin   string   `json:"backoffMin"`
-	BackoffMax   string   `json:"backoffMax"`
-	TokenFile    string   `json:"tokenFile"`
-	Cert         string   `json:"cert"`
-	ClientCert   string   `json:"clientCert"`
-	ClientKey    string   `json:"clientKey"`
-	CertFile     string   `json:"certFile"`
-	KeyFile      string   `json:"keyFile"`
-	Permissions  string   `json:"permissions"`
-	SandboxDir   string   `json:"sandbox_dir"`
-	Capabilities []string `json:"capabilities"`
+	Token        string               `json:"token"`
+	Name         string               `json:"name"`
+	Mode         string               `json:"mode"`
+	Listen       string               `json:"listen"`
+	MaxRetries   int                  `json:"maxRetries"`
+	BackoffMin   string               `json:"backoffMin"`
+	BackoffMax   string               `json:"backoffMax"`
+	TokenFile    string               `json:"tokenFile"`
+	Cert         string               `json:"cert"`
+	ClientCert   string               `json:"clientCert"`
+	ClientKey    string               `json:"clientKey"`
+	CertFile     string               `json:"certFile"`
+	KeyFile      string               `json:"keyFile"`
+	Permissions  string               `json:"permissions"`
+	SandboxDir   string               `json:"sandbox_dir"`
+	Capabilities []string             `json:"capabilities"`
 	// P19-01: pointer so an explicit "e2e_enabled": false is honoured while
 	// an absent field resolves to default-on via resolveE2EEnabled.
 	E2EEnabled *bool `json:"e2e_enabled,omitempty"`
@@ -58,6 +58,12 @@ type ConfigFile struct {
 	AgentSec          string `json:"agent_sec"`
 	AgentSecServerPin string `json:"agent_sec_server_pin"`
 	AgentSecMinter    string `json:"agent_sec_minter"`
+	// P32-07: what a failover hop does while the revocation state is
+	// unconfirmed. "" / "degraded" (DEFAULT): hop allowed, session marked
+	// revocation_state=unconfirmed. "strict": hop refused, the walk stays on
+	// the current candidate. Validated by agent.ResolveFailoverRevocation;
+	// an unknown value exits 1 before any dial.
+	FailoverRevocation string `json:"failover_revocation"`
 }
 
 // runConnect starts the PROBE client/agent (leaf node).
@@ -157,6 +163,13 @@ func runConnect(args []string) {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", terr)
 		os.Exit(1)
 	}
+	// P32-07: failover_revocation is validated at load — an unknown value
+	// exits 1 naming the value before any dial rather than taking a default.
+	failoverRev, ferr := agent.ResolveFailoverRevocation(fcfg.FailoverRevocation)
+	if ferr != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", ferr)
+		os.Exit(1)
+	}
 
 	mode := fcfg.Mode
 	if mode == "" {
@@ -244,6 +257,9 @@ func runConnect(args []string) {
 		// active target, targets[0].URL, so a legacy single-`server` config
 		// dials exactly the same URL as before.
 		Targets: targets,
+		// P32-07: the validated failover_revocation knob ("" / "degraded" /
+		// "strict"); see ResolveFailoverRevocation above.
+		FailoverRevocation: failoverRev,
 	}
 
 	// Ensure the WebSocket URL includes the /ws path the server expects

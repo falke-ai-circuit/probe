@@ -13,8 +13,8 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"unicode/utf16"
 	"time"
+	"unicode/utf16"
 
 	cryptomanager "github.com/falke-ai-circuit/probe/internal/crypto"
 	"github.com/falke-ai-circuit/probe/internal/platform"
@@ -25,10 +25,10 @@ import (
 )
 
 const (
-	pingInterval    = 15 * time.Second
-	missThreshold   = 3
-	defaultTimeout  = 60
-	maxTimeout      = 300
+	pingInterval   = 15 * time.Second
+	missThreshold  = 3
+	defaultTimeout = 60
+	maxTimeout     = 300
 
 	// P19-04: auth-failure handling on the reconnect loop. A dial rejected
 	// with 401 means the presented token is dead (rotated away server-side).
@@ -151,12 +151,12 @@ type Config struct {
 	CertPath string // CA cert for outbound (server verification)
 	// ClientCertFile/ClientKeyFile are an optional client certificate used for
 	// TLS mutual authentication when dialing a wss:// server (mTLS).
-	ClientCertFile string // client cert for mTLS (outbound)
-	ClientKeyFile  string // client key for mTLS (outbound)
-	CertFile       string // TLS cert for inbound
-	KeyFile        string // TLS key for inbound
-	Name           string // optional display name
-	LogPath        string // log file path (empty = stdout)
+	ClientCertFile string        // client cert for mTLS (outbound)
+	ClientKeyFile  string        // client key for mTLS (outbound)
+	CertFile       string        // TLS cert for inbound
+	KeyFile        string        // TLS key for inbound
+	Name           string        // optional display name
+	LogPath        string        // log file path (empty = stdout)
 	MaxRetries     int           // 0 = infinite retries
 	BackoffMin     time.Duration // default 1s
 	BackoffMax     time.Duration // default 60s
@@ -260,6 +260,14 @@ type Config struct {
 	// — see New()). URL above stays the ACTIVE target: for a single-target
 	// config Targets[0].URL == URL, so every existing reader is unchanged.
 	Targets []ServerTarget
+
+	// P32-07: FailoverRevocation is the failover_revocation knob (design §4.3).
+	// "" / "degraded" (DEFAULT) allows a hop on a transport failure and marks
+	// the session revocation_state=unconfirmed; "strict" refuses the hop while
+	// no revocation-propagation proof exists, so the walk stays on the current
+	// candidate and retries it. Validated by ResolveFailoverRevocation at the
+	// entrypoints; resolveFailoverRevocation defaults an unusable value here.
+	FailoverRevocation string
 }
 
 // Version is the wire form of the version this build reports when Config.Version
@@ -309,7 +317,7 @@ type Agent struct {
 	// the next reconnect iteration; this pair is the durable classification
 	// record PolicyRefusal exposes.
 	policyRefusalCodeTerminal bool
-	plat           platform.Platform
+	plat                      platform.Platform
 
 	// openDisplay opens the display a window-scoped input request resolves
 	// against (§9.1). It is a field so the acceptance tests drive the X11 path
@@ -326,22 +334,22 @@ type Agent struct {
 	// contract default still receives presses inside its own window. Zero means
 	// "nothing configured" and effectiveClickWindow answers the default.
 	clickWindow time.Duration
-	server         *protocol.Server
-	stopped        chan struct{}
-	tunnelMgr      *tunnelManager
-	mitmMgr        *mitmManager
-	debugMgr       *debugManager
-	streamMgr      *streamManager
+	server      *protocol.Server
+	stopped     chan struct{}
+	tunnelMgr   *tunnelManager
+	mitmMgr     *mitmManager
+	debugMgr    *debugManager
+	streamMgr   *streamManager
 
 	// Phase 4: optional mode manager for dynamic mode switching.
 	// When set, the agent can handle mode_control messages from the server
 	// to start/stop serve/connect/relay modes at runtime.
-	modeMgr        *modeManagerRef
+	modeMgr *modeManagerRef
 
 	// spawnedPIDs tracks PIDs of processes started by this agent (proc_start or exec).
 	// In sandboxed mode, only these PIDs can be killed — protecting other system processes.
-	spawnedPIDs   map[int]bool
-	spawnedPIDMu  sync.Mutex
+	spawnedPIDs  map[int]bool
+	spawnedPIDMu sync.Mutex
 
 	// tokenExpiry is the expiry time of the current token, if the server has
 	// issued a rotating token with an expiry. A zero value means "no expiry".
@@ -400,6 +408,13 @@ type Agent struct {
 	// P32-05: failover telemetry — one [failover] hop= line per index change.
 	hopMu        sync.Mutex
 	failoverHops int
+
+	// P32-07: the revocation state, guarded by mu (like policyRefusalCode and
+	// cfg). revocationPropagated until the walk hops; a hop sets
+	// revocationUnconfirmed and nothing in-process clears it — there is no
+	// server→agent revocation watermark at this sha, so the degraded state is
+	// reported explicitly rather than connecting silently.
+	revocationState string
 
 	// P32-05: per-candidate dial bound and down-cooldown. Zero means the
 	// package defaults (candidateDialTimeoutDefault / candidateCooldownDefault).
@@ -523,16 +538,18 @@ func New(cfg Config) *Agent {
 	}
 	cfgFinal := cfg
 	cfgFinal.AgentSec = resolveAgentSecPosture(cfg.AgentSec)
+	cfgFinal.FailoverRevocation = resolveFailoverRevocation(cfg.FailoverRevocation)
 	return &Agent{
-		cfg:          cfgFinal,
-		stopped:      make(chan struct{}),
-		plat:         platform.New(cfgFinal.Name),
-		clickWindow:  clickWindowFor(cfgFinal.DoubleClickMS),
-		tunnelMgr:    newTunnelManager(),
-		mitmMgr:      newMitmManager(),
-		debugMgr:     newDebugManager(),
-		spawnedPIDs:  make(map[int]bool),
-		e2eMgr:       cryptomanager.NewManager(cfgFinal.Token, cfgFinal.E2EEnabled),
+		cfg:             cfgFinal,
+		stopped:         make(chan struct{}),
+		plat:            platform.New(cfgFinal.Name),
+		clickWindow:     clickWindowFor(cfgFinal.DoubleClickMS),
+		revocationState: revocationPropagated,
+		tunnelMgr:       newTunnelManager(),
+		mitmMgr:         newMitmManager(),
+		debugMgr:        newDebugManager(),
+		spawnedPIDs:     make(map[int]bool),
+		e2eMgr:          cryptomanager.NewManager(cfgFinal.Token, cfgFinal.E2EEnabled),
 	}
 }
 
@@ -951,73 +968,73 @@ func (a *Agent) handleConnection(conn *websocket.Conn) {
 // type maps to its handler. Lookup-by-key keeps the dispatch control-flow
 // free of a per-command switch statement.
 var cmdTable = map[string]func(*Agent, protocol.Envelope) protocol.Envelope{
-	protocol.TypePing: func(a *Agent, env protocol.Envelope) protocol.Envelope { return protocol.NewPong(env.ID) },
-	protocol.TypeExec: (*Agent).handleExec,
-	protocol.TypeExecPTY: (*Agent).handleShellPTY,
-	protocol.TypeFSList: (*Agent).handleFSList,
-	protocol.TypeFSStat: (*Agent).handleFSStat,
-	protocol.TypeFSRead: (*Agent).handleFSRead,
-	protocol.TypeFileSave: (*Agent).handleFSWrite,
-	protocol.TypeFileRemove: (*Agent).handleFSDelete,
-	protocol.TypeFSMove: (*Agent).handleFSMove,
-	protocol.TypeFSMkdir: (*Agent).handleFSMkdir,
-	protocol.TypeFSHash: (*Agent).handleFSHash,
-	protocol.TypeCapture: (*Agent).handleCapture,
-	protocol.TypeStreamBegin: (*Agent).handleStreamBegin,
-	protocol.TypeStreamEnd: (*Agent).handleStreamEnd,
-	protocol.TypeDisplayInfo: (*Agent).handleDisplayInfo,
-	protocol.TypePointerClick: (*Agent).handleClick,
-	protocol.TypePointerMove: (*Agent).handlePointerMove,
+	protocol.TypePing:          func(a *Agent, env protocol.Envelope) protocol.Envelope { return protocol.NewPong(env.ID) },
+	protocol.TypeExec:          (*Agent).handleExec,
+	protocol.TypeExecPTY:       (*Agent).handleShellPTY,
+	protocol.TypeFSList:        (*Agent).handleFSList,
+	protocol.TypeFSStat:        (*Agent).handleFSStat,
+	protocol.TypeFSRead:        (*Agent).handleFSRead,
+	protocol.TypeFileSave:      (*Agent).handleFSWrite,
+	protocol.TypeFileRemove:    (*Agent).handleFSDelete,
+	protocol.TypeFSMove:        (*Agent).handleFSMove,
+	protocol.TypeFSMkdir:       (*Agent).handleFSMkdir,
+	protocol.TypeFSHash:        (*Agent).handleFSHash,
+	protocol.TypeCapture:       (*Agent).handleCapture,
+	protocol.TypeStreamBegin:   (*Agent).handleStreamBegin,
+	protocol.TypeStreamEnd:     (*Agent).handleStreamEnd,
+	protocol.TypeDisplayInfo:   (*Agent).handleDisplayInfo,
+	protocol.TypePointerClick:  (*Agent).handleClick,
+	protocol.TypePointerMove:   (*Agent).handlePointerMove,
 	protocol.TypePointerScroll: (*Agent).handlePointerScroll,
-	protocol.TypePointerDrag: (*Agent).handlePointerDrag,
-	protocol.TypeUITree: (*Agent).handleUITree,
-	protocol.TypeUIWindow: (*Agent).handleUIWindow,
+	protocol.TypePointerDrag:   (*Agent).handlePointerDrag,
+	protocol.TypeUITree:        (*Agent).handleUITree,
+	protocol.TypeUIWindow:      (*Agent).handleUIWindow,
 	// P13-02 (§6): read-only context enumeration. Body-less: it answers from
 	// the host, it does not act on a context.
-	protocol.TypeContexts: (*Agent).handleContexts,
-	protocol.TypeTextInput: (*Agent).handleType,
-	protocol.TypeKeyPress: (*Agent).handleKey,
-	protocol.TypeKeyCombo: (*Agent).handleKeyCombo,
-	protocol.TypeHealth: (*Agent).handleHealth,
-	protocol.TypeTaskList: (*Agent).handleTaskList,
-	protocol.TypeTaskStop: (*Agent).handleTaskStop,
-	protocol.TypeOpenLink: (*Agent).handleOpenLink,
-	protocol.TypeNotify: (*Agent).handleNotify,
-	protocol.TypeClipboardRead: (*Agent).handleClipboardRead,
-	protocol.TypeClipboardWrite: (*Agent).handleClipboardWrite,
-	protocol.TypeSensorList: (*Agent).handleSensorList,
-	protocol.TypeSensorRead: (*Agent).handleSensorRead,
-	protocol.TypeAuthRefresh: (*Agent).handleTokenRotate,
-	protocol.TypeTokenRotate: (*Agent).handleTokenRotate,
-	protocol.TypeTunnelOpen: (*Agent).handleTunnelOpen,
-	protocol.TypeTunnelProbe: (*Agent).handleTunnelProbe,
-	protocol.TypeTunnelData: (*Agent).handleTunnelData,
-	protocol.TypeTunnelClose: (*Agent).handleTunnelClose,
-	protocol.TypeProcList: (*Agent).handleProcList,
-	protocol.TypeProcKill: (*Agent).handleProcKill,
-	protocol.TypeProcStart: (*Agent).handleProcStart,
-	protocol.TypeMitmStart: (*Agent).handleMitmStart,
-	protocol.TypeMitmStop: (*Agent).handleMitmStop,
-	protocol.TypeMitmData: (*Agent).handleMitmTraffic,
-	protocol.TypeDebugAttach: (*Agent).handleDebugAttach,
-	protocol.TypeDebugDetach: (*Agent).handleDebugDetach,
-	protocol.TypeDebugReadMem: (*Agent).handleDebugReadMem,
-	protocol.TypeDebugModules: (*Agent).handleDebugModules,
-	protocol.TypeDebugMemQuery: (*Agent).handleDebugMemQuery,
-	protocol.TypeAgentUpdate: (*Agent).handleAgentUpdate,
-	protocol.TypeSocks5Start: (*Agent).handleSocks5Start,
-	protocol.TypeSocks5Stop: (*Agent).handleSocks5Stop,
-	protocol.TypePortForward: (*Agent).handlePortForward,
-	protocol.TypePortScan: (*Agent).handlePortScan,
-	protocol.TypeNetConnections: (*Agent).handleNetConnections,
-	protocol.TypeAutostartEnable: (*Agent).handleAutostartEnable,
+	protocol.TypeContexts:         (*Agent).handleContexts,
+	protocol.TypeTextInput:        (*Agent).handleType,
+	protocol.TypeKeyPress:         (*Agent).handleKey,
+	protocol.TypeKeyCombo:         (*Agent).handleKeyCombo,
+	protocol.TypeHealth:           (*Agent).handleHealth,
+	protocol.TypeTaskList:         (*Agent).handleTaskList,
+	protocol.TypeTaskStop:         (*Agent).handleTaskStop,
+	protocol.TypeOpenLink:         (*Agent).handleOpenLink,
+	protocol.TypeNotify:           (*Agent).handleNotify,
+	protocol.TypeClipboardRead:    (*Agent).handleClipboardRead,
+	protocol.TypeClipboardWrite:   (*Agent).handleClipboardWrite,
+	protocol.TypeSensorList:       (*Agent).handleSensorList,
+	protocol.TypeSensorRead:       (*Agent).handleSensorRead,
+	protocol.TypeAuthRefresh:      (*Agent).handleTokenRotate,
+	protocol.TypeTokenRotate:      (*Agent).handleTokenRotate,
+	protocol.TypeTunnelOpen:       (*Agent).handleTunnelOpen,
+	protocol.TypeTunnelProbe:      (*Agent).handleTunnelProbe,
+	protocol.TypeTunnelData:       (*Agent).handleTunnelData,
+	protocol.TypeTunnelClose:      (*Agent).handleTunnelClose,
+	protocol.TypeProcList:         (*Agent).handleProcList,
+	protocol.TypeProcKill:         (*Agent).handleProcKill,
+	protocol.TypeProcStart:        (*Agent).handleProcStart,
+	protocol.TypeMitmStart:        (*Agent).handleMitmStart,
+	protocol.TypeMitmStop:         (*Agent).handleMitmStop,
+	protocol.TypeMitmData:         (*Agent).handleMitmTraffic,
+	protocol.TypeDebugAttach:      (*Agent).handleDebugAttach,
+	protocol.TypeDebugDetach:      (*Agent).handleDebugDetach,
+	protocol.TypeDebugReadMem:     (*Agent).handleDebugReadMem,
+	protocol.TypeDebugModules:     (*Agent).handleDebugModules,
+	protocol.TypeDebugMemQuery:    (*Agent).handleDebugMemQuery,
+	protocol.TypeAgentUpdate:      (*Agent).handleAgentUpdate,
+	protocol.TypeSocks5Start:      (*Agent).handleSocks5Start,
+	protocol.TypeSocks5Stop:       (*Agent).handleSocks5Stop,
+	protocol.TypePortForward:      (*Agent).handlePortForward,
+	protocol.TypePortScan:         (*Agent).handlePortScan,
+	protocol.TypeNetConnections:   (*Agent).handleNetConnections,
+	protocol.TypeAutostartEnable:  (*Agent).handleAutostartEnable,
 	protocol.TypeAutostartDisable: (*Agent).handleAutostartDisable,
-	protocol.TypeAutostartStatus: (*Agent).handleAutostartStatus,
-	protocol.TypeFileSearch: (*Agent).handleFileSearch,
-	protocol.TypeSysInfo: (*Agent).handleSysInfo,
-	protocol.TypeModeControl: (*Agent).handleModeControl,
-	protocol.TypeForwardPolicy: (*Agent).handleForwardPolicy,
-	protocol.TypeReconfigure: (*Agent).handleReconfigure,
+	protocol.TypeAutostartStatus:  (*Agent).handleAutostartStatus,
+	protocol.TypeFileSearch:       (*Agent).handleFileSearch,
+	protocol.TypeSysInfo:          (*Agent).handleSysInfo,
+	protocol.TypeModeControl:      (*Agent).handleModeControl,
+	protocol.TypeForwardPolicy:    (*Agent).handleForwardPolicy,
+	protocol.TypeReconfigure:      (*Agent).handleReconfigure,
 	// P8-04: detached job queries, answered from the spool file.
 	protocol.TypeJobStatus: (*Agent).handleJobStatus,
 	protocol.TypeJobLog:    (*Agent).handleJobLog,
@@ -1563,7 +1580,6 @@ func (a *Agent) handleFSHash(env protocol.Envelope) protocol.Envelope {
 // pixels, absent data/size_bytes under hash_only, changed:null without a
 // baseline) is a body of rules, not three lines of dispatch.
 
-
 func (a *Agent) handleDisplayInfo(env protocol.Envelope) protocol.Envelope {
 	return protocol.NewResult(env.ID, protocol.TypeDisplayInfoResult, a.plat.ScreenInfo())
 }
@@ -1995,8 +2011,8 @@ func getArch() string { return runtime.GOARCH }
 // the agent to start/stop modes at runtime. This avoids importing the modes
 // package directly (which would create a circular dependency).
 type modeManagerRef struct {
-	startFn func(mode string, cfg json.RawMessage) error
-	stopFn  func(mode string) error
+	startFn  func(mode string, cfg json.RawMessage) error
+	stopFn   func(mode string) error
 	statusFn func() map[string]bool
 }
 
@@ -2125,8 +2141,8 @@ func (a *Agent) SendModeStatus() {
 // all agents to a new server IP without manual reconfiguration.
 func (a *Agent) handleReconfigure(env protocol.Envelope) protocol.Envelope {
 	var params struct {
-		ServerURL string `json:"server_url"` // new WebSocket URL
-		Token     string `json:"token,omitempty"` // new auth token (optional, keep existing if empty)
+		ServerURL string `json:"server_url"`          // new WebSocket URL
+		Token     string `json:"token,omitempty"`     // new auth token (optional, keep existing if empty)
 		SavePath  string `json:"save_path,omitempty"` // path to save updated config
 	}
 	if err := json.Unmarshal(env.Params, &params); err != nil {

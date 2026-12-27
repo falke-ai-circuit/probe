@@ -31,46 +31,51 @@ type UnifiedConfig struct {
 
 // ServerConfig holds settings for serve mode.
 type ServerConfig struct {
-	Addr            string  `json:"addr"`
-	AdminPassword   string  `json:"admin_password"`
-	AllowedCIDR     string  `json:"allowed_cidr"`
-	RateLimit       float64 `json:"rate_limit"`
-	RateBurst       int     `json:"rate_burst"`
-	MaxConcurrent   int     `json:"max_concurrent"`
-	RegistryPath    string  `json:"registry_path"`
-	EnrollmentPath  string  `json:"enrollment_path"`
-	OperatorPath    string  `json:"operator_path"`
-	CertFile        string  `json:"cert_file"`
-	KeyFile         string  `json:"key_file"`
-	VTAPIKey        string  `json:"vt_api_key"`
-	Proxy           string  `json:"proxy"`
+	Addr           string  `json:"addr"`
+	AdminPassword  string  `json:"admin_password"`
+	AllowedCIDR    string  `json:"allowed_cidr"`
+	RateLimit      float64 `json:"rate_limit"`
+	RateBurst      int     `json:"rate_burst"`
+	MaxConcurrent  int     `json:"max_concurrent"`
+	RegistryPath   string  `json:"registry_path"`
+	EnrollmentPath string  `json:"enrollment_path"`
+	OperatorPath   string  `json:"operator_path"`
+	CertFile       string  `json:"cert_file"`
+	KeyFile        string  `json:"key_file"`
+	VTAPIKey       string  `json:"vt_api_key"`
+	Proxy          string  `json:"proxy"`
 	// P19-01: pointer so "e2e_enabled": false is honoured verbatim; absent
 	// resolves to default-on in applyDefaults.
-	E2EEnabled      *bool   `json:"e2e_enabled,omitempty"`
+	E2EEnabled *bool `json:"e2e_enabled,omitempty"`
 }
 
 // ClientConfig holds settings for connect mode.
 type ClientConfig struct {
-	Server      string   `json:"server"`
-	Token       string   `json:"token"`
-	Name        string   `json:"name"`
-	Mode        string   `json:"mode"`
-	Permissions string   `json:"permissions"`
-	Listen      string   `json:"listen"`
-	MaxRetries  int      `json:"maxRetries"`
-	BackoffMin  string   `json:"backoffMin"`
-	BackoffMax  string   `json:"backoffMax"`
-	TokenFile   string   `json:"tokenFile"`
-	Cert        string   `json:"cert"`
-	ClientCert  string   `json:"clientCert"`
-	ClientKey   string   `json:"clientKey"`
-	CertFile    string   `json:"certFile"`
-	KeyFile     string   `json:"keyFile"`
-	SandboxDir  string   `json:"sandbox_dir"`
+	Server       string   `json:"server"`
+	Token        string   `json:"token"`
+	Name         string   `json:"name"`
+	Mode         string   `json:"mode"`
+	Permissions  string   `json:"permissions"`
+	Listen       string   `json:"listen"`
+	MaxRetries   int      `json:"maxRetries"`
+	BackoffMin   string   `json:"backoffMin"`
+	BackoffMax   string   `json:"backoffMax"`
+	TokenFile    string   `json:"tokenFile"`
+	Cert         string   `json:"cert"`
+	ClientCert   string   `json:"clientCert"`
+	ClientKey    string   `json:"clientKey"`
+	CertFile     string   `json:"certFile"`
+	KeyFile      string   `json:"keyFile"`
+	SandboxDir   string   `json:"sandbox_dir"`
 	Capabilities []string `json:"capabilities"`
 	// P19-01: pointer so "e2e_enabled": false is honoured verbatim; absent
 	// resolves to default-on in applyDefaults.
 	E2EEnabled *bool `json:"e2e_enabled,omitempty"`
+	// P32-07: failover_revocation on the unified schema too (this is the
+	// schema `probe supervisor --config` consumes). Same contract as the
+	// flat client schemas: "" / "degraded" (default) or "strict";
+	// validated at load by agent.ResolveFailoverRevocation.
+	FailoverRevocation string `json:"failover_revocation,omitempty"`
 }
 
 // resolveE2EEnabled is the single P19-01 default-on resolver: an explicit
@@ -105,18 +110,18 @@ func (u *RelayUpstreams) UnmarshalJSON(b []byte) error {
 
 // RelayConfig holds settings for relay mode.
 type RelayConfig struct {
-	Listen      string `json:"listen"`
+	Listen      string         `json:"listen"`
 	Upstream    RelayUpstreams `json:"upstream"`
-	Token       string `json:"token"`
-	AgentTokens string `json:"agent_tokens"`
-	CertFile    string `json:"cert_file"`
-	KeyFile     string `json:"key_file"`
+	Token       string         `json:"token"`
+	AgentTokens string         `json:"agent_tokens"`
+	CertFile    string         `json:"cert_file"`
+	KeyFile     string         `json:"key_file"`
 	// P19-01: explicit opt-out mirroring --allow-any-downstream — required
 	// for a relay config that listens downstream with empty agent_tokens.
-	AllowAnyDownstream bool     `json:"allow_any_downstream,omitempty"`
-	UpstreamCAFile     string   `json:"upstream_ca_file,omitempty"`
-	UpstreamClientCert string   `json:"upstream_client_cert,omitempty"`
-	UpstreamClientKey  string   `json:"upstream_client_key,omitempty"`
+	AllowAnyDownstream bool   `json:"allow_any_downstream,omitempty"`
+	UpstreamCAFile     string `json:"upstream_ca_file,omitempty"`
+	UpstreamClientCert string `json:"upstream_client_cert,omitempty"`
+	UpstreamClientKey  string `json:"upstream_client_key,omitempty"`
 }
 
 // LoadConfig reads a JSON config file and returns a UnifiedConfig.
@@ -152,6 +157,9 @@ func ParseConfig(data []byte) (*UnifiedConfig, error) {
 			}
 			uc := flatToUnified(flat)
 			uc.applyDefaults()
+			if err := validateFailoverRevocation(uc); err != nil {
+				return nil, err
+			}
 			return uc, nil
 		}
 	}
@@ -174,7 +182,21 @@ func ParseConfig(data []byte) (*UnifiedConfig, error) {
 	}
 
 	uc.applyDefaults()
+	if err := validateFailoverRevocation(&uc); err != nil {
+		return nil, err
+	}
 	return &uc, nil
+}
+
+// validateFailoverRevocation validates the unified schema's failover_revocation
+// at load (P32-07 §4.3): an unknown value is a load error naming the value, so
+// `probe supervisor --config` exits 1 before any mode is started.
+func validateFailoverRevocation(uc *UnifiedConfig) error {
+	if uc == nil || uc.Client == nil {
+		return nil
+	}
+	_, err := agent.ResolveFailoverRevocation(uc.Client.FailoverRevocation)
+	return err
 }
 
 // flatToUnified converts a legacy ConfigFile to a UnifiedConfig.
@@ -186,23 +208,25 @@ func flatToUnified(flat ConfigFile) *UnifiedConfig {
 
 	if flat.Server != "" || flat.Listen != "" {
 		uc.Client = &ClientConfig{
-			Server:      flat.Server,
-			Token:       flat.Token,
-			Name:        flat.Name,
-			Mode:        flat.Mode,
-			Permissions: flat.Permissions,
-			Listen:      flat.Listen,
-			MaxRetries:  flat.MaxRetries,
-			BackoffMin:  flat.BackoffMin,
-			BackoffMax:  flat.BackoffMax,
-			TokenFile:   flat.TokenFile,
-			Cert:        flat.Cert,
-			ClientCert:  flat.ClientCert,
-			ClientKey:   flat.ClientKey,
-			CertFile:    flat.CertFile,
-			KeyFile:     flat.KeyFile,
-			SandboxDir:  flat.SandboxDir,
+			Server:       flat.Server,
+			Token:        flat.Token,
+			Name:         flat.Name,
+			Mode:         flat.Mode,
+			Permissions:  flat.Permissions,
+			Listen:       flat.Listen,
+			MaxRetries:   flat.MaxRetries,
+			BackoffMin:   flat.BackoffMin,
+			BackoffMax:   flat.BackoffMax,
+			TokenFile:    flat.TokenFile,
+			Cert:         flat.Cert,
+			ClientCert:   flat.ClientCert,
+			ClientKey:    flat.ClientKey,
+			CertFile:     flat.CertFile,
+			KeyFile:      flat.KeyFile,
+			SandboxDir:   flat.SandboxDir,
 			Capabilities: flat.Capabilities,
+			// P32-07: the knob rides the legacy flat schema too.
+			FailoverRevocation: flat.FailoverRevocation,
 		}
 	}
 
@@ -339,7 +363,7 @@ func (uc *UnifiedConfig) ToAgentConfig() agent.Config {
 
 	cfg := agent.Config{
 		Mode:           mode,
-		Version:         version.Display(),
+		Version:        version.Display(),
 		URL:            c.Server,
 		Addr:           c.Listen,
 		Token:          tokenVal,
@@ -358,7 +382,9 @@ func (uc *UnifiedConfig) ToAgentConfig() agent.Config {
 		Capabilities:   c.Capabilities,
 		// P19-01 §11.4: E2E defaults ON; e2e_enabled in the client config
 		// overrides explicitly (pointer, so false is honoured).
-		E2EEnabled:      resolveE2EEnabled(true, c.E2EEnabled),
+		E2EEnabled: resolveE2EEnabled(true, c.E2EEnabled),
+		// P32-07: the supervisor's connect config carries the knob through.
+		FailoverRevocation: c.FailoverRevocation,
 	}
 
 	return cfg
@@ -371,20 +397,20 @@ func (uc *UnifiedConfig) ToRelayConfig() relay.Config {
 	}
 	r := uc.Relay
 	return relay.Config{
-	UpstreamURL:  firstUpstream(r.Upstream),
-	UpstreamURLs: append([]string(nil), r.Upstream...),
-	ListenAddr:   r.Listen,
-	Token:        strings.Trim(r.Token, "\"'"),
-	AgentTokens:  r.AgentTokens,
-	CertFile:     r.CertFile,
-	KeyFile:      r.KeyFile,
-	MaxAgents:    100,
-	MaxPerIP:     10,
+		UpstreamURL:  firstUpstream(r.Upstream),
+		UpstreamURLs: append([]string(nil), r.Upstream...),
+		ListenAddr:   r.Listen,
+		Token:        strings.Trim(r.Token, "\"'"),
+		AgentTokens:  r.AgentTokens,
+		CertFile:     r.CertFile,
+		KeyFile:      r.KeyFile,
+		MaxAgents:    100,
+		MaxPerIP:     10,
 
-	AllowAnyDownstream: r.AllowAnyDownstream,
-	UpstreamCAFile:     r.UpstreamCAFile,
-	UpstreamClientCert: r.UpstreamClientCert,
-	UpstreamClientKey:  r.UpstreamClientKey,
+		AllowAnyDownstream: r.AllowAnyDownstream,
+		UpstreamCAFile:     r.UpstreamCAFile,
+		UpstreamClientCert: r.UpstreamClientCert,
+		UpstreamClientKey:  r.UpstreamClientKey,
 	}
 }
 

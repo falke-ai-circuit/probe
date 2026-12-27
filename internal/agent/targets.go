@@ -6,6 +6,62 @@ import (
 	"strings"
 )
 
+// P32-07: the two values of the agent's revocation state (design §4.2).
+//
+//	revocationPropagated  — the initial value: the walk has not hopped, so the
+//	                        session is the one the agent dialled as configured.
+//	revocationUnconfirmed — set on EVERY hop and never cleared in-process:
+//	                        there is no server→agent revocation watermark at
+//	                        this sha, so the client cannot know whether a
+//	                        revocation has reached the new candidate. The
+//	                        degraded state is reported explicitly rather than
+//	                        connecting silently.
+const (
+	revocationPropagated  = "propagated"
+	revocationUnconfirmed = "unconfirmed"
+)
+
+// P32-07: the failover_revocation knob values (design §4.3).
+//
+//	"" / "degraded" — hop allowed on a transport failure; the session is marked
+//	                  revocation_state=unconfirmed. The default.
+//	"strict"        — a hop is refused while no revocation-propagation proof
+//	                  exists: the walk stays on the current candidate and
+//	                  retries it (single-target behaviour). At this sha strict
+//	                  means "never hop".
+const (
+	FailoverRevocationDegraded = "degraded"
+	FailoverRevocationStrict   = "strict"
+)
+
+// ResolveFailoverRevocation validates the failover_revocation config value and
+// returns the normalised spelling ("degraded" or "strict"). An unknown value
+// is a config error naming the value, so every entrypoint can exit 1 at load
+// before any dial rather than silently taking a default.
+func ResolveFailoverRevocation(v string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", FailoverRevocationDegraded:
+		return FailoverRevocationDegraded, nil
+	case FailoverRevocationStrict:
+		return FailoverRevocationStrict, nil
+	default:
+		return "", fmt.Errorf("failover_revocation %q is not a known value: use \"degraded\" (default: hop allowed, session marked revocation_state=unconfirmed) or \"strict\" (hop refused while revocation propagation is unconfirmed)", v)
+	}
+}
+
+// resolveFailoverRevocation is the constructor-side resolver: an unusable value
+// falls back to degraded and says so, mirroring resolveAgentSecPosture. The
+// entrypoints validate first (ResolveFailoverRevocation) and exit 1, so this
+// fallback only covers a Config built in-process.
+func resolveFailoverRevocation(v string) string {
+	r, err := ResolveFailoverRevocation(v)
+	if err != nil {
+		log.Printf("[failover] unusable failover_revocation; using degraded: %v", err)
+		return FailoverRevocationDegraded
+	}
+	return r
+}
+
 // ServerTarget is one candidate the client may connect to, in priority order.
 // Pin is the K1 public key of THIS server (hex or base64, 32 bytes), the same
 // spelling agent_sec_server_pin takes (agent_sec.go:278-295). A config that

@@ -79,6 +79,15 @@ type State struct {
 	// is set, empty otherwise. It is evidence, not a claim: the status command
 	// reports the service manager's own view separately.
 	Service string `json:"service,omitempty"`
+	// P32-07: the failover record (design §4.2). All three are omitempty and
+	// zero on a no-hop run, so a process that never hopped publishes the same
+	// bytes as before these fields existed. After a hop RevocationState is
+	// "unconfirmed" (no revocation-propagation proof exists at this sha),
+	// ActiveServer is the candidate URL now dialled, and FailoverHops counts
+	// the index changes taken.
+	RevocationState string `json:"revocation_state,omitempty"`
+	ActiveServer    string `json:"active_server,omitempty"`
+	FailoverHops    int    `json:"failover_hops,omitempty"`
 }
 
 // Report is the answer a status command prints. State is one of "running",

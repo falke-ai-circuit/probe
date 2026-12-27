@@ -140,22 +140,22 @@ type ConfigFile struct {
 	// valid as the one-element legacy alias; agent.ResolveTargets normalises
 	// both into one list.
 	Servers      []agent.ServerTarget `json:"servers,omitempty"`
-	Token        string   `json:"token"`        // auth token
-	Name         string   `json:"name"`         // display name for this agent
-	Mode         string   `json:"mode"`         // "silent" or "interactive"
-	Listen       string   `json:"listen"`       // inbound listen address (optional)
-	MaxRetries   int      `json:"maxRetries"`   // 0 = infinite
-	BackoffMin   string   `json:"backoffMin"`   // e.g. "1s"
-	BackoffMax   string   `json:"backoffMax"`   // e.g. "60s"
-	TokenFile    string   `json:"tokenFile"`    // path to persist rotated token
-	Cert         string   `json:"cert"`         // CA cert for TLS verification
-	ClientCert   string   `json:"clientCert"`   // client cert for mTLS
-	ClientKey    string   `json:"clientKey"`    // client key for mTLS
-	CertFile     string   `json:"certFile"`     // TLS cert for inbound server
-	KeyFile      string   `json:"keyFile"`      // TLS key for inbound server
-	Permissions  string   `json:"permissions"`  // "read-only", "standard", "full" (default: "full")
-	SandboxDir   string   `json:"sandbox_dir"`  // restrict fs ops to this directory (empty = no restriction)
-	Capabilities []string `json:"capabilities"` // capabilities to advertise to server (empty = all, backward compat)
+	Token        string               `json:"token"`        // auth token
+	Name         string               `json:"name"`         // display name for this agent
+	Mode         string               `json:"mode"`         // "silent" or "interactive"
+	Listen       string               `json:"listen"`       // inbound listen address (optional)
+	MaxRetries   int                  `json:"maxRetries"`   // 0 = infinite
+	BackoffMin   string               `json:"backoffMin"`   // e.g. "1s"
+	BackoffMax   string               `json:"backoffMax"`   // e.g. "60s"
+	TokenFile    string               `json:"tokenFile"`    // path to persist rotated token
+	Cert         string               `json:"cert"`         // CA cert for TLS verification
+	ClientCert   string               `json:"clientCert"`   // client cert for mTLS
+	ClientKey    string               `json:"clientKey"`    // client key for mTLS
+	CertFile     string               `json:"certFile"`     // TLS cert for inbound server
+	KeyFile      string               `json:"keyFile"`      // TLS key for inbound server
+	Permissions  string               `json:"permissions"`  // "read-only", "standard", "full" (default: "full")
+	SandboxDir   string               `json:"sandbox_dir"`  // restrict fs ops to this directory (empty = no restriction)
+	Capabilities []string             `json:"capabilities"` // capabilities to advertise to server (empty = all, backward compat)
 	// P23-16: pointer so an explicit "e2e_enabled": false is honoured
 	// verbatim; absent resolves to default-on (P19-01 §11.4 posture) via
 	// connectE2EPosture.
@@ -170,6 +170,12 @@ type ConfigFile struct {
 	AgentSec          string `json:"agent_sec"`
 	AgentSecServerPin string `json:"agent_sec_server_pin"`
 	AgentSecMinter    string `json:"agent_sec_minter"`
+	// P32-07: what a failover hop does while the revocation state is
+	// unconfirmed. "" / "degraded" (DEFAULT): hop allowed, session marked
+	// revocation_state=unconfirmed. "strict": hop refused, the walk stays on
+	// the current candidate. Validated by agent.ResolveFailoverRevocation;
+	// an unknown value exits 1 before any dial.
+	FailoverRevocation string `json:"failover_revocation"`
 }
 
 // agentSecFromFlagOrConfig is the P31-10A precedence rule, mirroring
@@ -402,6 +408,13 @@ func runClient() {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", terr)
 		os.Exit(1)
 	}
+	// P32-07: failover_revocation is validated at load — an unknown value
+	// exits 1 naming the value before any dial.
+	failoverRev, ferr := agent.ResolveFailoverRevocation(fcfg.FailoverRevocation)
+	if ferr != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", ferr)
+		os.Exit(1)
+	}
 
 	mode := fcfg.Mode
 	if mode == "" {
@@ -488,6 +501,8 @@ func runClient() {
 		// targets[0].URL so a legacy single-`server` config dials the same
 		// URL as before.
 		Targets: targets,
+		// P32-07: the validated failover_revocation knob.
+		FailoverRevocation: failoverRev,
 	}
 
 	// Ensure the WebSocket URL includes the /ws path the server expects
