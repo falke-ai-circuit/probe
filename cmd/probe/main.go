@@ -413,6 +413,16 @@ func registerFactories(mgr *modes.Manager) {
 		if perms == "" {
 			perms = "full"
 		}
+		// P32-07F F1: validate failover_revocation HERE, before building the
+		// agent config — the mode factory is the boundary for the mgmt-API
+		// payload (POST /api/mgmt/start). An unknown value must refuse the
+		// start with the value named (HTTP 400 via StartMode), never fall
+		// through to agent.New's degraded fallback: a typo of "strict" would
+		// silently become hop-allowed + revocation_state=unconfirmed.
+		failoverRev, ferr := agent.ResolveFailoverRevocation(c.FailoverRevocation)
+		if ferr != nil {
+			return nil, ferr
+		}
 		url := c.Server
 		if url != "" && !strings.Contains(url, "/ws") {
 			url = strings.TrimRight(url, "/") + "/ws"
@@ -428,9 +438,9 @@ func registerFactories(mgr *modes.Manager) {
 			// P19-01 §11.4: E2E defaults ON for agents started via supervisor
 			// connect config; e2e_enabled in the JSON overrides explicitly.
 			E2EEnabled: resolveE2EEnabled(true, c.E2EEnabled),
-			// P32-07: failover_revocation from the supervisor payload; New()
-			// resolves it (unknown falls back to degraded there).
-			FailoverRevocation: c.FailoverRevocation,
+			// P32-07F: failover_revocation from the supervisor payload, validated
+			// above and normalised ("degraded" | "strict").
+			FailoverRevocation: failoverRev,
 		}
 		return modes.NewConnectMode(ac), nil
 	})
