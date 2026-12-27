@@ -2,7 +2,7 @@
 
 Remote agent for the Hermes ecosystem. Run Hermes natively on any remote machine using the main server's LLM infrastructure.
 
-**Version:** v1.13.0
+**Version:** v1.20.14
 **Repo:** `github.com/falke-ai-circuit/probe`
 **Go:** 1.22 (Go 1.23/1.25 crash on Valmet VM — pinned to 1.22)
 **Dependencies:** `gorilla/websocket` only (zero other external deps)

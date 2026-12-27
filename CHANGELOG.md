@@ -3,6 +3,46 @@
 All notable changes to PROBE are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follows [Semantic Versioning](https://semver.org/).
 
+## [v1.20.14] — 2026-12-27
+
+### Added — Multi-server client fallback (`servers[]`, ordered candidates)
+
+- **`servers[]` config** (`cmd/probe-client`, `cmd/probe`): an ordered candidate list of
+  `{url, pin}` entries with per-candidate key pins. The legacy single `server` string stays
+  valid as the one-element alias; `servers: []` (explicitly empty) is refused while `servers`
+  absent is still the legacy form. Embedded `configB64` clients read the same schema.
+- **Candidate walker** (`internal/agent/walker.go`, `internal/agent/targets.go`): the client
+  walks the candidate list on transport failure only — policy refusals, auth failures and
+  PEER_* frames end the walk at that candidate. `hopTo` is the only candidate-index mover; the
+  walk logs one `[failover] hop=<n> … trigger=… attempts=… revocation_state=…` line per hop,
+  and the status record gains `active_server`, `failover_hops` and `revocation_state` only
+  after a walk (an unchanged single-`server` config keeps its old status shape).
+- **Revocation-aware failover** (`failover_revocation`): default (`""`/`degraded`) allows the
+  hop on transport failure and marks `revocation_state=unconfirmed` because the client cannot
+  see the next server's deny list; `strict` refuses to hop while no propagation proof exists;
+  an unknown value is rejected at load. The refusal latch is lifted only by an admitted
+  session (a server frame read) or a candidate-index change — a socket closed before any
+  frame does not lift it.
+- **Per-candidate pin** (`internal/agent/agent_sec.go`): the sealed handshake verifies against
+  the pin of the candidate being dialled; a `PEER_*` refusal (`PEER_ADMITTED_DENIED`,
+  `PEER_SEC_REQUIRED`) never falls back to plaintext.
+
+### Fixed
+
+- **Relayed envelope parity** (P31-165): the five agent→server arms mirror the direct dispatcher.
+- **Stream-frame store** (P31-167/169/169F): the stored frame is keyed by its stream, not the
+  agent; the 409 predicate is liveness (not stored-frame).
+- **Re-parent on uplink wire** (P31-161): a locally-landed agent is re-parented to the relay
+  when the uplink wires; relayed children sit on their parent's ray in the topology layout
+  (P31-178).
+- **Capture** (P31-171): non-X11 capture reaches `platform.CaptureDisplay`; the stream gate
+  matches the frame backend.
+- **Server teardown/ordering** (P31-166/168/168F/168G/170/173): conn installed before its id
+  is published, snapshot order is write order, a closed store writes nothing, a signal cannot
+  outrun the state it reports, refusal classification waits on the agent's latch.
+- **Dashboard** (P36-01): clients render as circles, not squares, in the topology graph.
+- **Build** (P36-03B): `linux/arm64` probe-server build target.
+
 ## [v1.18.6] — 2026-11-18
 
 ### Added — Bootstrap + swap package (`internal/upgrade`)
