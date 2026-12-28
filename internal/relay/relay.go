@@ -135,9 +135,9 @@ type Config struct {
 	AllowAnyDownstream bool
 	// P19-01: CA cert file PEM for verifying the upstream server on wss://
 	// candidates; client cert + key for mTLS on the upstream hop.
-	UpstreamCAFile      string
-	UpstreamClientCert  string
-	UpstreamClientKey   string
+	UpstreamCAFile     string
+	UpstreamClientCert string
+	UpstreamClientKey  string
 
 	// ---- P31-12 L1 sealing (P31-03 §5.1), dialing side ----
 	// UplinkSec is the posture: "" / "allow-plaintext" (default) dials exactly
@@ -185,10 +185,10 @@ func (c Config) Validate() error {
 
 // Relay is the bridge between downstream agents and upstream server.
 type Relay struct {
-	cfg        Config
+	cfg Config
 	// startErr holds the Validate refusal from New (P19-01): a config that
 	// would have started with accept-all downstream. Run returns it.
-	startErr error
+	startErr   error
 	magic      byte
 	channels   *ChannelMap
 	upstream   *websocket.Conn
@@ -229,19 +229,19 @@ type Relay struct {
 	// RunUplinkOnly; linkDownCb is the per-run exit hook fired once when
 	// the dispatch loop ends. panicCB is FM-1.1's audit hook. All lazily
 	// initialised so Relay literals in existing tests stay valid.
-	signalMu     sync.Mutex
-	stopCh       chan struct{}
-	linkDownCb   func()
+	signalMu      sync.Mutex
+	stopCh        chan struct{}
+	linkDownCb    func()
 	linkDownFired bool
-	stopOnce     sync.Once
-	panicMu      sync.RWMutex
-	panicCB      func(msg string)
+	stopOnce      sync.Once
+	panicMu       sync.RWMutex
+	panicCB       func(msg string)
 
 	// P17-02: uplink-up hook (fire-once per Relay), peer backend's
 	// `connected` transition (§4). uplinkSignalsInit lazily initialises
 	// stopCh/uplinkDown so Relay literals in existing tests stay valid.
-	uplinkUpMu  sync.RWMutex
-	uplinkUpCB  func()
+	uplinkUpMu   sync.RWMutex
+	uplinkUpCB   func()
 	uplinkUpOnce sync.Once
 }
 
@@ -271,15 +271,15 @@ func New(cfg Config) *Relay {
 	// cfg.RelayID is preserved from input if already set
 	cands := resolveCandidates(cfg)
 	return &Relay{
-		cfg:      cfg,
+		cfg:        cfg,
 		candidates: cands,
 		candState:  make([]candidateState, len(cands)),
-		magic:    0x02 + (b[0] % 0xFE), // 0x02..0xFF
-		channels: NewChannelMap(),
-		ipCounts: make(map[string]int),
-		token:    cfg.Token,
-		tokenFP:  TokenFingerprint(cfg.Token),
-		stopCh:   make(chan struct{}),
+		magic:      0x02 + (b[0] % 0xFE), // 0x02..0xFF
+		channels:   NewChannelMap(),
+		ipCounts:   make(map[string]int),
+		token:      cfg.Token,
+		tokenFP:    TokenFingerprint(cfg.Token),
+		stopCh:     make(chan struct{}),
 	}
 }
 
@@ -378,7 +378,7 @@ func (r *Relay) connectUpstream() error {
 	for i, c := range r.candidates {
 		r.noteAttempt(i)
 		conn, err := r.dial(c)
-	if err != nil {
+		if err != nil {
 			r.recordCandidateFailure(i, err)
 			failures = append(failures, fmt.Sprintf("%s: %v", c.url, err))
 			log.Printf("[relay] candidate %d/%d %s skipped: %v", i+1, len(r.candidates), c.url, err)
@@ -974,6 +974,11 @@ func (r *Relay) handleDownstream(w http.ResponseWriter, req *http.Request) {
 	}
 	r.upstreamMu.Unlock()
 
+	// P36-11: a client that arrived AFTER registration is not in the snapshot
+	// the registration frame carried — announce the new set now. Sent after
+	// the first frame so the name the snapshot composes from is on record.
+	r.sendAdvertisement()
+
 	// Pipe: agent → relay → server
 	go r.pipeAgentToServer(conn, ch, ip)
 }
@@ -1258,6 +1263,9 @@ func (r *Relay) pipeAgentToServer(conn *websocket.Conn, ch *Channel, ip string) 
 	defer func() {
 		r.channels.Close(ch.ID)
 		r.sendChannelClose(ch)
+		// P36-11: the client is gone from the advertised set now; re-announce
+		// so the upstream stops listing a client this relay no longer serves.
+		r.sendAdvertisement()
 		conn.Close()
 		log.Printf("[relay] channel %d closed (agent from %s)", ch.ID, ip)
 	}()
@@ -1308,6 +1316,47 @@ func (r *Relay) sendChannelOpen(ch *Channel) {
 	if r.upstream != nil {
 		r.upstream.WriteMessage(websocket.BinaryMessage, frame)
 	}
+}
+
+// sendAdvertisement (P36-11) re-sends this relay's own client list upstream
+// after registration.
+//
+// The registration frame carries advertisedSnapshot() once, at connect time
+// (relay.go:480); a client that connects to this relay LATER was never
+// announced, so the upstream's topology read advertised_children: 0 for a
+// relay that had clients. The receiver's read loop already accepts a later
+// advertised_children frame (relay_ws.go:1755) and REPLACES its stored list
+// with it, so this sends a full snapshot — from the same advertisedSnapshot()
+// source, never a second list — on every client-set change (a client connects
+// or disconnects). The registration-time snapshot is untouched.
+func (r *Relay) sendAdvertisement() {
+	children := r.advertisedSnapshot()
+	hostID := strings.TrimSpace(r.cfg.HostID)
+	if hostID == "" {
+		hostID, _ = os.Hostname()
+	}
+	ctrl := ControlMessage{
+		Type:       "advertised_children",
+		ServerID:   r.cfg.RelayID,
+		HostID:     hostID,
+		Children:   children,
+		Advertises: true,
+	}
+	frame, err := MakeControlFrame(r.magic, ctrl)
+	if err != nil {
+		log.Printf("[relay] advertisement frame not marshalled: %v", err)
+		return
+	}
+	r.upstreamMu.Lock()
+	defer r.upstreamMu.Unlock()
+	if r.upstream == nil || !r.upstreamOK.Load() {
+		return
+	}
+	if werr := r.upstream.WriteMessage(websocket.BinaryMessage, frame); werr != nil {
+		log.Printf("[relay] advertisement write error: %v", werr)
+		return
+	}
+	log.Printf("[relay] advertised %d directly connected agents after client-set change", len(children))
 }
 
 // routeClaimFor is the route header this relay puts on a channel's open frame

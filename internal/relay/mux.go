@@ -17,9 +17,9 @@ var frameMagic byte = 0x7B // default, overridden by Relay.Run()
 
 // ControlMessage is sent on channelID=0 for relay lifecycle events.
 type ControlMessage struct {
-	Type      string          `json:"type"` // "relay_register", "channel_open", "channel_close", "heartbeat", "peer_hello"
-	ChannelID uint32          `json:"channel_id,omitempty"`
-	RelayID   string          `json:"relay_id,omitempty"`
+	Type      string `json:"type"` // "relay_register", "channel_open", "channel_close", "heartbeat", "peer_hello"
+	ChannelID uint32 `json:"channel_id,omitempty"`
+	RelayID   string `json:"relay_id,omitempty"`
 	// P31-21 (F5): NOT used on relay_register any more. The uplink credential
 	// is presented in the Bearer header of the same socket and that header is
 	// what authenticates; carrying a second plaintext copy in the body put a
@@ -65,6 +65,24 @@ type ControlMessage struct {
 	// or the registry — see the receiver's route_claim.go, which records it
 	// and consents to nothing.
 	Route *RouteClaim `json:"route,omitempty"`
+
+	// P36-11: an `advertised_children` control frame sent AFTER registration,
+	// when this relay's own client set changes. The receiver's read loop
+	// (internal/server/relay_ws.go:1755) REPLACES its stored advertisement
+	// with the list carried here, so this is a full snapshot from the same
+	// advertisedSnapshot() source the registration frame uses — never a
+	// delta. Without it a peer whose client connects after registration kept
+	// reporting zero clients upstream.
+	//
+	// All four are omitempty so every other control frame (channel_open,
+	// channel_close, peer_hello, refusal, …) is byte-identical to before.
+	// Children keeps omitempty for the same reason: an empty claim decodes
+	// on the receiver as an empty list (len 0), which is the honest
+	// "advertises nothing" reading the server already renders.
+	ServerID   string            `json:"server_id,omitempty"`
+	HostID     string            `json:"host_id,omitempty"`
+	Children   []AdvertisedChild `json:"children,omitempty"`
+	Advertises bool              `json:"advertises,omitempty"`
 }
 
 // RouteClaim is the routing header P31-03 §6.2 puts on channel_open. Field
