@@ -838,6 +838,32 @@ table .trigger-badge.once { color: var(--text-muted); border-color: var(--border
   .stat-grid { grid-template-columns: repeat(3, 1fr); }
 }
 
+/* === SIDEBAR TOGGLE (P36-15) — the hamburger is the MOBILE control. The
+   button is always rendered (Sidebar.tsx), so without a base rule it painted
+   UA-native chrome (white strip) on every desktop page. Base rule on the
+   interaction tokens; hidden from 769px up, where the sidebar is persistent. === */
+.sidebar-toggle {
+  position: fixed;
+  top: 12px; left: 12px;
+  z-index: 200;
+  display: flex; align-items: center; justify-content: center;
+  width: 40px; height: 40px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-glow);
+  border-radius: var(--radius);
+  color: var(--green);
+  cursor: pointer;
+}
+.sidebar-toggle:hover {
+  background: var(--hover-bg-strong);
+  border-color: var(--green);
+  box-shadow: var(--hover-shadow);
+}
+
+@media (min-width: 769px) {
+  .sidebar-toggle { display: none; }
+}
+
 /* === MOBILE RESPONSIVE (audit F5) === */
 @media (max-width: 768px) {
   :root { --sidebar-width: 240px; }
@@ -854,18 +880,6 @@ table .trigger-badge.once { color: var(--text-muted); border-color: var(--border
   }
   .sidebar.open { transform: translateX(0); }
 
-  .sidebar-toggle {
-    position: fixed;
-    top: 12px; left: 12px;
-    z-index: 200;
-    display: flex; align-items: center; justify-content: center;
-    width: 40px; height: 40px;
-    background: var(--bg-card);
-    border: 1px solid var(--border-glow);
-    border-radius: var(--radius);
-    color: var(--green);
-    cursor: pointer;
-  }
   .sidebar-backdrop {
     position: fixed;
     inset: 0;

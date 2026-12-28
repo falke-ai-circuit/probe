@@ -100,4 +100,66 @@ describe('P36-06 interaction tokens', () => {
     }
     expect(offenders, offenders.join('\n')).toEqual([])
   })
+
+  // P36-15 — the always-rendered <button class="sidebar-toggle"> (Sidebar.tsx)
+  // had NO base rule outside the max-width media query, so on desktop it
+  // computed UA-native chrome (background rgb(239,239,239), 26px wide white
+  // strip at x=0). T5 pins a tokenised base rule + a desktop hide rule.
+  it('T5 P36-15 .sidebar-toggle has a tokenised base rule and is hidden on desktop', () => {
+    const text = css.replace(/\/\*[\s\S]*?\*\//g, '')
+    // mediaBlocks: every @media query with its (one-level) body.
+    const media: { query: string; body: string }[] = []
+    const re = /@media\s*([^{]*)\{/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(text)) !== null) {
+      let depth = 1
+      let j = re.lastIndex
+      while (j < text.length && depth > 0) {
+        if (text[j] === '{') depth++
+        else if (text[j] === '}') depth--
+        j++
+      }
+      media.push({ query: m[1].trim(), body: text.slice(re.lastIndex, j - 1) })
+      re.lastIndex = j
+    }
+    // Base rules = the css with every @media block cut out.
+    let base = ''
+    let cur = 0
+    for (const mm of media) {
+      const at = text.indexOf('@media' + (mm.query ? '' : ''), cur)
+      // locate this block's start by its query text
+      const starts = text.indexOf(mm.query, cur)
+      base += text.slice(cur, starts)
+      const open = text.indexOf('{', starts)
+      let depth = 1
+      let j = open + 1
+      while (j < text.length && depth > 0) {
+        if (text[j] === '{') depth++
+        else if (text[j] === '}') depth--
+        j++
+      }
+      cur = j
+      void at
+    }
+    base += text.slice(cur)
+
+    const baseRules = cssRuleBlocks(base).filter(({ selector }) => /(^|[\s,])\.sidebar-toggle\b/.test(selector))
+    expect(baseRules.length, 'no base .sidebar-toggle rule outside @media').toBeGreaterThan(0)
+    const body = baseRules[0].body
+    expect(body, 'base rule must use the interaction tokens').toContain('var(--bg-card)')
+    expect(body).toContain('var(--green)')
+    expect(COLOUR_LITERAL.test(body), 'base .sidebar-toggle rule carries a raw colour literal: ' + body).toBe(false)
+
+    const desktop = media.find(({ query, body }) => /min-width:\s*769px/.test(query) && /\.sidebar-toggle\b/.test(body))
+    expect(desktop, 'no desktop hide rule for .sidebar-toggle (@media min-width: 769px)').toBeDefined()
+    expect(desktop!.body.replace(/\s+/g, ' '), 'desktop rule must hide the toggle').toContain('display: none')
+
+    const mobile = media.find(({ query, body }) => /max-width:\s*768px/.test(query) && /\.sidebar-toggle\b/.test(body))
+    if (mobile) {
+      expect(mobile.body, 'mobile .sidebar-toggle must stay visible').not.toContain('display: none')
+    } else {
+      // no mobile override: the base rule's display is what mobile gets
+      expect(body, 'base .sidebar-toggle must stay visible (display: flex) for mobile').toContain('display: flex')
+    }
+  })
 })
