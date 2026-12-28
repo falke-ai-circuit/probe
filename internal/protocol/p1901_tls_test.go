@@ -66,14 +66,14 @@ func p1901TLSServer(t *testing.T) (string, string) {
 
 func p1901CertTemplate() x509.Certificate {
 	return x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "localhost"},
-		DNSNames:     []string{"localhost"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.IPv6loopback},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		IsCA:         true,
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.IPv6loopback},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		IsCA:                  true,
 		BasicConstraintsValid: true,
 	}
 }
@@ -82,7 +82,7 @@ func p1901CertTemplate() x509.Certificate {
 // the dial refuses BEFORE any handshake, naming the rule.
 func TestP1901_WSSWithoutCAFailsLoud(t *testing.T) {
 	url, _ := p1901TLSServer(t)
-	_, err := Dial(url, "", "", "", "tok")
+	_, err := Dial(url, "", nil, "", "", "tok")
 	if err == nil {
 		t.Fatalf("wss dial without CA SUCCEEDED — the silent InsecureSkipVerify default is back")
 	}
@@ -112,7 +112,7 @@ func TestP1901_WSSWithCADialRejectsWrongCA(t *testing.T) {
 	if err := os.WriteFile(wrongCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
 		t.Fatalf("write wrong ca: %v", err)
 	}
-	if _, err := Dial(url, wrongCA, "", "", "tok"); err == nil {
+	if _, err := Dial(url, wrongCA, nil, "", "", "tok"); err == nil {
 		t.Fatalf("dial with a WRONG CA succeeded — certificate verification is not enforced")
 	} else {
 		t.Logf("wrong CA refused: %v", err)
@@ -122,7 +122,7 @@ func TestP1901_WSSWithCADialRejectsWrongCA(t *testing.T) {
 	// server's plain 101-lite handler, not a verification error) — the pin
 	// is that the CA-pool path verifies and allows the handshake to run.
 	_ = caPath
-	if _, err := Dial(url, caPath, "", "", "tok"); err != nil && strings.Contains(err.Error(), "certificate") {
+	if _, err := Dial(url, caPath, nil, "", "", "tok"); err != nil && strings.Contains(err.Error(), "certificate") {
 		t.Fatalf("dial with the CORRECT CA hit a certificate error: %v", err)
 	} else if err != nil {
 		t.Logf("correct CA dial past verification (handler refusal expected in this rig): %v", err)
@@ -136,7 +136,7 @@ func TestP1901_SkipVerifyOptOutRestoresDial(t *testing.T) {
 	prev := SkipVerify()
 	SetSkipVerify(true)
 	t.Cleanup(func() { SetSkipVerify(prev) })
-	conn, err := Dial(url, "", "", "", "tok")
+	conn, err := Dial(url, "", nil, "", "", "tok")
 	if conn != nil {
 		conn.Close()
 	}

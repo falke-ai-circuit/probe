@@ -32,23 +32,26 @@ type ConfigFile struct {
 	// P32-04: ordered candidate list `servers:[{url,pin}]`. `server` above
 	// stays valid as the one-element legacy alias; ResolveTargets normalises
 	// both into one list.
-	Servers      []agent.ServerTarget `json:"servers,omitempty"`
-	Token        string               `json:"token"`
-	Name         string               `json:"name"`
-	Mode         string               `json:"mode"`
-	Listen       string               `json:"listen"`
-	MaxRetries   int                  `json:"maxRetries"`
-	BackoffMin   string               `json:"backoffMin"`
-	BackoffMax   string               `json:"backoffMax"`
-	TokenFile    string               `json:"tokenFile"`
-	Cert         string               `json:"cert"`
-	ClientCert   string               `json:"clientCert"`
-	ClientKey    string               `json:"clientKey"`
-	CertFile     string               `json:"certFile"`
-	KeyFile      string               `json:"keyFile"`
-	Permissions  string               `json:"permissions"`
-	SandboxDir   string               `json:"sandbox_dir"`
-	Capabilities []string             `json:"capabilities"`
+	Servers    []agent.ServerTarget `json:"servers,omitempty"`
+	Token      string               `json:"token"`
+	Name       string               `json:"name"`
+	Mode       string               `json:"mode"`
+	Listen     string               `json:"listen"`
+	MaxRetries int                  `json:"maxRetries"`
+	BackoffMin string               `json:"backoffMin"`
+	BackoffMax string               `json:"backoffMax"`
+	TokenFile  string               `json:"tokenFile"`
+	Cert       string               `json:"cert"`
+	// CAPEM is the CA certificate PEM embedded in the config (`ca_pem`,
+	// P33-05). When set it takes precedence over Cert (which is never read).
+	CAPEM        string   `json:"ca_pem,omitempty"`
+	ClientCert   string   `json:"clientCert"`
+	ClientKey    string   `json:"clientKey"`
+	CertFile     string   `json:"certFile"`
+	KeyFile      string   `json:"keyFile"`
+	Permissions  string   `json:"permissions"`
+	SandboxDir   string   `json:"sandbox_dir"`
+	Capabilities []string `json:"capabilities"`
 	// P19-01: pointer so an explicit "e2e_enabled": false is honoured while
 	// an absent field resolves to default-on via resolveE2EEnabled.
 	E2EEnabled *bool `json:"e2e_enabled,omitempty"`
@@ -224,6 +227,7 @@ func runConnect(args []string) {
 		Addr:           fcfg.Listen,
 		Token:          tokenVal,
 		CertPath:       fcfg.Cert,
+		CAPEM:          []byte(fcfg.CAPEM),
 		ClientCertFile: fcfg.ClientCert,
 		ClientKeyFile:  fcfg.ClientKey,
 		CertFile:       fcfg.CertFile,

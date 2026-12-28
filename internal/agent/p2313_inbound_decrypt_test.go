@@ -79,7 +79,7 @@ func readAgentHello(t *testing.T, conn *websocket.Conn, mgr *crypto.Manager) pro
 // first-session behaviour). Exported: the server-package one-hop rig
 // (internal/server) drives the production agent through it.
 func (a *Agent) P2313Connect() error {
-	conn, err := protocol.Dial(a.cfg.URL, a.cfg.CertPath, a.cfg.ClientCertFile, a.cfg.ClientKeyFile, a.cfg.Token)
+	conn, err := protocol.Dial(a.cfg.URL, a.cfg.CertPath, a.cfg.CAPEM, a.cfg.ClientCertFile, a.cfg.ClientKeyFile, a.cfg.Token)
 	if err != nil {
 		return err
 	}

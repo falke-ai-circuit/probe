@@ -4,8 +4,8 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/pem"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"log"
 	"net/http"
@@ -41,10 +41,32 @@ func SetSkipVerify(v bool) {
 // SkipVerify reports the current opt-out state (for tests and config dumps).
 func SkipVerify() bool { return skipVerify }
 
-// tlsConfigFor builds the client TLS config for a wss:// dial. certPath is
-// the CA cert PEM; when empty verification cannot be performed and the call
-// FAILS LOUDLY unless the explicit PROBE_TLS_SKIP_VERIFY=true opt-out is set.
-func tlsConfigFor(certPath string) (*tls.Config, error) {
+// TLSConfigForPEM builds the client TLS config from CA certificate PEM bytes
+// carried in the agent config (`ca_pem`, P33-05 design §4). Same body as
+// TLSConfigFor, AppendCertsFromPEM instead of a file read, MinVersion TLS1.3
+// and NO skip-verify arm: a ca_pem that does not parse is a hard error, never
+// an unverified dial.
+func TLSConfigForPEM(caPEM []byte) (*tls.Config, error) {
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+	}
+	certPool := x509.NewCertPool()
+	if !certPool.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("failed to parse ca_pem")
+	}
+	cfg.RootCAs = certPool
+	return cfg, nil
+}
+
+// tlsConfigFor builds the client TLS config for a wss:// dial. caPEM is the
+// embedded CA certificate PEM (`ca_pem`); certPath is the CA cert file path.
+// Resolution is ONE order (P33-05 design §4): ca_pem → TLSConfigForPEM; else
+// certPath → TLSConfigFor (which fails loudly when empty unless the explicit
+// PROBE_TLS_SKIP_VERIFY=true opt-out is set).
+func tlsConfigFor(certPath string, caPEM []byte) (*tls.Config, error) {
+	if len(caPEM) > 0 {
+		return TLSConfigForPEM(caPEM)
+	}
 	return TLSConfigFor(certPath)
 }
 
@@ -83,8 +105,8 @@ func TLSConfigFor(certPath string) (*tls.Config, error) {
 //
 // P19-01: a wss:// URL with an empty certPath FAILS LOUDLY unless the
 // explicit PROBE_TLS_SKIP_VERIFY=true opt-out is set (see tlsConfigFor).
-func Dial(rawURL string, certPath string, clientCertFile string, clientKeyFile string, token string) (*websocket.Conn, error) {
-	return DialWithTimeout(rawURL, certPath, clientCertFile, clientKeyFile, token, 10*time.Second)
+func Dial(rawURL string, certPath string, caPEM []byte, clientCertFile string, clientKeyFile string, token string) (*websocket.Conn, error) {
+	return DialWithTimeout(rawURL, certPath, caPEM, clientCertFile, clientKeyFile, token, 10*time.Second)
 }
 
 // DialWithTimeout is Dial with an explicit bound on the WHOLE upgrade attempt:
@@ -93,7 +115,7 @@ func Dial(rawURL string, certPath string, clientCertFile string, clientKeyFile s
 // accepts TCP and never answers must not stall a candidate walk, so the walk
 // calls this with its per-candidate bound. timeout <= 0 falls back to Dial's
 // 10s.
-func DialWithTimeout(rawURL string, certPath string, clientCertFile string, clientKeyFile string, token string, timeout time.Duration) (*websocket.Conn, error) {
+func DialWithTimeout(rawURL string, certPath string, caPEM []byte, clientCertFile string, clientKeyFile string, token string, timeout time.Duration) (*websocket.Conn, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
@@ -110,7 +132,7 @@ func DialWithTimeout(rawURL string, certPath string, clientCertFile string, clie
 
 	// Only apply TLS config for wss:// URLs; ws:// uses plain HTTP
 	if u.Scheme == "wss" {
-		tlsCfg, err := tlsConfigFor(certPath)
+		tlsCfg, err := tlsConfigFor(certPath, caPEM)
 		if err != nil {
 			return nil, fmt.Errorf("dial %s: %w", rawURL, err)
 		}

@@ -514,6 +514,9 @@ func NewServer(addr string, token string, registryPath string) *Server {
 		s.k2LoadErr = err
 		log.Printf("[k2-enroll] REFUSING to serve: %v", err)
 	}
+	// P33-05: the builder embeds the server CA (`ca_pem`) in every wss://
+	// agent config, so it must read the same CA manager the TLS listener uses.
+	s.builder.SetCAPEMProvider(func() []byte { return s.caManager.CACertPEM() })
 	return s
 }
 
@@ -1188,6 +1191,9 @@ func (s *Server) SetRotatedTokensPath(path string) {
 // Start/StartTLS.
 func (s *Server) SetCADir(dir string) {
 	s.caManager = NewCAManager(dir)
+	if s.builder != nil {
+		s.builder.SetCAPEMProvider(func() []byte { return s.caManager.CACertPEM() })
+	}
 }
 
 // SetBuilderPath configures persistent build storage. When set, build
@@ -1195,6 +1201,9 @@ func (s *Server) SetCADir(dir string) {
 // called before Start/StartTLS.
 func (s *Server) SetBuilderPath(path, outputDir string) {
 	s.builder = NewBuilderManager(path, outputDir)
+	if s.caManager != nil {
+		s.builder.SetCAPEMProvider(func() []byte { return s.caManager.CACertPEM() })
+	}
 }
 
 // SetBuilderGoPath overrides the go binary path used for cross-compilation.

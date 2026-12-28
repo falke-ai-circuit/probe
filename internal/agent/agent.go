@@ -149,6 +149,9 @@ type Config struct {
 	Addr     string // :port for inbound
 	Token    string
 	CertPath string // CA cert for outbound (server verification)
+	// CAPEM is the CA certificate PEM carried inside the config (`ca_pem`,
+	// P33-05). When non-empty it is used first and CertPath is never read.
+	CAPEM []byte
 	// ClientCertFile/ClientKeyFile are an optional client certificate used for
 	// TLS mutual authentication when dialing a wss:// server (mTLS).
 	ClientCertFile string        // client cert for mTLS (outbound)
@@ -625,7 +628,7 @@ func (a *Agent) runOutbound() error {
 		if len(a.cfg.Targets) > 1 {
 			targetURL = a.cfg.Targets[i].URL
 		}
-		conn, err := protocol.DialWithTimeout(targetURL, a.cfg.CertPath, a.cfg.ClientCertFile, a.cfg.ClientKeyFile, a.cfg.Token, a.dialBound())
+		conn, err := protocol.DialWithTimeout(targetURL, a.cfg.CertPath, a.cfg.CAPEM, a.cfg.ClientCertFile, a.cfg.ClientKeyFile, a.cfg.Token, a.dialBound())
 		if isUnauthorizedDialErr(err) {
 			// P19-04: the server answered the handshake with 401 — the
 			// presented token is dead. NEVER a silent retry of the same

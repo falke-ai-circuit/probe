@@ -139,23 +139,26 @@ type ConfigFile struct {
 	// P32-04: ordered candidate list `servers:[{url,pin}]`. `server` stays
 	// valid as the one-element legacy alias; agent.ResolveTargets normalises
 	// both into one list.
-	Servers      []agent.ServerTarget `json:"servers,omitempty"`
-	Token        string               `json:"token"`        // auth token
-	Name         string               `json:"name"`         // display name for this agent
-	Mode         string               `json:"mode"`         // "silent" or "interactive"
-	Listen       string               `json:"listen"`       // inbound listen address (optional)
-	MaxRetries   int                  `json:"maxRetries"`   // 0 = infinite
-	BackoffMin   string               `json:"backoffMin"`   // e.g. "1s"
-	BackoffMax   string               `json:"backoffMax"`   // e.g. "60s"
-	TokenFile    string               `json:"tokenFile"`    // path to persist rotated token
-	Cert         string               `json:"cert"`         // CA cert for TLS verification
-	ClientCert   string               `json:"clientCert"`   // client cert for mTLS
-	ClientKey    string               `json:"clientKey"`    // client key for mTLS
-	CertFile     string               `json:"certFile"`     // TLS cert for inbound server
-	KeyFile      string               `json:"keyFile"`      // TLS key for inbound server
-	Permissions  string               `json:"permissions"`  // "read-only", "standard", "full" (default: "full")
-	SandboxDir   string               `json:"sandbox_dir"`  // restrict fs ops to this directory (empty = no restriction)
-	Capabilities []string             `json:"capabilities"` // capabilities to advertise to server (empty = all, backward compat)
+	Servers    []agent.ServerTarget `json:"servers,omitempty"`
+	Token      string               `json:"token"`      // auth token
+	Name       string               `json:"name"`       // display name for this agent
+	Mode       string               `json:"mode"`       // "silent" or "interactive"
+	Listen     string               `json:"listen"`     // inbound listen address (optional)
+	MaxRetries int                  `json:"maxRetries"` // 0 = infinite
+	BackoffMin string               `json:"backoffMin"` // e.g. "1s"
+	BackoffMax string               `json:"backoffMax"` // e.g. "60s"
+	TokenFile  string               `json:"tokenFile"`  // path to persist rotated token
+	Cert       string               `json:"cert"`       // CA cert for TLS verification
+	// CAPEM is the CA certificate PEM embedded in the config (`ca_pem`,
+	// P33-05). When set it takes precedence over Cert (which is never read).
+	CAPEM        string   `json:"ca_pem,omitempty"`
+	ClientCert   string   `json:"clientCert"`   // client cert for mTLS
+	ClientKey    string   `json:"clientKey"`    // client key for mTLS
+	CertFile     string   `json:"certFile"`     // TLS cert for inbound server
+	KeyFile      string   `json:"keyFile"`      // TLS key for inbound server
+	Permissions  string   `json:"permissions"`  // "read-only", "standard", "full" (default: "full")
+	SandboxDir   string   `json:"sandbox_dir"`  // restrict fs ops to this directory (empty = no restriction)
+	Capabilities []string `json:"capabilities"` // capabilities to advertise to server (empty = all, backward compat)
 	// P23-16: pointer so an explicit "e2e_enabled": false is honoured
 	// verbatim; absent resolves to default-on (P19-01 §11.4 posture) via
 	// connectE2EPosture.
@@ -470,6 +473,7 @@ func runClient() {
 		Addr:           fcfg.Listen,
 		Token:          tokenVal,
 		CertPath:       fcfg.Cert,
+		CAPEM:          []byte(fcfg.CAPEM),
 		ClientCertFile: fcfg.ClientCert,
 		ClientKeyFile:  fcfg.ClientKey,
 		CertFile:       fcfg.CertFile,

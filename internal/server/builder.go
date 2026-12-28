@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -128,6 +129,29 @@ type BuilderManager struct {
 	goBinPath string             // path to the go binary (default: "go")
 	clientPkg string             // path to the probe-client package (default: "./cmd/probe-client/")
 	vtScanner *VirusTotalScanner // optional VT scanner for auto-scan after build
+	// caPEMProvider returns the server CA certificate PEM (P33-05). Wired by
+	// the Server; nil (or an empty PEM) means no CA is loaded and a wss://
+	// build is refused rather than emitted unverifiable.
+	caPEMProvider func() []byte
+}
+
+// SetCAPEMProvider wires the builder's source for the server CA certificate
+// PEM (`ca_pem`, P33-05 design §4). Called by the Server so every build sees
+// the same CA the TLS listener uses.
+func (bm *BuilderManager) SetCAPEMProvider(fn func() []byte) {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	bm.caPEMProvider = fn
+}
+
+func (bm *BuilderManager) caPEM() []byte {
+	bm.mu.RLock()
+	fn := bm.caPEMProvider
+	bm.mu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
 }
 
 // NewBuilderManager creates a new BuilderManager. If savePath is non-empty,
@@ -385,6 +409,17 @@ func (bm *BuilderManager) generateConfigB64(build *BuildConfig) (string, error) 
 		"mode":         "silent",
 		"permissions":  build.Permissions,
 		"capabilities": build.Capabilities,
+	}
+	// P33-05 (design §4): a wss:// build carries the CA PEM in the config
+	// (`ca_pem`) so the embedded agent can verify the server. A build with no
+	// CA loaded is REFUSED — never an agent that can only connect by disabling
+	// verification. `cert` (a path) is never emitted.
+	if strings.HasPrefix(strings.ToLower(build.ServerURL), "wss://") {
+		caPEM := bm.caPEM()
+		if len(caPEM) == 0 {
+			return "", fmt.Errorf("build: server URL is wss:// but no CA is loaded — pass --ca-dir before building agents")
+		}
+		configMap["ca_pem"] = string(caPEM)
 	}
 	if build.SandboxDir != "" {
 		configMap["sandbox_dir"] = build.SandboxDir
