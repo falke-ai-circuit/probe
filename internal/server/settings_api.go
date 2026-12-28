@@ -56,8 +56,18 @@ import (
 // ValidateTokenTTL enforced at boot (P19-01 guard kept intact, not re-run
 // here: it is a boot-time CLI guard, not an API-read concern).
 
-// tlsStateFor derives the loud TLS/CA state string from the effective paths.
-func tlsStateFor(certFile, keyFile, clientCAFile string) string {
+// tlsStateFor derives the loud TLS/CA state string from the effective paths
+// and the P33-04 posture. Under `require` the plaintext states are unreachable
+// (the process exits 1 at boot without a certificate); with --tls-transition
+// the state is `transition` so an operator reading settings sees the open
+// plaintext doorway. Under `off` the pre-P33 strings are byte-unchanged.
+func tlsStateFor(posture string, transition bool, certFile, keyFile, clientCAFile string) string {
+	if posture == TLSPostureRequire {
+		if transition {
+			return "transition"
+		}
+		return "require_tls"
+	}
 	switch {
 	case certFile == "" || keyFile == "":
 		return "ok_plain_http"
@@ -90,13 +100,13 @@ type settingsPayload struct {
 		State   string `json:"state"`
 	} `json:"e2e"`
 	TLS struct {
-		Enabled       bool   `json:"enabled"`
-		CertPath      string `json:"cert_path"`
-		KeyPath       string `json:"key_path"`
-		ClientCAPath  string `json:"client_ca_path"`
-		CAConfigured  bool   `json:"ca_configured"`
-		MTLSActive    bool   `json:"mtls_active"`
-		State         string `json:"state"`
+		Enabled      bool   `json:"enabled"`
+		CertPath     string `json:"cert_path"`
+		KeyPath      string `json:"key_path"`
+		ClientCAPath string `json:"client_ca_path"`
+		CAConfigured bool   `json:"ca_configured"`
+		MTLSActive   bool   `json:"mtls_active"`
+		State        string `json:"state"`
 	} `json:"tls"`
 	TokenRotation struct {
 		TTLSeconds int64  `json:"ttl_seconds"`
@@ -140,7 +150,7 @@ func (s *Server) handleV1Settings(w http.ResponseWriter, r *http.Request) {
 	p.TLS.ClientCAPath = s.clientCAFile
 	p.TLS.CAConfigured = s.clientCAFile != ""
 	p.TLS.MTLSActive = p.TLS.CAConfigured && p.TLS.Enabled
-	p.TLS.State = tlsStateFor(s.certFile, s.keyFile, s.clientCAFile)
+	p.TLS.State = tlsStateFor(s.tlsPosture, s.tlsTransition, s.certFile, s.keyFile, s.clientCAFile)
 	p.TokenRotation.TTLSeconds = int64(s.tokenTTL.Seconds())
 	p.TokenRotation.TTL = s.tokenTTL.String()
 	p.TokenRotation.Active = s.tokenTTL > 0

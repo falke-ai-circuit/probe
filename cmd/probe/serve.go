@@ -27,6 +27,13 @@ func runServe(args []string) {
 	certFile := fs.String("cert-file", "", "TLS certificate file (PEM) for the server; enables TLS when provided with --key-file")
 	keyFile := fs.String("key-file", "", "TLS key file (PEM) for the server; enables TLS when provided with --cert-file")
 	clientCA := fs.String("client-ca", "", "Client CA certificate file (PEM) for TLS mutual authentication; requires --cert-file/--key-file")
+	// P33-04 — TLS as a POSTURE (design §2). Validated in internal/server
+	// (ValidateTLSPosture / ResolveTLS) so both entrypoints share one rule.
+	tlsPosture := fs.String("tls-posture", server.TLSPostureOff, "TLS posture: off (default, today's surface) | require (TLS is mandatory: the certificate resolves from --cert-file/--key-file, else an explicit --ca-dir whose CA issues the leaf, else the server refuses to start before any listener binds; plaintext is never served)")
+	tlsAddr := fs.String("tls-addr", "", "TLS listener address under --tls-posture require (default: --addr). --tls-addr NEVER binds a plaintext listener; with --tls-transition the plaintext listener stays on --addr beside it")
+	tlsDir := fs.String("tls-dir", "", "directory for the CA-issued server leaf (server.crt/server.key; default <--ca-dir>/tls)")
+	tlsHost := fs.String("tls-host", "", "SAN values for the CA-issued server leaf, comma-separated: an IP literal lands in IPAddresses, a hostname in DNSNames. Default: --addr's host when it is not 0.0.0.0, else the advertised host")
+	tlsTransition := fs.Bool("tls-transition", false, "keep the plaintext listener on --addr open alongside TLS on --tls-addr (rollout window; requires --tls-addr). Logs a WARNING; /api/v1/settings reports tls.state=transition")
 	extraTokens := fs.String("extra-tokens", "", "Comma-separated additional auth tokens (for safe rollover: new server accepts old agent's token)")
 	requireAPIAuth := fs.Bool("require-api-auth", false, "Require bearer-token auth on HTTP API endpoints (/api/agents, /api/agent/*, /download/*). When false (default), missing auth is logged as a warning but allowed through.")
 	proxyFlags := fs.String("proxy", "", "Reverse proxy: path=target (repeatable via comma). Example: /logreport=http://localhost:8642. When empty, defaults to /logreport=http://localhost:8642 for backward compatibility.")
@@ -77,7 +84,11 @@ func runServe(args []string) {
 	// the only honest read, and it must happen HERE — before the env fallbacks
 	// below consult it.
 	payloadSealSet := false
-	fs.Visit(func(f *flag.Flag) { if f.Name == "payload-seal" { payloadSealSet = true } })
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "payload-seal" {
+			payloadSealSet = true
+		}
+	})
 
 	if *showVersion {
 		fmt.Printf("PROBE Server %s\n", appVersion)
@@ -123,6 +134,14 @@ func runServe(args []string) {
 	if *caDir == "" {
 		*caDir = "/tmp/probe-ca"
 	}
+	// P33-04: --ca-dir is "explicit" when the flag was set or PROBE_CA_DIR is
+	// non-empty; the /tmp/probe-ca default alone never satisfies `require`.
+	caDirExplicit := os.Getenv("PROBE_CA_DIR") != ""
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "ca-dir" {
+			caDirExplicit = true
+		}
+	})
 	if *builderPath == "" {
 		*builderPath = os.Getenv("PROBE_BUILDER_DB")
 	}
@@ -196,13 +215,36 @@ func runServe(args []string) {
 	// The default (24h) path is unchanged. Rule lives in internal/server so
 	// both server entrypoints enforce the same line.
 	ttlWasSet := false
-	fs.Visit(func(f *flag.Flag) { if f.Name == "token-ttl" { ttlWasSet = true } })
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "token-ttl" {
+			ttlWasSet = true
+		}
+	})
 	if err := server.ValidateTokenTTL(ttlWasSet, *tokenTTL, *allowZeroTTL); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n\n", err)
 		fs.Usage()
 		os.Exit(1)
 	}
-	useTLS := *certFile != "" && *keyFile != ""
+	// P33-04: posture validation + certificate resolution run BEFORE any
+	// listener binds. Any refusal exits 1 with the design's error strings.
+	resolved, err := server.ResolveTLS(server.TLSWiring{
+		Posture:       *tlsPosture,
+		CertFile:      *certFile,
+		KeyFile:       *keyFile,
+		CADir:         *caDir,
+		TLSDir:        *tlsDir,
+		CADirExplicit: caDirExplicit,
+		TLSAddr:       *tlsAddr,
+		Transition:    *tlsTransition,
+		TLSHosts:      server.SplitTLSHosts(*tlsHost),
+		Addr:          *addr,
+		FallbackHost:  server.TLSFallbackHost(*advertisedAddr),
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	useTLS := resolved.UseTLS
 	if useTLS && *clientCA != "" {
 		log.Printf("Starting PROBE server with TLS+mTLS on %s (rate-limit=%.1f req/s, burst=%d, max-concurrent=%d, token-ttl=%v, client-ca=%s)", *addr, *rateLimit, *rateBurst, *maxConcurrent, *tokenTTL, *clientCA)
 	} else if useTLS {
@@ -213,7 +255,7 @@ func runServe(args []string) {
 
 	var srv *server.Server
 	if useTLS {
-		srv = server.NewServerWithTLSRateLimit(*addr, *token, *registryPath, *certFile, *keyFile, *clientCA, rlCfg)
+		srv = server.NewServerWithTLSRateLimit(*addr, *token, *registryPath, resolved.CertFile, resolved.KeyFile, *clientCA, rlCfg)
 	} else {
 		srv = server.NewServerWithRateLimit(*addr, *token, *registryPath, rlCfg)
 	}
@@ -268,7 +310,11 @@ func runServe(args []string) {
 	// P21-07: install the allowlist before Start. A malformed entry is a
 	// deployment error and must fail loud, not fall back to a silent pass.
 	allowlistProvided := false
-	fs.Visit(func(f *flag.Flag) { if f.Name == "relay-allowlist" { allowlistProvided = true } })
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "relay-allowlist" {
+			allowlistProvided = true
+		}
+	})
 	if *relayAllowlist == "" {
 		if env := os.Getenv("PROBE_RELAY_ALLOWLIST"); env != "" {
 			*relayAllowlist = env
@@ -380,6 +426,7 @@ func runServe(args []string) {
 		log.Printf("Accepting %d extra token(s) for rollover", len(extra))
 	}
 
+	srv.SetTLSPosture(resolved.Posture, resolved.TLSAddr, resolved.Transition)
 	if useTLS {
 		if err := srv.StartTLS("", ""); err != nil {
 			log.Fatalf("Server failed: %v", err)

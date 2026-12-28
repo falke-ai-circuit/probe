@@ -46,6 +46,14 @@ type Server struct {
 	keyFile      string
 	clientCAFile string // optional CA for TLS mutual authentication (mTLS)
 
+	// P33-04 — the TLS posture (design §2). posture is off|require; tlsAddr is
+	// the TLS listener address when it differs from addr (require + --tls-addr);
+	// transition keeps the plaintext listener on addr open alongside TLS.
+	tlsPosture    string
+	tlsAddr       string
+	tlsTransition bool
+	plainSrv      *http.Server
+
 	mu          sync.RWMutex
 	conns       map[string]Conn        // agentID -> conn (direct *websocket.Conn or relayed *virtualConn)
 	connWriteMu map[string]*sync.Mutex // agentID -> write mutex (prevents parallel WS write corruption)
@@ -97,16 +105,16 @@ type Server struct {
 	// without an Authorization header are allowed through with a warning log.
 	requireAPIAuth bool
 
-	tokenTTL      time.Duration        // configured token TTL (0 = rotation disabled)
-	tokenExpiry   map[string]time.Time // agentID -> token expiry time
+	tokenTTL    time.Duration        // configured token TTL (0 = rotation disabled)
+	tokenExpiry map[string]time.Time // agentID -> token expiry time
 	// P19-04/P19-06: token-expiry and rotated-token slot state. tokenMu also
 	// guards the rotatedTokens map; rotatedTokenStore (nil in tests that
 	// build a Server without SetRotatedTokensPath) mirrors writes to disk.
-	tokenMu           sync.Mutex             // guards tokenExpiry + rotatedTokens
-	rotatedTokens     map[string]string      // agentID -> last rotated token
-	rotatedTokenStore *rotatedTokenStore     // P19-06: persistence (may be nil)
-	tokenStop     chan struct{}        // closes to stop rotation goroutine
-	tokenWG       sync.WaitGroup       // waits for rotation goroutine on shutdown
+	tokenMu           sync.Mutex         // guards tokenExpiry + rotatedTokens
+	rotatedTokens     map[string]string  // agentID -> last rotated token
+	rotatedTokenStore *rotatedTokenStore // P19-06: persistence (may be nil)
+	tokenStop         chan struct{}      // closes to stop rotation goroutine
+	tokenWG           sync.WaitGroup     // waits for rotation goroutine on shutdown
 
 	// Configurable reverse proxies (path prefix → target URL)
 	proxyMu sync.RWMutex
@@ -174,7 +182,7 @@ type Server struct {
 	// P31-56 — the L3 payload-seal posture (--payload-seal). Atomic like
 	// agentSec: read on every admission, written once at boot.
 	payloadSeal atomic.Int32
-	sec      *secLedger
+	sec         *secLedger
 
 	// P31-120 — which credential class admitted each live DIRECT transport.
 	// In-memory only, written at registration and dropped with the transport:
@@ -316,10 +324,10 @@ type Server struct {
 	// server a chain root (relay/relay_all register locally there).
 	// relayAllowlist is the P7-owned gate called before a relay's clients
 	// are accepted. mirror is the read-only record of what was forwarded.
-	forwarder      *UplinkForwarder
-	forwarderID    string
-	forwardURL     string
-	forwardToken   string
+	forwarder    *UplinkForwarder
+	forwarderID  string
+	forwardURL   string
+	forwardToken string
 	// P30-11: the server id this server's forwarder links declare as their
 	// owner. Empty means "not known" and the link falls back to this
 	// server's own chain id. Set from the adopted peer record, because that
@@ -332,10 +340,10 @@ type Server struct {
 	// close the window between "the timer decided to dial" and "the operator
 	// retired the link" — checking s.forwarder is not enough, because
 	// RetireForwarder deliberately leaves the TARGET in place.
-	forwardGen int64
-	relayAllowlist  RelayAllowlist
-	mirror          mirrorStore
-	forwardStats    forwardCounters
+	forwardGen     int64
+	relayAllowlist RelayAllowlist
+	mirror         mirrorStore
+	forwardStats   forwardCounters
 
 	// P31-48: the uplink re-dial schedule. Guarded by reconnMu, which is a
 	// LEAF lock — it is never held while calling into the forwarder or into
@@ -343,16 +351,16 @@ type Server struct {
 	// has at most one goroutine (uplinkReconnectLoop); cycles counts the live
 	// ones so shutdown is a measurement, not a promise.
 	reconnMu         sync.Mutex
-	reconnBaseDur    time.Duration   // test pin; 0 = uplinkReconnectBase
-	reconnCapDur     time.Duration   // test pin; 0 = uplinkReconnectCap
-	reconnStop       chan struct{}   // created once, closed by stopUplinkReconnect
-	reconnArm        chan struct{}   // wakes the loop; buffered 1
-	reconnCancel     chan struct{}   // cancels the RUNNING schedule only
-	reconnScheduling bool            // a schedule is running now
-	reconnStopped    bool            // server is closing: never arm again
-	reconnPending    bool            // an arming is waiting for the loop
-	reconnPendingGen int64           // declaration generation that arming runs for
-	reconnWG         sync.WaitGroup  // waits for the loop goroutine
+	reconnBaseDur    time.Duration  // test pin; 0 = uplinkReconnectBase
+	reconnCapDur     time.Duration  // test pin; 0 = uplinkReconnectCap
+	reconnStop       chan struct{}  // created once, closed by stopUplinkReconnect
+	reconnArm        chan struct{}  // wakes the loop; buffered 1
+	reconnCancel     chan struct{}  // cancels the RUNNING schedule only
+	reconnScheduling bool           // a schedule is running now
+	reconnStopped    bool           // server is closing: never arm again
+	reconnPending    bool           // an arming is waiting for the loop
+	reconnPendingGen int64          // declaration generation that arming runs for
+	reconnWG         sync.WaitGroup // waits for the loop goroutine
 	reconnStats      uplinkReconnectStats
 	reconnDelays     []time.Duration // the delays actually scheduled, ring
 
@@ -1051,8 +1059,15 @@ func (s *Server) StartTLS(certFile, keyFile string) error {
 	// P31-07: same init-time resolution as Start, before the TLS listener.
 	s.ensureServerIdentity()
 
+	// P33-04: under --tls-posture require the TLS listener is s.tlsAddr when
+	// --tls-addr was given, else --addr. --tls-addr NEVER binds a plaintext
+	// listener; the plaintext side exists only under --tls-transition.
+	listenAddr := s.addr
+	if s.tlsAddr != "" {
+		listenAddr = s.tlsAddr
+	}
 	s.srv = &http.Server{
-		Addr:      s.addr,
+		Addr:      listenAddr,
 		Handler:   handler,
 		TLSConfig: tlsConfig,
 	}
@@ -1067,12 +1082,32 @@ func (s *Server) StartTLS(certFile, keyFile string) error {
 	// "the socket exists" into "the agent answers".
 	s.StartAgentPingProbe()
 
+	// P33-04: transition mode keeps the plaintext listener on --addr open
+	// beside TLS (design §2, the T1 rollout window). The warning names both
+	// addresses; without --tls-transition there is no plaintext listener.
+	if s.tlsTransition {
+		s.plainSrv = &http.Server{Addr: s.addr, Handler: handler}
+		log.Printf("[tls] WARNING: transition mode — plaintext listener %s is OPEN alongside TLS %s; --tls-transition must be removed to close it", s.addr, listenAddr)
+		go func() {
+			if err := s.plainSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Printf("[tls] transition plaintext listener stopped: %v", err)
+			}
+		}()
+	}
+
 	mode := "TLS"
 	if s.clientCAFile != "" {
 		mode = "TLS+mTLS"
 	}
-	log.Printf("[server] starting %s on %s", mode, s.addr)
-	return s.srv.ListenAndServeTLS(s.certFile, s.keyFile)
+	log.Printf("[server] starting %s on %s", mode, listenAddr)
+	// P33-04: the TLS listener must not answer plaintext (design A2e: a
+	// plaintext curl on the TLS port gets 000, not net/http's 400). The sniff
+	// listener closes non-handshake first bytes before the TLS layer replies.
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return err
+	}
+	return s.srv.ServeTLS(tlsSniffListener{Listener: ln}, s.certFile, s.keyFile)
 }
 
 // Close shuts down the server, stops the stale-detector goroutine, and stops
@@ -1098,6 +1133,9 @@ func (s *Server) Close() error {
 	s.stopUplinkReconnect()
 	// P31-161: and the uplink-up reconcile loop, for the same reason.
 	s.stopPendingReconcile()
+	if s.plainSrv != nil {
+		_ = s.plainSrv.Close()
+	}
 	if s.srv != nil {
 		return s.srv.Close()
 	}
