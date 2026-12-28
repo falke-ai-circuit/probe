@@ -4,7 +4,7 @@ import { api } from '../api/client'
 import type { HealthInfo, AgentRecord, Task } from '../api/types'
 import { StatusBadge } from '../components/StatusBadge'
 import { TopologyGraph } from '../components/TopologyGraph'
-import { dataFromRaw, type TopologyData } from '../components/topologyLayout'
+import { dataFromRaw, clientDisplayName, type TopologyData } from '../components/topologyLayout'
 
 export default function Dashboard() {
   const navigate = useNavigate()
@@ -83,7 +83,7 @@ export default function Dashboard() {
                 {topo.crossServer.map(c => (
                   <tr key={c.id}>
                     <td>
-                      <Link to={`/agents/${encodeURIComponent(c.id)}`}>{c.name || c.id}</Link>
+                      <Link to={`/agents/${encodeURIComponent(c.id)}`}>{clientDisplayName(c)}</Link>
                     </td>
                     <td className="mono">{c.originName || c.origin}</td>
                     <td><StatusBadge status={c.active ? 'active' : 'inactive'} /></td>

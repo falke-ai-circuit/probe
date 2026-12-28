@@ -456,3 +456,21 @@ export function dataFromRaw(raw: { nodes?: any[]; edges?: any[] } | null | undef
     crossServer,
   }
 }
+
+// P36-16 — display label for a client announced by another server/connection.
+// The relay advertises Name = clientID(relayID, name) — "relay/<relayID>/<name>"
+// (internal/relay/relay.go clientID), so on the wire the name IS the composed
+// id. The cross-server panel and the graph show the client's own short name by
+// stripping the "<origin>/" prefix — but ONLY when the composed id's origin
+// segment matches the row's origin field: an id announced under a different
+// origin keeps its full form (no silent truncation). The node's id is never
+// changed, so the panel link still targets the real client id.
+export function clientDisplayName(node: { id?: string; name?: string; origin?: string }): string {
+  const name = String(node.name || node.id || '')
+  const origin = node.origin
+  if (!origin) return name
+  for (const p of [`relay/${origin}/`, `${origin}/`]) {
+    if (name.startsWith(p) && name.length > p.length) return name.slice(p.length)
+  }
+  return name
+}

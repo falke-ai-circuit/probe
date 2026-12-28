@@ -5,6 +5,7 @@ import { Maximize2, Minimize2, RefreshCw, X } from 'lucide-react'
 import {
   computeLayout,
   dataFromRaw,
+  clientDisplayName,
   type TopologyData,
   type TopologyNode,
   type PositionedNode,
@@ -33,7 +34,7 @@ function NodeShape({ node, onClick, onDragStart }: {
   const glow = active ? '0 0 8px rgba(0,255,65,0.6)' : 'none'
   const opacity = active ? 1 : 0.4
   const strokeDash = active ? 'none' : '4,3'
-  const label = node.name || node.id
+  const label = clientDisplayName(node)
   const rawVer = node.version || ''
   const sub = rawVer ? (rawVer.startsWith('v') ? rawVer : `v${rawVer}`) : ''
   const statusLabel = active ? '' : 'INACTIVE'

@@ -13,7 +13,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest'
 import { createElement, act, type FC } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
-import { dataFromRaw } from './topologyLayout'
+import { dataFromRaw, clientDisplayName } from './topologyLayout'
 
 const topology = {
   nodes: [
@@ -22,8 +22,12 @@ const topology = {
       id: 'radxa-e54c', type: 'relay', name: 'radxa-e54c', active: true,
       advertises: true, advertised_children: 2,
       children: [
-        // announced by the peer: no direct channel of this server's own
-        { id: 'relay/radxa-e54c/edge-1', type: 'agent', name: 'edge-1', version: '1.20.14', active: true, via: 'radxa-e54c', forwarded: false, relayed: false },
+        // announced by the peer: no direct channel of this server's own.
+        // P36-16: the relay advertises Name = clientID(relayID, name)
+        // (internal/relay/relay.go clientID), so on the wire the name IS the
+        // composed id — the panel/graph must show the short name while the
+        // link target stays this id.
+        { id: 'relay/radxa-e54c/edge-1', type: 'agent', name: 'relay/radxa-e54c/edge-1', version: '1.20.14', active: true, via: 'radxa-e54c', forwarded: false, relayed: false },
         // a second peer announces the SAME client id (overlapping paths)
       ],
     },
@@ -31,7 +35,7 @@ const topology = {
       id: 'fwd-server-b', type: 'relay', name: 'fwd-server-b', active: true,
       advertises: true, advertised_children: 1,
       children: [
-        { id: 'relay/radxa-e54c/edge-1', type: 'agent', name: 'edge-1', version: '1.20.14', active: true, via: 'fwd-server-b' },
+        { id: 'relay/radxa-e54c/edge-1', type: 'agent', name: 'relay/radxa-e54c/edge-1', version: '1.20.14', active: true, via: 'fwd-server-b' },
       ],
     },
     { id: 'direct-1', type: 'agent', name: 'direct-1', active: true },
@@ -122,5 +126,33 @@ describe('P36-08 cross-server announced clients', () => {
     expect(d.crossServer![0].active).toBe(true)
     // relays (peers) are untouched by the client transform
     expect(d.relays.map(r => r.id).sort()).toEqual(['fwd-server-b', 'radxa-e54c'])
+  })
+
+  // P36-16 — the panel/graph show the SHORT name for an announced client while
+  // the link target keeps the real client id; the prefix is only stripped when
+  // the id's own origin segment matches the row's origin field.
+  it('D5: composed id -> short display name; link target unchanged; mismatch not truncated', async () => {
+    const c = await renderDashboard()
+    const panel = c.querySelector('#cross-server-clients')!
+    const row = panel.querySelector('tbody tr')!
+    const link = row.querySelector('a')!
+    expect((link.textContent || '').trim()).toBe('edge-1')
+    // the id link still targets the real client id
+    expect(link.getAttribute('href')).toBe('/agents/' + encodeURIComponent('relay/radxa-e54c/edge-1'))
+    // the origin label is intact
+    const cells = Array.from(row.querySelectorAll('td')).map(td => (td.textContent || '').trim())
+    expect(cells[1]).toBe('radxa-e54c')
+    // the graph label is short and still says which link it came by
+    const labels = Array.from(c.querySelectorAll('svg text')).map(t => (t.textContent || '').trim())
+    expect(labels).toContain('edge-1')
+    expect(labels).toContain('via radxa-e54c')
+    expect(labels).not.toContain('relay/radxa-e54c/edge-1')
+
+    // helper contract: strip only when the origin segment matches the row origin
+    expect(clientDisplayName({ id: 'relay/radxa-e54c/edge-1', name: 'relay/radxa-e54c/edge-1', origin: 'radxa-e54c' })).toBe('edge-1')
+    expect(clientDisplayName({ id: 'radxa-e54c/edge-1', name: 'radxa-e54c/edge-1', origin: 'radxa-e54c' })).toBe('edge-1')
+    expect(clientDisplayName({ id: 'relay/radxa-e54c/edge-1', name: 'relay/radxa-e54c/edge-1', origin: 'fwd-server-b' })).toBe('relay/radxa-e54c/edge-1')
+    // no origin (direct client): untouched
+    expect(clientDisplayName({ id: 'direct-1', name: 'direct-1' })).toBe('direct-1')
   })
 })
