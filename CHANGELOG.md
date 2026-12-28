@@ -24,6 +24,15 @@ released binary yet.
   that connects after registration is announced upstream and lands in `/api/v1/topology`. Sealed (E2E) clients are
   not named by the relay — the blind hop holds no key; a forwarded sealed client is read through the live channel
   child instead (design follow-up).
+- **Sidebar** (P36-15): the always-rendered `.sidebar-toggle` button now has a tokenised base rule in
+  `web/src/index.css` (`--bg-card`, `--border-glow`, `--green`, `--radius`; hover `--hover-bg-strong`,
+  `--hover-shadow`) and is hidden above 768px where the sidebar is persistent; the duplicate
+  `max-width: 768px` block was removed (mobile toggle unchanged). Previously the unstyled button painted UA
+  chrome — a white strip on desktop.
+- **Dashboard** (P36-16): the "Clients via other servers" Client cell and the topology graph label show the
+  client's short name (`edge-1`) by stripping the `relay/<origin>/` prefix only when it matches the node's
+  origin (a mismatched origin keeps the full id — no silent truncation); the wire name and the client id link
+  are unchanged.
 
 ## [v1.20.14] — 2026-12-27
 
