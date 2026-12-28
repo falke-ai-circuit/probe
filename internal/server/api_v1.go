@@ -734,11 +734,16 @@ func (s *Server) handleV1AuditQuery(w http.ResponseWriter, r *http.Request) {
 		OperatorID: r.URL.Query().Get("operator_id"),
 		Action:     r.URL.Query().Get("action"),
 	}
+	// P37-01: unbounded GET /api/v1/audit was 231 MB on the OVH host. The
+	// handler now always sets a limit: the default when none is given, clamped
+	// to MaxAuditQueryLimit above the ceiling (absent/invalid/<=0 → default).
+	requested := 0
 	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
 		if limit, err := strconv.Atoi(limitStr); err == nil && limit > 0 {
-			filter.Limit = limit
+			requested = limit
 		}
 	}
+	filter.Limit = ClampAuditLimit(requested)
 	if from := r.URL.Query().Get("from"); from != "" {
 		if t, err := time.Parse(time.RFC3339, from); err == nil {
 			filter.FromTime = t

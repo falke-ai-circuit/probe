@@ -2,12 +2,37 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"time"
 )
+
+// P37-01 bounds on GET /api/v1/audit (audit-read): the handler never returns
+// an unbounded payload. DefaultAuditQueryLimit is applied when the caller gives
+// no usable limit (absent, non-numeric, or <= 0); MaxAuditQueryLimit is the
+// hard ceiling — a larger ?limit= is clamped down to it, not refused, so the
+// response shape (APIResponse{ok:true,data:[…]}) is unchanged.
+const (
+	DefaultAuditQueryLimit = 200
+	MaxAuditQueryLimit     = 1000
+)
+
+// ClampAuditLimit returns the effective row limit for an audit query: the
+// default when limit is not positive, MaxAuditQueryLimit when it exceeds the
+// ceiling, otherwise limit unchanged.
+func ClampAuditLimit(limit int) int {
+	if limit <= 0 {
+		return DefaultAuditQueryLimit
+	}
+	if limit > MaxAuditQueryLimit {
+		return MaxAuditQueryLimit
+	}
+	return limit
+}
 
 // AuditEntry records a single auditable action: who did what, to which
 // agent, when, and what the outcome was.
@@ -41,8 +66,12 @@ type AuditFilter struct {
 // AuditLogger persists audit entries to a JSONL file (one JSON object per
 // line, append-only). It is safe for concurrent use.
 type AuditLogger struct {
-	mu      sync.Mutex
+	mu       sync.Mutex
 	filePath string
+	// scanBytes is the number of file bytes read by the most recent Query
+	// (P37-01 measurement hook: a limited query must read only the tail,
+	// never the whole JSONL file). Guarded by mu.
+	scanBytes int64
 }
 
 // NewAuditLogger creates a new AuditLogger. If filePath is non-empty,
@@ -135,6 +164,19 @@ func (al *AuditLogger) Query(filter AuditFilter) []AuditEntry {
 	}
 	defer f.Close()
 
+	// P37-01: a limited query reads from the tail and stops as soon as it has
+	// the most recent N matches — it must not scan the whole JSONL file (231 MB
+	// on the OVH host) to return 5 rows.
+	if filter.Limit > 0 {
+		if info, err := f.Stat(); err == nil {
+			if info.Size() == 0 {
+				return nil
+			}
+			al.scanBytes = 0
+			return al.queryTail(f, info.Size(), filter)
+		}
+	}
+
 	var matches []AuditEntry
 	scanner := bufio.NewScanner(f)
 	// Allow lines up to 1MB for large param payloads.
@@ -157,6 +199,71 @@ func (al *AuditLogger) Query(filter AuditFilter) []AuditEntry {
 	// Apply limit: keep the last N entries (most recent).
 	if filter.Limit > 0 && len(matches) > filter.Limit {
 		matches = matches[len(matches)-filter.Limit:]
+	}
+	return matches
+}
+
+// queryTail (P37-01, caller holds al.mu) is a backwards reader: it walks the JSONL file from
+// the last byte towards the start in fixed windows, parses complete lines
+// newest-first, and stops as soon as filter.Limit matches have been collected.
+// A limited query therefore reads only as many tail bytes as it needs instead
+// of scanning the whole file. The result is returned in chronological order
+// (oldest first), the same contract as the forward scan.
+func (al *AuditLogger) queryTail(f *os.File, size int64, filter AuditFilter) []AuditEntry {
+	limit := filter.Limit
+	matches := make([]AuditEntry, 0, limit)
+
+	const chunkSize = 256 * 1024
+	const maxCarry = 4 * 1024 * 1024 // a longer line is skipped, not buffered
+
+	var carry []byte
+	pos := size
+	for pos > 0 && len(matches) < limit {
+		n := int64(chunkSize)
+		if pos < n {
+			n = pos
+		}
+		pos -= n
+		buf := make([]byte, n)
+		if _, err := f.ReadAt(buf, pos); err != nil && err != io.EOF {
+			break
+		}
+		al.scanBytes += n
+		data := make([]byte, 0, len(buf)+len(carry))
+		data = append(data, buf...)
+		data = append(data, carry...)
+
+		lines := bytes.Split(data, []byte{'\n'})
+		if pos > 0 {
+			// lines[0] started before this window: it is the next carry.
+			if len(lines[0]) > maxCarry {
+				carry = nil // oversized line: let its leftover parse-fail and drop
+			} else {
+				carry = append([]byte(nil), lines[0]...)
+			}
+			lines = lines[1:]
+		} else {
+			carry = nil
+		}
+
+		for i := len(lines) - 1; i >= 0 && len(matches) < limit; i-- {
+			if len(lines[i]) == 0 {
+				continue
+			}
+			var entry AuditEntry
+			if err := json.Unmarshal(lines[i], &entry); err != nil {
+				continue // skip malformed lines
+			}
+			if !auditMatch(entry, filter) {
+				continue
+			}
+			matches = append(matches, entry)
+		}
+	}
+
+	// Collected newest-first; reverse to the chronological order Query promises.
+	for i, j := 0, len(matches)-1; i < j; i, j = i+1, j-1 {
+		matches[i], matches[j] = matches[j], matches[i]
 	}
 	return matches
 }
