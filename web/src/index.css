@@ -551,7 +551,7 @@ table tr.clickable { cursor: pointer; }
 }
 
 /* === SELECT / DROPDOWN (P36-06) — one styling for every <select>, on the
-   interaction tokens; the option list uses the same menu tokens as .kebab-menu
+   interaction tokens; the option list uses the same menu tokens as .kebab-menu-fixed
    so the popup is not the browser's white default. === */
 select {
   background: var(--field-bg); color: var(--field-fg);

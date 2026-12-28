@@ -199,7 +199,7 @@ The embedded React WebUI (Vite + TypeScript) provides a full management interfac
 **Sidebar navigation:** Dashboard, Agents, Tasks, Transfers, Credentials, Builder, Profiles, Settings
 
 **Pages:**
-- **Dashboard** — agent overview, health status, quick actions
+- **Dashboard** — agent overview, health status, quick actions; topology graph paints every client (direct or relay-carried) as a circle with a filled core (server = wide rect, relay = rounded square) and labels a client announced over another server's connection `via <origin>`; below the graph a **Clients via other servers** card lists those announced clients (client, origin server/connection, live status badge, `announced`/`forwarded` path), deduped by client id; hover/dropdown/menu states use one CSS token set in `web/src/index.css` (`--hover-bg*`, `--menu-*`, `--field-*`, `--option-*`, `--danger-hover-bg`, `--icon-hover-glow`)
 - **Agents** — agent list with search, capabilities toggle, redeploy; Agent Detail with breadcrumb navigation (Agents > [Name] > [Tab]) and tabs: Terminal, Files, Processes, Tunnels, MITM, Debug, Screen, Audit
 - **Tasks** — scheduled task management (delayed, recurring, offline queue)
 - **Transfers** — global file transfer view across all agents with progress bars, status badges, pause/resume, filter by status

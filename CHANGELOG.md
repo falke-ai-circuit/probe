@@ -3,6 +3,28 @@
 All notable changes to PROBE are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] — P36 milestone (after v1.20.14)
+
+The release cut owns the version entry; this section records the P36 changes that are merged but not in a
+released binary yet.
+
+### Added
+
+- **Dashboard** (P36-06): one CSS token set in `web/src/index.css` for hover / dropdown / menu / field / option
+  states (`--hover-bg*`, `--hover-shadow`, `--menu-*`, `--field-*`, `--option-*`, `--danger-hover-bg`,
+  `--icon-hover-glow`); divergent per-page select classes and inline colour literals removed.
+- **Dashboard** (P36-08): clients announced over another server's connection are first-class on every dashboard —
+  `TopologyData.crossServer` (deduped by client id, `origin`/`originName` per client), the "Clients via other
+  servers" card (origin, latest StatusBadge, `announced`/`forwarded` path), and a `via <origin>` label in the graph.
+
+### Fixed
+
+- **Relay** (P36-11): the relay re-advertises its directly-connected clients when its client set changes
+  (`sendAdvertisement()` reuses `advertisedSnapshot()`, sent on client attach and on channel close), so a client
+  that connects after registration is announced upstream and lands in `/api/v1/topology`. Sealed (E2E) clients are
+  not named by the relay — the blind hop holds no key; a forwarded sealed client is read through the live channel
+  child instead (design follow-up).
+
 ## [v1.20.14] — 2026-12-27
 
 ### Added — Multi-server client fallback (`servers[]`, ordered candidates)
