@@ -112,7 +112,6 @@ export default function Agents() {
             />
           </div>
           <select
-            className="input"
             value={statusFilter}
             onChange={e => setStatusFilter(e.target.value)}
             style={{ width: 'auto', minWidth: 120 }}

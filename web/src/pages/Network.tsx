@@ -303,7 +303,7 @@ export default function Network() {
                       </td>
                     </tr>
                     {expanded[peer.id] && (
-                      <tr key={`${peer.id}-detail`} style={{ background: 'rgba(0,255,65,0.03)' }}>
+                      <tr key={`${peer.id}-detail`} style={{ background: 'var(--hover-bg)' }}>
                         <td></td>
                         <td colSpan={6}>
                           <StateDetailLines detail={peer.state_detail} />

@@ -164,7 +164,6 @@ export default function Sensors() {
         </div>
         <div className="page-actions">
           <select
-            className="toolbar-input"
             value={selectedAgent}
             onChange={(e) => setSelectedAgent(e.target.value)}
             style={{ minWidth: 200 }}

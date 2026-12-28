@@ -242,7 +242,7 @@ export default function Flows() {
             <>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
                 <input className="toolbar-input" style={{ flex: 1, minWidth: 0, fontWeight: 600 }} value={selectedFlow.name || ''} onChange={e => setSelectedFlow({ ...selectedFlow, name: e.target.value })} placeholder="flow name" />
-                <select className="toolbar-input" style={{ width: 120 }} value={selectedFlow.trigger?.type || 'once'} onChange={e => setSelectedFlow({ ...selectedFlow, trigger: { ...selectedFlow.trigger, type: e.target.value } as FlowTrigger })}>
+                <select style={{ width: 120 }} value={selectedFlow.trigger?.type || 'once'} onChange={e => setSelectedFlow({ ...selectedFlow, trigger: { ...selectedFlow.trigger, type: e.target.value } as FlowTrigger })}>
                   <option value="once">once</option>
                   <option value="delayed">delayed</option>
                   <option value="recurring">recurring</option>
@@ -311,7 +311,7 @@ export default function Flows() {
                         <span style={{ marginLeft: 'auto', fontSize: 10, color: 'var(--text-muted)' }}>{step.id}</span>
                         <button className="btn btn-sm btn-danger" style={{ padding: '0 6px' }} onClick={() => removeStep(idx)}>×</button>
                       </div>
-                      <select className="toolbar-input" style={{ width: '100%', marginBottom: 6 }} value={step.type} onChange={e => updateStep(idx, { type: e.target.value as FlowStep['type'] })}>
+                      <select style={{ width: '100%', marginBottom: 6 }} value={step.type} onChange={e => updateStep(idx, { type: e.target.value as FlowStep['type'] })}>
                         {STEP_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
                       </select>
                       {step.type === 'command' && (

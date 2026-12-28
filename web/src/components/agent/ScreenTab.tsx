@@ -200,7 +200,7 @@ export function ScreenTab({ agentId }: { agentId: string }) {
           <>
             <label className="dim" style={{ fontSize: 11, display: 'flex', alignItems: 'center', gap: 4 }}>
               FPS
-              <select value={fps} onChange={e => { setFps(Number(e.target.value)); if (streaming) { stopStream(); setTimeout(startStream, 100) } }} style={{ background: 'var(--bg-input)', color: 'var(--green)', border: '1px solid var(--border-glow)', borderRadius: 'var(--radius)', padding: '2px 6px', fontSize: 11 }}>
+              <select value={fps} onChange={e => { setFps(Number(e.target.value)); if (streaming) { stopStream(); setTimeout(startStream, 100) } }} style={{ padding: '2px 6px', fontSize: 11 }}>
                 <option value={1}>1</option>
                 <option value={2}>2</option>
                 <option value={5}>5</option>
@@ -211,7 +211,7 @@ export function ScreenTab({ agentId }: { agentId: string }) {
             </label>
             <label className="dim" style={{ fontSize: 11, display: 'flex', alignItems: 'center', gap: 4 }}>
               Q
-              <select value={quality} onChange={e => { setQuality(Number(e.target.value)); if (streaming) { stopStream(); setTimeout(startStream, 100) } }} style={{ background: 'var(--bg-input)', color: 'var(--green)', border: '1px solid var(--border-glow)', borderRadius: 'var(--radius)', padding: '2px 6px', fontSize: 11 }}>
+              <select value={quality} onChange={e => { setQuality(Number(e.target.value)); if (streaming) { stopStream(); setTimeout(startStream, 100) } }} style={{ padding: '2px 6px', fontSize: 11 }}>
                 <option value={30}>30</option>
                 <option value={50}>50</option>
                 <option value={60}>60</option>

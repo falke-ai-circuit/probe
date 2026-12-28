@@ -82,7 +82,7 @@ export default function Transfers() {
       <div className="card">
         <div className="flex gap-8 mb-16" style={{ alignItems: 'center' }}>
           <div className="card-title" style={{ margin: 0 }}>All Transfers</div>
-          <select value={filter} onChange={e => setFilter(e.target.value)} className="form-group" style={{ width: 'auto', marginBottom: 0 }}>
+          <select value={filter} onChange={e => setFilter(e.target.value)} style={{ width: 'auto', marginBottom: 0 }}>
             <option value="all">All</option>
             <option value="transferring">In Progress</option>
             <option value="completed">Completed</option>

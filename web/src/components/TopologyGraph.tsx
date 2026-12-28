@@ -398,8 +398,8 @@ export function TopologyGraph({ data: externalData }: {
       {selectedNode && (
         <div style={{
           position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%,-50%)',
-          background: '#0d130d', border: '1px solid #00ff41', borderRadius: 6, padding: 20,
-          minWidth: 360, zIndex: 20, boxShadow: '0 0 20px rgba(0,255,65,0.15)',
+          background: 'var(--menu-bg)', border: '1px solid var(--menu-border)', borderRadius: 6, padding: 20,
+          minWidth: 360, zIndex: 20, boxShadow: 'var(--menu-shadow)',
         }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12 }}>
             <strong style={{ color: '#00ff41', fontFamily: 'monospace' }}>{selectedNode.name}</strong>
@@ -444,8 +444,8 @@ export function TopologyGraph({ data: externalData }: {
       {showReconfigureAll && (
         <div style={{
           position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%,-50%)',
-          background: '#0d130d', border: '1px solid #00ff41', borderRadius: 6, padding: 20,
-          minWidth: 400, zIndex: 20, boxShadow: '0 0 20px rgba(0,255,65,0.15)',
+          background: 'var(--menu-bg)', border: '1px solid var(--menu-border)', borderRadius: 6, padding: 20,
+          minWidth: 400, zIndex: 20, boxShadow: 'var(--menu-shadow)',
         }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12 }}>
             <strong style={{ color: '#00ff41', fontFamily: 'monospace' }}>Reconfigure All Agents</strong>
