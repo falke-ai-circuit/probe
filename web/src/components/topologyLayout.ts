@@ -29,6 +29,11 @@ export interface TopologyNode {
   active: boolean
   parent?: string // parent node id (for edge drawing and depth)
   relayed?: boolean // true if connection goes through a relay
+  forwarded?: boolean // P36-08: peer claims this client's traffic is forwarded to us
+  // P36-08: the other server/connection this client was announced through
+  // (a relay/peer node id, never 'server' itself). Absent on direct clients.
+  origin?: string
+  originName?: string
 }
 
 // This server's OWN outbound link (P30-20). It arrives on /topology as an edge
@@ -50,6 +55,10 @@ export interface TopologyData {
   // P30-20: an uplink that is named but down still has to be drawn. Absent or
   // empty means this server dials nothing.
   uplinks?: TopologyUplink[]
+  // P36-08: clients announced over ANOTHER server's connection (relay peers,
+  // fwd-server-* links, mirrored forwards), deduped by client id and each
+  // carrying its origin. Derived from `agents` so both views agree.
+  crossServer?: TopologyNode[]
 }
 
 export interface PositionedNode extends TopologyNode {
@@ -370,6 +379,10 @@ export function dataFromRaw(raw: { nodes?: any[]; edges?: any[] } | null | undef
     // carries it.
     parent: n.via || parentMap[n.id],
     relayed: n.relayed || String(n.id).startsWith('relay/'),
+    // P36-08: the peer's own claim — true when it forwards this client's
+    // traffic to us, false/absent when it keeps the client local. Read for
+    // display only; the graph's dashed-edge rule is still `relayed`.
+    forwarded: n.forwarded === true,
   })
 
   // Relay-served clients arrive NESTED in the relay node's `children`
@@ -404,6 +417,25 @@ export function dataFromRaw(raw: { nodes?: any[]; edges?: any[] } | null | undef
     .filter((n: any) => n.type === 'relay' && !relayedIds.has(n.id))
     .map(transform)
 
+  // P36-08: a client announced over another server's connection is one whose
+  // parent is not this server. Dedupe by id first — the same client can be
+  // announced by two peers, or announced AND connected live — keeping the
+  // active copy, so it renders once whichever path reached us first.
+  const nameById: Record<string, string> = {}
+  for (const n of nodes) nameById[String(n.id)] = n.name || String(n.id)
+  const uniqueById = new Map<string, TopologyNode>()
+  for (const a of agents) {
+    const prev = uniqueById.get(a.id)
+    if (!prev || (!prev.active && a.active)) uniqueById.set(a.id, a)
+  }
+  const serverId = serverNode ? String(serverNode.id) : 'server'
+  const uniqueAgents = [...uniqueById.values()]
+    .sort((x, y) => x.id.localeCompare(y.id))
+    .map(a => (a.parent && a.parent !== serverId
+      ? { ...a, origin: a.parent, originName: nameById[a.parent] || a.parent }
+      : a))
+  const crossServer = uniqueAgents.filter(a => !!a.origin)
+
   return {
     server: serverNode
       ? {
@@ -414,10 +446,13 @@ export function dataFromRaw(raw: { nodes?: any[]; edges?: any[] } | null | undef
           active: serverNode.active !== false,
         }
       : { id: 'server', name: 'server', connected: true, active: true },
-    agents,
+    agents: uniqueAgents,
     relays,
     // P30-20: this server's own uplinks, straight off the payload's edges (they
     // are edges, not nodes — the peer is upstream, not a hop away).
     uplinks: ((raw?.edges || []) as any[]).filter((e: any) => e && e.type === 'uplink'),
+    // P36-08: cross-server announced clients, first-class (not only nested
+    // under the peer node) so a dashboard can list them with their origin.
+    crossServer,
   }
 }

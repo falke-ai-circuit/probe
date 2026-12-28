@@ -99,7 +99,12 @@ function NodeShape({ node, onClick, onDragStart }: {
       <circle cx={node.x} cy={node.y} r={7} fill={color} fillOpacity={active ? 0.35 : 0.15} />
       <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} fontFamily="monospace">{label}</text>
       {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
-      {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
+      {/* P36-08: a client announced over another server's connection carries
+          its origin under the label, so the graph says which link it came by. */}
+      {node.origin && (
+        <text x={lx} y={ly + (sub ? 26 : 14)} textAnchor={anchor} fill="#5a7a5a" fontSize={9} fontFamily="monospace">{`via ${node.originName || node.origin}`}</text>
+      )}
+      {statusLabel && <text x={lx} y={ly + 40} textAnchor={anchor} fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
     </g>
   )
 }

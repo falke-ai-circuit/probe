@@ -4,25 +4,31 @@ import { api } from '../api/client'
 import type { HealthInfo, AgentRecord, Task } from '../api/types'
 import { StatusBadge } from '../components/StatusBadge'
 import { TopologyGraph } from '../components/TopologyGraph'
+import { dataFromRaw, type TopologyData } from '../components/topologyLayout'
 
 export default function Dashboard() {
   const navigate = useNavigate()
   const [health, setHealth] = useState<HealthInfo | null>(null)
   const [agents, setAgents] = useState<AgentRecord[]>([])
   const [tasks, setTasks] = useState<Task[]>([])
+  const [topo, setTopo] = useState<TopologyData | null>(null)
   const [error, setError] = useState('')
 
   useEffect(() => {
     const load = async () => {
       try {
-        const [h, a, t] = await Promise.all([
+        const [h, a, t, raw] = await Promise.all([
           api.getHealth(),
           api.listAgents(),
           api.listTasks(),
+          api.getTopology(),
         ])
         setHealth(h)
         setAgents((a || []).sort((x, y) => (x.name || x.agent_id).localeCompare(y.name || y.agent_id)))
         setTasks(t || [])
+        // P36-08: one fetch feeds the graph AND the cross-server client list,
+        // so the two views can never disagree about who was announced by whom.
+        setTopo(dataFromRaw(raw as { nodes?: any[]; edges?: any[] }))
       } catch (e) {
         setError((e as Error).message)
       }
@@ -49,7 +55,46 @@ export default function Dashboard() {
 
       {error && <div className="error-msg">{error}</div>}
 
-      <TopologyGraph />
+      <TopologyGraph data={topo} />
+
+      {/* P36-08: clients announced over ANOTHER server's connection. Listed
+          first-class beside the graph (not only as children of the peer node),
+          each labelled with the origin it arrived through and its live status,
+          deduped by client id in dataFromRaw. Always rendered so the panel is
+          visible on a server that currently has none announced. */}
+      <div className="card" id="cross-server-clients">
+        <div className="card-title">
+          Clients via other servers <span className="dim">({topo?.crossServer?.length ?? 0})</span>
+        </div>
+        {!topo?.crossServer?.length ? (
+          <div className="empty-state">No clients announced by another server yet — a peer that advertises its own clients lists them here with the link they arrived through.</div>
+        ) : (
+          <div className="table-container">
+            <table>
+              <thead>
+                <tr>
+                  <th>Client</th>
+                  <th>Origin server / connection</th>
+                  <th>Status</th>
+                  <th>Path</th>
+                </tr>
+              </thead>
+              <tbody>
+                {topo.crossServer.map(c => (
+                  <tr key={c.id}>
+                    <td>
+                      <Link to={`/agents/${encodeURIComponent(c.id)}`}>{c.name || c.id}</Link>
+                    </td>
+                    <td className="mono">{c.originName || c.origin}</td>
+                    <td><StatusBadge status={c.active ? 'active' : 'inactive'} /></td>
+                    <td className="dim">{c.forwarded ? 'forwarded' : 'announced'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
 
       <div className="stat-grid">
         <div className="stat-card">
