@@ -53,6 +53,9 @@ type Server struct {
 	tlsAddr       string
 	tlsTransition bool
 	plainSrv      *http.Server
+	// tlsHosts are the --tls-host SAN values (P33-05F): the builder derives
+	// its wss:// endpoint host from them when a TLS posture is active.
+	tlsHosts []string
 
 	mu          sync.RWMutex
 	conns       map[string]Conn        // agentID -> conn (direct *websocket.Conn or relayed *virtualConn)
@@ -517,7 +520,48 @@ func NewServer(addr string, token string, registryPath string) *Server {
 	// P33-05: the builder embeds the server CA (`ca_pem`) in every wss://
 	// agent config, so it must read the same CA manager the TLS listener uses.
 	s.builder.SetCAPEMProvider(func() []byte { return s.caManager.CACertPEM() })
+	s.builder.SetWSSURLProvider(func() string { return s.builderWSSURL() })
 	return s
+}
+
+// SetTLSHosts records the --tls-host SAN values so the builder can derive the
+// server's wss:// endpoint (P33-05F). Called at boot before Start/StartTLS.
+func (s *Server) SetTLSHosts(hosts []string) {
+	s.tlsHosts = append([]string(nil), hosts...)
+}
+
+// builderWSSURL builds the server's wss:// endpoint from the ACTIVE TLS
+// posture: scheme wss, host from --tls-host (first value) else --addr's host
+// when it is not a wildcard (the §3 SAN fallback), port from --tls-addr else
+// --addr, path /ws. Empty when no TLS posture is active — the builder then
+// keeps the request's ServerURL pass-through (P33-05F, design §4 field table).
+func (s *Server) builderWSSURL() string {
+	if s.tlsPosture != TLSPostureRequire {
+		return ""
+	}
+	host := ""
+	if len(s.tlsHosts) > 0 {
+		host = strings.TrimSpace(s.tlsHosts[0])
+	}
+	if host == "" {
+		h := tlsHostFromAddr(s.addr)
+		if h == "" || h == "0.0.0.0" || h == "::" || h == "[::]" {
+			h = tlsHostFromAddr(strings.TrimSpace(s.advertisedAddr))
+		}
+		host = h
+	}
+	if host == "" {
+		return ""
+	}
+	listen := s.tlsAddr
+	if listen == "" {
+		listen = s.addr
+	}
+	_, port, err := net.SplitHostPort(listen)
+	if err != nil || port == "" {
+		return ""
+	}
+	return "wss://" + net.JoinHostPort(host, port) + "/ws"
 }
 
 // NewServerWithRateLimit creates a new server with an explicit rate-limit
@@ -1193,6 +1237,7 @@ func (s *Server) SetCADir(dir string) {
 	s.caManager = NewCAManager(dir)
 	if s.builder != nil {
 		s.builder.SetCAPEMProvider(func() []byte { return s.caManager.CACertPEM() })
+		s.builder.SetWSSURLProvider(func() string { return s.builderWSSURL() })
 	}
 }
 
@@ -1204,6 +1249,7 @@ func (s *Server) SetBuilderPath(path, outputDir string) {
 	if s.caManager != nil {
 		s.builder.SetCAPEMProvider(func() []byte { return s.caManager.CACertPEM() })
 	}
+	s.builder.SetWSSURLProvider(func() string { return s.builderWSSURL() })
 }
 
 // SetBuilderGoPath overrides the go binary path used for cross-compilation.

@@ -133,6 +133,28 @@ type BuilderManager struct {
 	// the Server; nil (or an empty PEM) means no CA is loaded and a wss://
 	// build is refused rather than emitted unverifiable.
 	caPEMProvider func() []byte
+	// wssURLProvider returns the server's wss:// endpoint when a TLS posture
+	// is active (P33-05F). Empty = no TLS endpoint — keep the request URL.
+	wssURLProvider func() string
+}
+
+// SetWSSURLProvider wires the builder's source for the server's wss://
+// endpoint (P33-05F, design §4 field table: configMap["server"] is set to
+// wss://<tls-host>:<tls-port>/ws). Wired by the Server.
+func (bm *BuilderManager) SetWSSURLProvider(fn func() string) {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	bm.wssURLProvider = fn
+}
+
+func (bm *BuilderManager) wssURL() string {
+	bm.mu.RLock()
+	fn := bm.wssURLProvider
+	bm.mu.RUnlock()
+	if fn == nil {
+		return ""
+	}
+	return strings.TrimSpace(fn())
 }
 
 // SetCAPEMProvider wires the builder's source for the server CA certificate
@@ -402,8 +424,17 @@ func (bm *BuilderManager) buildCommand(build *BuildConfig, configB64 string) (*e
 // generateConfigB64 creates the agent config JSON matching the ConfigFile
 // struct in cmd/probe-client/main.go, then base64-encodes it.
 func (bm *BuilderManager) generateConfigB64(build *BuildConfig) (string, error) {
+	// P33-05F (design §4 field table): when a TLS endpoint is active on this
+	// server, `server` is SET to that wss://<tls-host>:<tls-port>/ws endpoint,
+	// overriding a plaintext request ServerURL — a build under --tls-posture
+	// require must not emit an agent pointing at a plaintext port that is not
+	// open. With no TLS endpoint, the request URL passes through unchanged.
+	serverURL := build.ServerURL
+	if wss := bm.wssURL(); wss != "" {
+		serverURL = wss
+	}
 	configMap := map[string]interface{}{
-		"server":       build.ServerURL,
+		"server":       serverURL,
 		"token":        build.Token,
 		"name":         build.Name,
 		"mode":         "silent",
@@ -414,7 +445,7 @@ func (bm *BuilderManager) generateConfigB64(build *BuildConfig) (string, error) 
 	// (`ca_pem`) so the embedded agent can verify the server. A build with no
 	// CA loaded is REFUSED — never an agent that can only connect by disabling
 	// verification. `cert` (a path) is never emitted.
-	if strings.HasPrefix(strings.ToLower(build.ServerURL), "wss://") {
+	if strings.HasPrefix(strings.ToLower(serverURL), "wss://") {
 		caPEM := bm.caPEM()
 		if len(caPEM) == 0 {
 			return "", fmt.Errorf("build: server URL is wss:// but no CA is loaded — pass --ca-dir before building agents")

@@ -427,6 +427,8 @@ func runServe(args []string) {
 	}
 
 	srv.SetTLSPosture(resolved.Posture, resolved.TLSAddr, resolved.Transition)
+	// P33-05F: the builder derives the wss endpoint host from --tls-host.
+	srv.SetTLSHosts(server.SplitTLSHosts(*tlsHost))
 	if useTLS {
 		if err := srv.StartTLS("", ""); err != nil {
 			log.Fatalf("Server failed: %v", err)
