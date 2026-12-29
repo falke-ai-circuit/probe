@@ -67,3 +67,60 @@ func TestP33_07F_ClientCAPEMReachesAgentConfig(t *testing.T) {
 		t.Fatalf("agent.Config.CertPath = %q, want the cert path form preserved", cfg.CertPath)
 	}
 }
+
+// P33-07FH — F2 re-gate fix: the supervisor connect payload must carry
+// client.ca_pem and the connect factory must put it on agent.Config.CAPEM.
+// Drives the real payload builder + the factory decode/agent.Config builder
+// (the path StartMode("connect", payload) runs), not ToAgentConfig alone.
+func TestP33_07FH_SupervisorConnectPayloadCarriesCAPEM(t *testing.T) {
+	const pemText = "-----BEGIN CERTIFICATE-----\nMIIBsupcapem\n-----END CERTIFICATE-----\n"
+	uc := &UnifiedConfig{Client: &ClientConfig{
+		Server:      "wss://127.0.0.1:17743/ws",
+		Token:       "t",
+		Name:        "supcapem",
+		Mode:        "silent",
+		Permissions: "full",
+		CAPEM:       pemText,
+	}}
+
+	cfgJSON, err := json.Marshal(connectPayloadFromClient(uc.Client, ""))
+	if err != nil {
+		t.Fatalf("marshal connect payload: %v", err)
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal(cfgJSON, &payload); err != nil {
+		t.Fatalf("unmarshal payload for inspection: %v", err)
+	}
+	if got, _ := payload["ca_pem"].(string); got != pemText {
+		t.Fatalf("supervisor connect payload ca_pem = %q, want the client.ca_pem text (payload dropped it)", got)
+	}
+
+	ac, err := buildConnectAgentConfig(cfgJSON)
+	if err != nil {
+		t.Fatalf("connect factory decode failed: %v", err)
+	}
+	if string(ac.CAPEM) != pemText {
+		t.Fatalf("connect factory agent.Config.CAPEM = %q, want the payload ca_pem text", string(ac.CAPEM))
+	}
+	if ac.URL != "wss://127.0.0.1:17743/ws" {
+		t.Fatalf("connect factory URL = %q", ac.URL)
+	}
+	if ac.Name != "supcapem" {
+		t.Fatalf("connect factory Name = %q", ac.Name)
+	}
+}
+
+// Sanity: the ConnectMode the factory returns is built from that config (the
+// factory closure calls buildConnectAgentConfig then NewConnectMode).
+func TestP33_07FH_ConnectFactoryUsesPayloadCAPEM(t *testing.T) {
+	const pemText = "-----BEGIN CERTIFICATE-----\nMIIBfactory\n-----END CERTIFICATE-----\n"
+	mgr := modes.NewManager("127.0.0.1:0")
+	registerFactories(mgr)
+	payload, _ := json.Marshal(connectPayloadFromClient(&ClientConfig{
+		Server: "wss://127.0.0.1:1/ws", Token: "t", Name: "p3307fh", CAPEM: pemText,
+	}, ""))
+	if err := mgr.StartMode("connect", payload); err != nil {
+		t.Fatalf("StartMode(connect) with ca_pem: %v", err)
+	}
+	_ = mgr.StopMode("connect")
+}

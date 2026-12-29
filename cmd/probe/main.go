@@ -130,24 +130,7 @@ func runSupervisor(args []string) {
 		}
 
 		if startConnect && uc.Client != nil {
-			cfgJSON, _ := json.Marshal(struct {
-				Server      string `json:"server"`
-				Token       string `json:"token"`
-				Name        string `json:"name"`
-				Mode        string `json:"mode"`
-				Permissions string `json:"permissions"`
-				ConfigPath  string `json:"config_path"`
-				// P32-07: the failover_revocation knob rides the supervisor payload.
-				FailoverRevocation string `json:"failover_revocation"`
-			}{
-				Server:             uc.Client.Server,
-				Token:              uc.Client.Token,
-				Name:               uc.Client.Name,
-				Mode:               uc.Client.Mode,
-				Permissions:        uc.Client.Permissions,
-				ConfigPath:         *configPath,
-				FailoverRevocation: uc.Client.FailoverRevocation,
-			})
+			cfgJSON, _ := json.Marshal(connectPayloadFromClient(uc.Client, *configPath))
 			if err := mgr.StartMode("connect", cfgJSON); err != nil {
 				fmt.Fprintf(os.Stderr, "Failed to start connect: %v\n", err)
 			} else {
@@ -269,24 +252,7 @@ func runSupervisorWithAutoStart(uc *UnifiedConfig, configPath string) {
 	if startConnect && uc != nil && uc.Client != nil {
 		agentCfg := uc.ToAgentConfig()
 		// Wrap agent.Config in JSON for the factory
-		cfgJSON, _ := json.Marshal(struct {
-			Server      string `json:"server"`
-			Token       string `json:"token"`
-			Name        string `json:"name"`
-			Mode        string `json:"mode"`
-			Permissions string `json:"permissions"`
-			ConfigPath  string `json:"config_path"`
-			// P32-07: the failover_revocation knob rides the supervisor payload.
-			FailoverRevocation string `json:"failover_revocation"`
-		}{
-			Server:             uc.Client.Server,
-			Token:              uc.Client.Token,
-			Name:               uc.Client.Name,
-			Mode:               uc.Client.Mode,
-			Permissions:        uc.Client.Permissions,
-			ConfigPath:         configPath,
-			FailoverRevocation: uc.Client.FailoverRevocation,
-		})
+		cfgJSON, _ := json.Marshal(connectPayloadFromClient(uc.Client, configPath))
 		if err := mgr.StartMode("connect", cfgJSON); err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to start connect: %v\n", err)
 		} else {
@@ -382,6 +348,101 @@ func applyServeFactoryDefaults(opts *modes.ServerOptions) {
 	}
 }
 
+// connectPayload is the supervisor→connect-factory JSON payload for one
+// unified-config client section; both supervisor paths marshal it.
+type connectPayload struct {
+	Server      string `json:"server"`
+	Token       string `json:"token"`
+	Name        string `json:"name"`
+	Mode        string `json:"mode"`
+	Permissions string `json:"permissions"`
+	ConfigPath  string `json:"config_path"`
+	// P32-07: the failover_revocation knob rides the supervisor payload.
+	FailoverRevocation string `json:"failover_revocation"`
+	// P33-07FH F2: ca_pem (PEM text of the server CA, never a key) rides the
+	// payload to the connect factory; without it the supervisor connect path
+	// dialled wss:// with no trust anchor.
+	CAPEM string `json:"ca_pem,omitempty"`
+}
+
+func connectPayloadFromClient(c *ClientConfig, configPath string) connectPayload {
+	return connectPayload{
+		Server:             c.Server,
+		Token:              c.Token,
+		Name:               c.Name,
+		Mode:               c.Mode,
+		Permissions:        c.Permissions,
+		ConfigPath:         configPath,
+		FailoverRevocation: c.FailoverRevocation,
+		CAPEM:              c.CAPEM,
+	}
+}
+
+// buildConnectAgentConfig decodes a supervisor/mgmt-API connect payload into
+// the agent.Config the connect factory starts; ca_pem becomes
+// agent.Config.CAPEM (P33-07FH F2). P32-07F F1: failover_revocation is
+// validated HERE, before building the agent config — an unknown value refuses
+// the start with the value named, never falling through to the degraded
+// fallback.
+func buildConnectAgentConfig(cfg json.RawMessage) (agent.Config, error) {
+	var c struct {
+		Server      string `json:"server"`
+		Token       string `json:"token"`
+		Name        string `json:"name"`
+		Mode        string `json:"mode"`
+		Permissions string `json:"permissions"`
+		ConfigPath  string `json:"config_path"`
+		E2EEnabled  *bool  `json:"e2e_enabled"`
+		// P32-07: the failover_revocation knob rides the supervisor payload.
+		FailoverRevocation string `json:"failover_revocation"`
+		// P33-07FH F2: ca_pem from the supervisor payload.
+		CAPEM string `json:"ca_pem,omitempty"`
+	}
+	if len(cfg) > 0 {
+		if err := json.Unmarshal(cfg, &c); err != nil {
+			return agent.Config{}, fmt.Errorf("invalid connect config: %w", err)
+		}
+	}
+	mode := c.Mode
+	if mode == "" {
+		mode = "silent"
+	}
+	name := c.Name
+	if name == "" {
+		name = platform.DefaultAgentName()
+	}
+	perms := c.Permissions
+	if perms == "" {
+		perms = "full"
+	}
+	failoverRev, ferr := agent.ResolveFailoverRevocation(c.FailoverRevocation)
+	if ferr != nil {
+		return agent.Config{}, ferr
+	}
+	url := c.Server
+	if url != "" && !strings.Contains(url, "/ws") {
+		url = strings.TrimRight(url, "/") + "/ws"
+	}
+	ac := agent.Config{
+		Mode:        "outbound",
+		Version:     version.Display(),
+		URL:         url,
+		Token:       strings.Trim(c.Token, "\"'"),
+		Name:        name,
+		Permissions: perms,
+		ConfigPath:  c.ConfigPath,
+		// P19-01 §11.4: E2E defaults ON for agents started via supervisor
+		// connect config; e2e_enabled in the JSON overrides explicitly.
+		E2EEnabled: resolveE2EEnabled(true, c.E2EEnabled),
+		// P32-07F: failover_revocation from the supervisor payload, validated
+		// above and normalised ("degraded" | "strict").
+		FailoverRevocation: failoverRev,
+		// P33-07FH F2: the embedded CA PEM reaches the agent dial path.
+		CAPEM: []byte(c.CAPEM),
+	}
+	return ac, nil
+}
+
 // registerFactories registers all mode factories with the mode manager.
 func registerFactories(mgr *modes.Manager) {
 	mgr.RegisterFactory("serve", func(cfg json.RawMessage) (modes.Mode, error) {
@@ -397,62 +458,9 @@ func registerFactories(mgr *modes.Manager) {
 	})
 
 	mgr.RegisterFactory("connect", func(cfg json.RawMessage) (modes.Mode, error) {
-		var c struct {
-			Server      string `json:"server"`
-			Token       string `json:"token"`
-			Name        string `json:"name"`
-			Mode        string `json:"mode"`
-			Permissions string `json:"permissions"`
-			ConfigPath  string `json:"config_path"`
-			E2EEnabled  *bool  `json:"e2e_enabled"`
-			// P32-07: the failover_revocation knob rides the supervisor payload.
-			FailoverRevocation string `json:"failover_revocation"`
-		}
-		if len(cfg) > 0 {
-			if err := json.Unmarshal(cfg, &c); err != nil {
-				return nil, fmt.Errorf("invalid connect config: %w", err)
-			}
-		}
-		mode := c.Mode
-		if mode == "" {
-			mode = "silent"
-		}
-		name := c.Name
-		if name == "" {
-			name = platform.DefaultAgentName()
-		}
-		perms := c.Permissions
-		if perms == "" {
-			perms = "full"
-		}
-		// P32-07F F1: validate failover_revocation HERE, before building the
-		// agent config — the mode factory is the boundary for the mgmt-API
-		// payload (POST /api/mgmt/start). An unknown value must refuse the
-		// start with the value named (HTTP 400 via StartMode), never fall
-		// through to agent.New's degraded fallback: a typo of "strict" would
-		// silently become hop-allowed + revocation_state=unconfirmed.
-		failoverRev, ferr := agent.ResolveFailoverRevocation(c.FailoverRevocation)
-		if ferr != nil {
-			return nil, ferr
-		}
-		url := c.Server
-		if url != "" && !strings.Contains(url, "/ws") {
-			url = strings.TrimRight(url, "/") + "/ws"
-		}
-		ac := agent.Config{
-			Mode:        "outbound",
-			Version:     version.Display(),
-			URL:         url,
-			Token:       strings.Trim(c.Token, "\"'"),
-			Name:        name,
-			Permissions: perms,
-			ConfigPath:  c.ConfigPath,
-			// P19-01 §11.4: E2E defaults ON for agents started via supervisor
-			// connect config; e2e_enabled in the JSON overrides explicitly.
-			E2EEnabled: resolveE2EEnabled(true, c.E2EEnabled),
-			// P32-07F: failover_revocation from the supervisor payload, validated
-			// above and normalised ("degraded" | "strict").
-			FailoverRevocation: failoverRev,
+		ac, err := buildConnectAgentConfig(cfg)
+		if err != nil {
+			return nil, err
 		}
 		return modes.NewConnectMode(ac), nil
 	})
