@@ -3,6 +3,15 @@
 All notable changes to PROBE are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.20.17] — 2026-12-29
+
+### Added
+
+- **Plaintext `/ws` upgrade log line** (P33-02 A6a, P33-08L): every non-TLS `/ws` upgrade on the server logs one
+  `[ws] plaintext upgrade from <ip>` line carrying the resolved client IP (the same `clientIP` the CIDR filter uses —
+  `X-Forwarded-For` only from a peer inside `--trusted-proxy-cidr`); TLS (`wss://`) upgrades log nothing, so the
+  rollout T4/T5 gate `grep -c '\[ws\] plaintext upgrade'` reads 0 once only the TLS doorway is open.
+
 ## [1.20.16] — 2026-12-29
 
 ### Added
