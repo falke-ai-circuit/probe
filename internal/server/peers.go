@@ -34,6 +34,8 @@ package server
 //     bind via StartDownstreamListener before the row is served.
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -166,6 +168,39 @@ func validatePeerUpstream(raw string) error {
 	}
 	if u.Host == "" {
 		return fmt.Errorf("upstream URL carries no host")
+	}
+	return nil
+}
+
+// validatePeerCAPEM refuses a ca_pem that carries no parseable CERTIFICATE
+// block or that carries key material. Empty is valid (no CA configured: the
+// relay then keeps the P19-01 wss-without-CA refusal). A self-signed leaf is
+// accepted as its own anchor, matching the builder's ca_pem (P33-07F). P33-15.
+func validatePeerCAPEM(pemText string) error {
+	if strings.TrimSpace(pemText) == "" {
+		return nil
+	}
+	rest := []byte(pemText)
+	certs := 0
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if strings.Contains(block.Type, "PRIVATE KEY") {
+			return fmt.Errorf("ca_pem carries key material (%s); a CA certificate only", block.Type)
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return fmt.Errorf("ca_pem certificate does not parse: %v", err)
+		}
+		certs++
+	}
+	if certs == 0 {
+		return fmt.Errorf("ca_pem carries no parseable CERTIFICATE block")
 	}
 	return nil
 }
@@ -448,6 +483,10 @@ func (pm *peerManager) buildRelay(id string) (*relay.Relay, error) {
 		// per-peer downstream tokens for nested relays — is flagged for
 		// P19-02, which owns the protocol work this unit defers.
 		AllowAnyDownstream: true,
+
+		// P33-15: the peer record's ca_pem is the wss:// verification anchor;
+		// empty keeps the P19-01 loud refusal (never an unverified dial).
+		UpstreamCAPEM: []byte(rec.CAPEM),
 
 		// P31-12: empty under allow-plaintext (the default) — see l1ConfigFor.
 		UplinkSec:    l1.UplinkSec,
@@ -917,6 +956,7 @@ func (pm *peerManager) snapshot() []peerConfigView {
 			LinkState:    rt.state,
 			StateDetail:  rt.detail,
 			IdentityFP:   rt.cfg.IdentityFP,
+			CAPEM:        rt.cfg.CAPEM,
 		})
 	}
 	return out
@@ -957,6 +997,9 @@ type peerConfigView struct {
 	// config key this build stores is emitted (R3 discipline) and because an
 	// operator re-pinning needs to read what is there now. Empty = no pin yet.
 	IdentityFP string `json:"identity_fp,omitempty"`
+	// P33-15: the CA PEM in force for a wss:// upstream (public material).
+	// Empty = no CA configured (wss refuses loudly unless skip-verify is set).
+	CAPEM string `json:"ca_pem,omitempty"`
 }
 
 // getenvDefault is the local env fallback (no global import churn in tests).
@@ -972,5 +1015,5 @@ func (r defaultPeerRecord) equal(other defaultPeerRecord) bool {
 	return r.ID == other.ID && r.Upstream == other.Upstream &&
 		r.TokenFP == other.TokenFP && r.Enabled == other.Enabled &&
 		r.Listen == other.Listen && r.MaxAgents == other.MaxAgents &&
-		r.Uplink == other.Uplink
+		r.Uplink == other.Uplink && r.CAPEM == other.CAPEM
 }

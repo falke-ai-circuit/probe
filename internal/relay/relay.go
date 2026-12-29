@@ -138,6 +138,10 @@ type Config struct {
 	UpstreamCAFile     string
 	UpstreamClientCert string
 	UpstreamClientKey  string
+	// P33-15: CA certificate PEM bytes (the peer record's ca_pem) used when
+	// UpstreamCAFile is empty. Parsed with protocol.TLSConfigForPEM — same
+	// TLS1.3 floor, no skip-verify arm.
+	UpstreamCAPEM []byte
 
 	// ---- P31-12 L1 sealing (P31-03 §5.1), dialing side ----
 	// UplinkSec is the posture: "" / "allow-plaintext" (default) dials exactly

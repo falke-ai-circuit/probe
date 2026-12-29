@@ -95,9 +95,20 @@ func (r *Relay) dial(c candidate) (*websocket.Conn, error) {
 	d := *websocket.DefaultDialer
 	d.HandshakeTimeout = r.dialTimeout()
 	if strings.HasPrefix(c.url, "wss:") {
-		tlsCfg, err := protocol.TLSConfigFor(r.cfg.UpstreamCAFile)
-		if err != nil {
-			return nil, fmt.Errorf("wss upstream without CA: %w", err)
+		var tlsCfg *tls.Config
+		var err error
+		if len(r.cfg.UpstreamCAPEM) > 0 {
+			// P33-15: in-memory ca_pem (peer record field), same parser and
+			// TLS1.3 floor as the agent's ca_pem; a bad PEM is a hard error.
+			tlsCfg, err = protocol.TLSConfigForPEM(r.cfg.UpstreamCAPEM)
+			if err != nil {
+				return nil, fmt.Errorf("wss upstream ca_pem invalid: %w", err)
+			}
+		} else {
+			tlsCfg, err = protocol.TLSConfigFor(r.cfg.UpstreamCAFile)
+			if err != nil {
+				return nil, fmt.Errorf("wss upstream without CA: %w", err)
+			}
 		}
 		if r.cfg.UpstreamClientCert != "" && r.cfg.UpstreamClientKey != "" {
 			cert, err := tls.LoadX509KeyPair(r.cfg.UpstreamClientCert, r.cfg.UpstreamClientKey)

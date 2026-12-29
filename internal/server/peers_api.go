@@ -46,6 +46,10 @@ type peerBody struct {
 	// fingerprint is a public value (sha256 of a public key), so it is neither
 	// a secret nor write-only, unlike Token.
 	IdentityFP string `json:"identity_fp"`
+	// P33-15: CA certificate PEM for a wss:// upstream. Public material, so it
+	// is echoed on GET like identity_fp; nil on PUT keeps the stored CA, an
+	// explicit empty string clears it. Never logged (audit carries presence).
+	CAPEM *string `json:"ca_pem"`
 }
 
 // loadDocForPeers loads (under the store lock) and returns with lock still
@@ -113,6 +117,14 @@ func (s *Server) handleV1CreatePeer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "PEER_TOKEN_REQUIRED", "token is required on POST")
 		return
 	}
+	caPEM := ""
+	if body.CAPEM != nil {
+		caPEM = strings.TrimSpace(*body.CAPEM)
+	}
+	if err := validatePeerCAPEM(caPEM); err != nil {
+		writeError(w, http.StatusBadRequest, "PEER_CA_INVALID", err.Error())
+		return
+	}
 	store, err := s.peerCredentials()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "PEER_STORE_INIT_FAILED",
@@ -150,6 +162,7 @@ func (s *Server) handleV1CreatePeer(w http.ResponseWriter, r *http.Request) {
 		// creating a peer in one request states who they expect to reach. Empty
 		// is honest ("no pin yet"), and the L1 handshake pins at first contact.
 		IdentityFP: strings.TrimSpace(body.IdentityFP),
+		CAPEM:      caPEM,
 	}
 
 	st := s.loadDocForPeers()
@@ -171,6 +184,7 @@ func (s *Server) handleV1CreatePeer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, peerConfigView{
 		ID: rec.ID, Upstream: rec.Upstream, TokenFP: rec.TokenFP, TokenPresent: true,
 		Enabled: rec.Enabled, Listen: rec.Listen, MaxAgents: rec.MaxAgents,
+		CAPEM:     rec.CAPEM,
 		CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt,
 		LinkState:   "", // disabled: outside the §4 machine
 		StateDetail: linkStateDetail{},
@@ -200,6 +214,13 @@ func (s *Server) handleV1PutPeer(w http.ResponseWriter, r *http.Request) {
 		st.mu.Unlock()
 		writeError(w, http.StatusBadRequest, "PEER_UPSTREAM_INVALID", err.Error())
 		return
+	}
+	if body.CAPEM != nil {
+		if err := validatePeerCAPEM(strings.TrimSpace(*body.CAPEM)); err != nil {
+			st.mu.Unlock()
+			writeError(w, http.StatusBadRequest, "PEER_CA_INVALID", err.Error())
+			return
+		}
 	}
 
 	store, err := s.peerCredentials()
@@ -244,6 +265,11 @@ func (s *Server) handleV1PutPeer(w http.ResponseWriter, r *http.Request) {
 		existing.IdentityFP = strings.TrimSpace(body.IdentityFP)
 		s.clearPeerSecRefusal(existing.ID)
 	}
+	// P33-15: same shape as the pin — omitted keeps the stored CA so a routine
+	// PUT cannot silently drop verification; explicit empty clears it.
+	if body.CAPEM != nil {
+		existing.CAPEM = strings.TrimSpace(*body.CAPEM)
+	}
 	existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 
 	st.doc.DefaultPeers[id] = existing
@@ -256,6 +282,7 @@ func (s *Server) handleV1PutPeer(w http.ResponseWriter, r *http.Request) {
 		"id": id, "upstream": existing.Upstream, "token_fp": fp,
 		"token_present": true, "enabled": existing.Enabled,
 		"listen": existing.Listen, "max_agents": existing.MaxAgents,
+		"ca_pem": existing.CAPEM,
 	})
 }
 

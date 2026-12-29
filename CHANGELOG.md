@@ -3,6 +3,19 @@
 All notable changes to PROBE are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Peer relay wss CA** (P33-15): a peer record now carries an optional `ca_pem` (PEM text of the CA
+  certificate, never a key) persisted in `default_peers[id].ca_pem`; `POST`/`PUT /api/v1/peers` accept it
+  (garbage PEM and key material refused with `400 PEER_CA_INVALID`), the GET view shows it, and an omitted
+  `ca_pem` on PUT keeps the stored CA while an explicit empty string clears it. `peerManager.buildRelay`
+  hands it to `relay.Config.UpstreamCAPEM`, so a `wss://` peer uplink is verified against the recorded CA
+  without `PROBE_TLS_SKIP_VERIFY`. Wrong or missing CA still fails closed: the ca_pem path has no
+  skip-verify arm, and a missing CA keeps the P19-01 `wss upstream without CA` refusal. The CA PEM is
+  never logged and does not appear in audit entries.
+
 ## [1.20.18] — 2026-12-29
 
 Folds the P36 dashboard/topology/relay items and the P33 TLS/wss + CA distribution items. The earlier cuts

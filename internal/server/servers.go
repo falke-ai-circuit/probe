@@ -368,6 +368,11 @@ type defaultPeerRecord struct {
 	// older binary reads the document unchanged. Empty means "no pin yet", which
 	// the L1 handshake treats as pin-at-first-contact, not as trust.
 	IdentityFP string `json:"identity_fp,omitempty"`
+	// P33-15: the CA certificate PEM this peer's wss:// upstream is verified
+	// against. Public material (a certificate, never a key), same shape as the
+	// builder's embedded ca_pem. Empty means the relay keeps the P19-01 rule:
+	// wss without a CA refuses loudly unless PROBE_TLS_SKIP_VERIFY=true.
+	CAPEM string `json:"ca_pem,omitempty"`
 }
 
 type serversLocalRecord struct {
