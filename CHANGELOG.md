@@ -16,6 +16,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
   skip-verify arm, and a missing CA keeps the P19-01 `wss upstream without CA` refusal. The CA PEM is
   never logged and does not appear in audit entries.
 
+### Fixed
+
+- **Agent page slow / per-agent audit unbounded** (P33-18): `GET /api/v1/agents/{id}/audit` now applies the
+  P37-01 bounds (`ClampAuditLimit`: default 200, max 1000, `?limit=` clamped, optional `?from`/`?to`,
+  response shape unchanged); the handler used to return the agent's whole audit log (224 MB / 14.5 s on
+  the OVH host). On the web side `AgentDetail` no longer `Promise.all`s the agent row with its audit log
+  and no longer re-fetches the audit on the 5 s poll: the agent row polls alone and the audit loads
+  separately with `?limit=200` on mount and when the Audit tab is entered.
+
 ## [1.20.18] — 2026-12-29
 
 Folds the P36 dashboard/topology/relay items and the P33 TLS/wss + CA distribution items. The earlier cuts

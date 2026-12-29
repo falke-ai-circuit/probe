@@ -95,7 +95,8 @@ export const api = {
   deleteAgent: (id: string) =>
     apiFetch<{ removed: string }>(`/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getAgentHealth: (id: string) => apiFetch<AgentRecord>(`/agents/${encodeURIComponent(id)}/health`),
-  getAgentAudit: (id: string) => apiFetch<AuditEntry[]>(`/agents/${encodeURIComponent(id)}/audit`),
+  getAgentAudit: (id: string, limit = 200) =>
+    apiFetch<AuditEntry[]>(`/agents/${encodeURIComponent(id)}/audit?limit=${limit}`),
 
   // Agent commands (all POST)
   execCmd: (id: string, cmd: string) =>

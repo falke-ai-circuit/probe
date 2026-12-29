@@ -715,12 +715,18 @@ func (s *Server) handleV1AgentHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleV1AgentAudit returns the audit log for a specific agent in v1 format.
+// P33-18: bounded like GET /api/v1/audit (P37-01) — the per-agent page was
+// pulling 224 MB / 14.5 s unbounded. Default limit, ?limit= clamped to the
+// ceiling, optional ?from/?to; agent filter comes from the path id and cannot
+// be overridden by the query string. Response shape unchanged.
 func (s *Server) handleV1AgentAudit(w http.ResponseWriter, r *http.Request) {
 	agentID := r.PathValue("id")
 	if _, ok := s.v1CheckAuth(w, r, "audit-read"); !ok {
 		return
 	}
-	results := s.audit.Query(AuditFilter{AgentID: agentID})
+	filter := AuditFilter{AgentID: agentID}
+	applyAuditQueryBounds(r, &filter)
+	results := s.audit.Query(filter)
 	writeJSON(w, http.StatusOK, results)
 }
 
@@ -737,6 +743,17 @@ func (s *Server) handleV1AuditQuery(w http.ResponseWriter, r *http.Request) {
 	// P37-01: unbounded GET /api/v1/audit was 231 MB on the OVH host. The
 	// handler now always sets a limit: the default when none is given, clamped
 	// to MaxAuditQueryLimit above the ceiling (absent/invalid/<=0 → default).
+	applyAuditQueryBounds(r, &filter)
+	results := s.audit.Query(filter)
+	writeJSON(w, http.StatusOK, results)
+}
+
+// applyAuditQueryBounds applies the P37-01/P33-18 bounds to an audit filter:
+// ClampAuditLimit of ?limit= (absent/invalid/<=0 → default, above ceiling →
+// ceiling) and optional RFC3339 ?from/?to. The caller sets the identity
+// filters (agent_id path/query, operator, action) before calling. Shared by
+// handleV1AuditQuery and handleV1AgentAudit so the two endpoints cannot drift.
+func applyAuditQueryBounds(r *http.Request, filter *AuditFilter) {
 	requested := 0
 	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
 		if limit, err := strconv.Atoi(limitStr); err == nil && limit > 0 {
@@ -754,8 +771,6 @@ func (s *Server) handleV1AuditQuery(w http.ResponseWriter, r *http.Request) {
 			filter.ToTime = t
 		}
 	}
-	results := s.audit.Query(filter)
-	writeJSON(w, http.StatusOK, results)
 }
 
 // ---------------------------------------------------------------------------

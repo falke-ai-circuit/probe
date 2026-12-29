@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { api } from '../api/client'
 import type { AgentRecord, AuditEntry } from '../api/types'
@@ -34,19 +34,39 @@ export default function AgentDetail() {
   const [audit, setAudit] = useState<AuditEntry[]>([])
   const [activeTab, setActiveTab] = useState<TabName>('Terminal')
   const [error, setError] = useState('')
+  // P33-18: the agent row (909 B) and its audit log (224 MB unbounded) must
+  // load independently — the page used to Promise.all both, then re-poll the
+  // full audit every 5 s. Agent row polls; audit fetches once per id and again
+  // whenever the Audit tab is entered, always bounded with ?limit=200.
+  const auditFetchedFor = useRef<string | null>(null)
 
   useEffect(() => {
     if (!id) return
-    const load = async () => {
+    let cancelled = false
+    const loadAgent = async () => {
       try {
-        const [a, au] = await Promise.all([api.getAgent(id), api.getAgentAudit(id).catch(() => [])])
-        setAgent(a); setAudit(au || []); setError('')
-      } catch (e) { setError((e as Error).message) }
+        const a = await api.getAgent(id)
+        if (!cancelled) { setAgent(a); setError('') }
+      } catch (e) { if (!cancelled) setError((e as Error).message) }
     }
-    load()
-    const interval = setInterval(load, 5000)
-    return () => clearInterval(interval)
+    loadAgent()
+    const interval = setInterval(loadAgent, 5000)
+    return () => { cancelled = true; clearInterval(interval) }
   }, [id])
+
+  useEffect(() => {
+    if (!id) return
+    const firstForId = auditFetchedFor.current !== id
+    // routine tab switches (non-Audit) must not re-download the audit
+    if (!firstForId && activeTab !== 'Audit') return
+    auditFetchedFor.current = id
+    if (firstForId) setAudit([])
+    let cancelled = false
+    api.getAgentAudit(id, 200)
+      .then(au => { if (!cancelled) setAudit(au || []) })
+      .catch(() => { /* audit failure never blocks the agent page */ })
+    return () => { cancelled = true }
+  }, [id, activeTab])
 
   if (error && !agent) return <div className="error-msg">{error}</div>
   if (!agent) return <div className="loading">Loading agent…</div>
