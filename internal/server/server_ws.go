@@ -194,6 +194,14 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// P33-02 A6a: name every upgraded plaintext /ws socket by its resolved
+	// client IP (the same clientIP the CIDR filter uses — XFF-aware per
+	// P33-06, never the raw proxy hop). TLS upgrades log nothing, so the
+	// rollout T4/T5 check is a grep count: 0 once only the TLS doorway is open.
+	if r.TLS == nil {
+		log.Printf("[ws] plaintext upgrade from %s", s.clientIP(r))
+	}
+
 	// Read first message — detect relay vs direct agent.
 	// Relay connections send BinaryMessage with framing header.
 	// Direct agents send TextMessage (plaintext posture) or BinaryMessage
