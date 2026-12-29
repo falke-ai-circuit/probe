@@ -100,3 +100,17 @@ gap): `mtls_active`/`ok_tls_mtls` reflect CA-file PRESENCE at boot, not live
 handshake verification — expired/mismatched certs boot and still read
 `ok_tls_mtls`. The state tells an operator the P19-01 wss dial refusal
 pre-flight posture, not that a handshake would succeed today.
+
+## 5. Access model — IP allowlist and the TLS doorway (P33-04/05/06/07)
+
+The API/WebUI is filtered by `--allowed-cidr`; the default is `100.64.0.0/10` (Tailscale operators) on both
+entrypoints and on the supervisor/unified-config defaults. `0.0.0.0/0` is an explicit operator opt-out that
+disables the filter; no default emits it. The client source is the `RemoteAddr` host — `X-Forwarded-For` is read
+only from a peer inside `--trusted-proxy-cidr` (default empty: the header is never read). `/ws` is not behind the
+allowlist.
+
+Under `--tls-posture require` the TLS listener is the only public entry: the plaintext listener is not opened
+(unless `--tls-transition` during a rollout window), a certificate must resolve from `--cert-file`/`--key-file`
+or an explicit `--ca-dir` before any listener binds, and the leaf SANs are the `--tls-host` values (wildcard
+addresses refused). Agents built on a `require` server carry `server` = `wss://<host>:<port>/ws` and the CA as
+`ca_pem`; `ca_pem` takes precedence over the `cert` path.

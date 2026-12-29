@@ -2,7 +2,7 @@
 
 Remote agent for the Hermes ecosystem. Run Hermes natively on any remote machine using the main server's LLM infrastructure.
 
-**Version:** v1.20.14
+**Version:** v1.20.16
 **Repo:** `github.com/falke-ai-circuit/probe`
 **Go:** 1.22 (Go 1.23/1.25 crash on Valmet VM — pinned to 1.22)
 **Dependencies:** `gorilla/websocket` only (zero other external deps)
@@ -124,6 +124,27 @@ EOF
 ./cmd/probe-client/probe-client
 ```
 
+## TLS posture and CA distribution
+
+The server can require TLS for agents and the API. Both entrypoints (`probe serve`, `probe-server`) share one rule:
+
+- `--tls-posture off|require` — default `off` (today's plaintext surface). `require` makes TLS mandatory.
+- `--tls-addr` — TLS listener address under `require` (default: `--addr`). It never binds a plaintext listener.
+- `--ca-dir` — CA directory. Under `require` the certificate resolves as a `--cert-file`/`--key-file` pair, else
+  an explicit `--ca-dir` whose CA issues the leaf, else the server refuses to start (`/tmp` paths are refused).
+- `--tls-dir` — directory for the CA-issued server leaf (default: `<--ca-dir>/tls`).
+- `--tls-host` — leaf SANs, repeatable/comma-separated; an IP literal lands in `IPAddresses`, a hostname in
+  `DNSNames` (default: `--addr`'s host when it is not `0.0.0.0`, else the advertised host). Wildcard addresses
+  (`0.0.0.0`, `::`) are refused at boot.
+- `--tls-transition` — with `require`, keep the plaintext listener on `--addr` open beside TLS on `--tls-addr`
+  for a rollout window (requires `--tls-addr`); `/api/v1/settings` reports `tls.state=transition`.
+- `--allowed-cidr` — API/WebUI allowlist; default `100.64.0.0/10` (set `0.0.0.0/0` to disable the filter).
+- `--trusted-proxy-cidr` — peers whose `X-Forwarded-For` is trusted (default empty: the header is never read).
+
+Agents built on a `require` server get `server` set to the server's `wss://<host>:<port>/ws` endpoint and the CA
+embedded as `ca_pem` (a build is refused when no host, no CA, or no CA signing the served leaf is available).
+`probe connect` and `probe-client` read `ca_pem` from their config; it takes precedence over the `cert` path.
+
 ## Container deployment
 
 The server image is pinned in `docker-compose.yml` by commit tag and manifest
@@ -187,6 +208,8 @@ all available config fields and an example config.
 - **backoffMax** — Max reconnect backoff (default: `60s`)
 - **tokenFile** — Path to persist rotated token (default: `.probe-token`)
 - **cert** — CA certificate (PEM) for verifying server TLS on `wss://`
+- **ca_pem** — CA certificate (PEM text) embedded in the config; takes precedence over `cert`. Agents built by
+  a TLS `require` server carry this together with a `wss://` `server` URL.
 - **clientCert** — Client certificate (PEM) for mTLS
 - **clientKey** — Client key (PEM) for mTLS
 - **certFile** — TLS certificate (PEM) for inbound server mode

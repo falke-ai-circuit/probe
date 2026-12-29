@@ -3,6 +3,52 @@
 All notable changes to PROBE are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.20.16] — 2026-12-29
+
+### Added
+
+- **TLS posture** (P33-04, 266eb17, f97db87): `--tls-posture off|require` (default `off`) on both `probe serve`
+  and `probe-server`, resolved by one `ValidateTLSPosture`/`ResolveTLS` rule. Under `require` the plaintext
+  listener is not opened; the certificate resolves as a `--cert-file`/`--key-file` pair, else an explicit
+  `--ca-dir` whose CA issues an ECDSA P-256 leaf under `--tls-dir` (default `<--ca-dir>/tls`, 90-day, re-issued
+  when missing, unreadable, expiring or signed by a superseded CA), else the server refuses to start before any
+  listener binds. `--tls-addr` (default `--addr`) names the TLS listener, `--tls-transition` keeps the plaintext
+  listener on `--addr` open beside it for a rollout window (requires `--tls-addr`), and `--tls-host` (repeatable,
+  comma-separated) sets the leaf SANs — IP literals go to `IPAddresses`, hostnames to `DNSNames`, and unspecified
+  addresses (`0.0.0.0`, `::`) are refused at boot. Startup logs the CA fingerprint (`[ca] ca.crt sha256=…`) and
+  `[tls] issued server leaf …`; `/api/v1/settings` reports `tls.state` (`require_tls` / `transition`).
+- **CA distribution** (P33-05, e09beea): `ca_pem` client config field (PEM text of the CA certificate, never a
+  key) on `probe-client`, `probe connect` and the unified config; `protocol.TLSConfigForPEM` builds the verifying
+  TLS config and `ca_pem` takes precedence over the `cert` path; `agent.Config.CAPEM` carries the bytes to the dial.
+- **Builder wss endpoint and embedded anchor** (P33-05F/05FH/07F/07FH, a1771f7, ed5bcc4, b40febd, c3b1650): on a
+  `require` server the builder writes `server` = the server's `wss://<host>:<port>/ws` endpoint (host from the same
+  `classifyTLSHosts` resolution the leaf SANs came from, never a wildcard) and embeds `ca_pem`; a self-signed
+  cert-file/key-file leaf is embedded as its own anchor, a CA-manager-signed leaf embeds that CA; a build is
+  refused when no CA covers the served leaf, when no CA is loaded, or when no TLS host resolves. The supervisor
+  connect payload carries `ca_pem` on both `probe supervisor --config` and `--auto-start` paths.
+- **`--trusted-proxy-cidr`** (P33-06, 7e22c3e): comma-separated peer CIDRs whose `X-Forwarded-For` header is
+  trusted (default empty — the header is never read); a header from an untrusted peer is ignored and logged once
+  per request (`[server] IP filter: ignoring X-Forwarded-For …`).
+
+### Changed
+
+- **`--allowed-cidr` default is `100.64.0.0/10`** on both entrypoints and on the supervisor/unified-config
+  defaults (P33-06/06B/07F, 7e22c3e, 4e1fc67, b40febd); `0.0.0.0/0` stays the explicit operator switch that
+  disables the filter.
+- **Client source IP** is always the `RemoteAddr` host unless the peer is inside `--trusted-proxy-cidr` (7e22c3e).
+- **Agents built by a TLS `require` server connect over `wss://`** with the CA embedded in the config, and a
+  `require` build with no resolvable host, no loaded CA, or no CA signing the served leaf is refused with a named
+  error instead of emitting a plaintext `ws://` or CA-less config.
+
+### Removed
+
+- The legacy `--allowed-cidr` defaults `100.64.0.0/10,10.10.10.0/24,172.16.0.0/12` on both entrypoints, the
+  unified-config defaults `10.10.10.0/24` and `172.16.0.0/12`, and the supervisor serve default `0.0.0.0/0`
+  (7e22c3e, 4e1fc67, b40febd).
+- Unconditional trust of `X-Forwarded-For` in `clientIP` (7e22c3e).
+- The per-entrypoint `useTLS := certFile != "" && keyFile != ""` listener gate and its implicit listener
+  selection (266eb17); the listener is now chosen by `ValidateTLSPosture`/`ResolveTLS`.
+
 ## [1.20.15] — 2026-12-29
 
 The P36 dashboard/topology/relay changes merged after v1.20.14.
