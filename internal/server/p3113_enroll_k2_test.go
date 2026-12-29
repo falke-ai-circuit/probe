@@ -581,10 +581,10 @@ func TestP3113_BindingSurvivesRestart(t *testing.T) {
 // recorded. Without this cell, "adopt the presented key when none is pinned"
 // would pass every positive above and be TOFU.
 //
-// Under `dual` (the posture P31-10A's own fallback cell uses) a refused offer
-// lands on plaintext and the agent registers — so the assertion is "no sealed
-// session exists and nothing entered the pin table", not "the agent is absent".
-// That is the honest observable: the refusal is about the KEY, not the link.
+// Under `dual` the pin gate refuses the offer with PEER_ADMITTED_DENIED and,
+// since P32-09F F3, the agent FAILS CLOSED: no plaintext fallback registration,
+// no sealed session, nothing enters the pin table. That is the honest
+// observable: the refusal is about the KEY, not the link.
 func TestP3113_NoEnrollmentRecordStillRefusesNoPin(t *testing.T) {
 	dir := t.TempDir()
 	srv, ts, cleanup := p3113Server(t, dir)
@@ -602,12 +602,30 @@ func TestP3113_NoEnrollmentRecordStillRefusesNoPin(t *testing.T) {
 		t.Fatalf("agent K2: %v", err)
 	}
 	// No EnrollK2, no SetAgentSecPin.
-	go func() { _ = a.Run() }()
+	done := make(chan error, 1)
+	go func() { done <- a.Run() }()
 	t.Cleanup(func() { p3113Quiesce(t, srv, a) })
-	p2104Wait(t, "the plaintext fallback registration", func() bool { return p2104RegistryHas(srv, name) })
-
-	if got := srv.AgentSecState(name); got != AgentSecStatePlaintext {
-		t.Fatalf("sec_state = %q for an agent with NO enrollment record, want %q — the handshake sealed against a key nobody recorded", got, AgentSecStatePlaintext)
+	var runErr error
+	select {
+	case runErr = <-done:
+	case <-time.After(8 * time.Second):
+		t.Fatal("agent with no enrollment record kept running after the sealed refusal; want FAIL CLOSED")
+	}
+	if runErr == nil {
+		t.Fatal("Run() returned nil: an unpinned, unenrolled agent must not fall back to plaintext")
+	}
+	code, ok := agent.IsSealedRefusal(runErr)
+	if !ok {
+		t.Fatalf("run error = %v (%T), want a typed sealed refusal", runErr, runErr)
+	}
+	if code != protocol.CodePeerAdmittedDenied {
+		t.Fatalf("refusal code = %q, want %q", code, protocol.CodePeerAdmittedDenied)
+	}
+	if p2104RegistryHas(srv, name) {
+		t.Fatal("an agent with no enrollment record was admitted in plaintext")
+	}
+	if got := srv.AgentSecState(name); got == AgentSecStateSealed {
+		t.Fatalf("sec_state = %q for an agent with NO enrollment record, want not sealed — the handshake sealed against a key nobody recorded", got)
 	}
 	srv.sec.mu.RLock()
 	_, recorded := srv.sec.sealed[name]

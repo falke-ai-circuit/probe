@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/falke-ai-circuit/probe/internal/agent"
+	"github.com/falke-ai-circuit/probe/internal/protocol"
 	"github.com/falke-ai-circuit/probe/internal/session"
 )
 
@@ -134,12 +135,13 @@ func TestP3110A_RealAgentNegotiatesSealedSession(t *testing.T) {
 
 // TestP3110A_RealAgentDualFallsBackToPlaintext is the compatibility cell against
 // a REAL server: the same production agent, same real arrival path, but the
-// server has no pin for this agent — and the pin gate refuses. Under `dual` the
-// agent must land on a plaintext session rather than dying, and NOTHING may be
-// labelled sealed.
+// server has no pin for this agent — and the pin gate refuses with a named
+// sealed refusal (PEER_ADMITTED_DENIED).
 //
-// This is the fleet case the whole posture exists for: an agent that can seal
-// talking to a server whose pin table does not know it yet must still connect.
+// Since P32-09F F3 a dual agent whose pinned candidate answers with a named
+// sealed refusal FAILS CLOSED: it does not fall back to plaintext, does not
+// press agent_info, and is not admitted. The cell keeps the refusal path proven
+// — the refusal is the observable, not a missing feature.
 func TestP3110A_RealAgentDualFallsBackToPlaintext(t *testing.T) {
 	srv, ts, dir, cleanup := p3110aE2EServer(t)
 	defer cleanup()
@@ -169,17 +171,33 @@ func TestP3110A_RealAgentDualFallsBackToPlaintext(t *testing.T) {
 	// NOTE: no SetAgentSecPin for this agent. The server's pin table does not know
 	// it, so the pin gate refuses the offer with the E6 code.
 
-	go func() { _ = a.Run() }()
+	done := make(chan error, 1)
+	go func() { done <- a.Run() }()
 	t.Cleanup(a.Stop)
 
-	p2104Wait(t, "the plaintext fallback registration", func() bool { return p2104RegistryHas(srv, agentName) })
-
-	if got := srv.AgentSecState(agentName); got != AgentSecStatePlaintext {
-		t.Fatalf("server sec_state = %q after a refused offer under dual, want %q — a fallback must never be recorded as sealed",
-			got, AgentSecStatePlaintext)
+	var runErr error
+	select {
+	case runErr = <-done:
+	case <-time.After(8 * time.Second):
+		t.Fatal("dual agent with no server pin kept running after the sealed refusal; want FAIL CLOSED")
+	}
+	if runErr == nil {
+		t.Fatal("Run() returned nil: a refused sealed handshake must not fall back to plaintext")
+	}
+	code, ok := agent.IsSealedRefusal(runErr)
+	if !ok {
+		t.Fatalf("run error = %v (%T), want a typed sealed refusal", runErr, runErr)
+	}
+	if code != protocol.CodePeerAdmittedDenied {
+		t.Fatalf("refusal code = %q, want %q", code, protocol.CodePeerAdmittedDenied)
+	}
+	// The refusal is about admission: the agent must not be registered, and
+	// NOTHING may be labelled sealed.
+	if p2104RegistryHas(srv, agentName) {
+		t.Fatal("a refused sealed handshake left a plaintext registration behind")
 	}
 	if got := a.SecState(); got != "plaintext" {
-		t.Fatalf("agent SecState = %q after falling back, want \"plaintext\"", got)
+		t.Fatalf("agent SecState = %q after a refused offer, want \"plaintext\"", got)
 	}
 	// Honest absence: the refused handshake must not leave a session record the
 	// server would later treat as live.
@@ -188,5 +206,8 @@ func TestP3110A_RealAgentDualFallsBackToPlaintext(t *testing.T) {
 	srv.sec.mu.RUnlock()
 	if recorded {
 		t.Fatal("a refused offer left a sealed session record behind")
+	}
+	if got := srv.AgentSecState(agentName); got == AgentSecStateSealed {
+		t.Fatalf("server sec_state = %q after a refused offer, want not sealed", got)
 	}
 }
