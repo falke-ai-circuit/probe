@@ -3,10 +3,9 @@
 All notable changes to PROBE are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] — P36 milestone (after v1.20.14)
+## [1.20.15] — 2026-12-29
 
-The release cut owns the version entry; this section records the P36 changes that are merged but not in a
-released binary yet.
+The P36 dashboard/topology/relay changes merged after v1.20.14.
 
 ### Added
 
