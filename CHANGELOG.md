@@ -3,16 +3,11 @@
 All notable changes to PROBE are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follows [Semantic Versioning](https://semver.org/).
 
-## [1.20.17] — 2026-12-29
+## [1.20.18] — 2026-12-29
 
-### Added
-
-- **Plaintext `/ws` upgrade log line** (P33-02 A6a, P33-08L): every non-TLS `/ws` upgrade on the server logs one
-  `[ws] plaintext upgrade from <ip>` line carrying the resolved client IP (the same `clientIP` the CIDR filter uses —
-  `X-Forwarded-For` only from a peer inside `--trusted-proxy-cidr`); TLS (`wss://`) upgrades log nothing, so the
-  rollout T4/T5 gate `grep -c '\[ws\] plaintext upgrade'` reads 0 once only the TLS doorway is open.
-
-## [1.20.16] — 2026-12-29
+Folds the P36 dashboard/topology/relay items and the P33 TLS/wss + CA distribution items. The earlier cuts
+v1.20.15, v1.20.16 and v1.20.17 were tagged but never published — Guard A refused the image build because
+`internal/version/version.go` was never bumped — so those tags were withdrawn and their content first ships here.
 
 ### Added
 
@@ -38,6 +33,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 - **`--trusted-proxy-cidr`** (P33-06, 7e22c3e): comma-separated peer CIDRs whose `X-Forwarded-For` header is
   trusted (default empty — the header is never read); a header from an untrusted peer is ignored and logged once
   per request (`[server] IP filter: ignoring X-Forwarded-For …`).
+- **Plaintext `/ws` upgrade log line** (P33-02 A6a, P33-08L): every non-TLS `/ws` upgrade on the server logs one
+  `[ws] plaintext upgrade from <ip>` line carrying the resolved client IP (the same `clientIP` the CIDR filter uses —
+  `X-Forwarded-For` only from a peer inside `--trusted-proxy-cidr`); TLS (`wss://`) upgrades log nothing, so the
+  rollout T4/T5 gate `grep -c '\[ws\] plaintext upgrade'` reads 0 once only the TLS doorway is open.
+- **Dashboard** (P36-06): one CSS token set in `web/src/index.css` for hover / dropdown / menu / field / option
+  states (`--hover-bg*`, `--hover-shadow`, `--menu-*`, `--field-*`, `--option-*`, `--danger-hover-bg`,
+  `--icon-hover-glow`); divergent per-page select classes and inline colour literals removed.
+- **Dashboard** (P36-08): clients announced over another server's connection are first-class on every dashboard —
+  `TopologyData.crossServer` (deduped by client id, `origin`/`originName` per client), the "Clients via other
+  servers" card (origin, latest StatusBadge, `announced`/`forwarded` path), and a `via <origin>` label in the graph.
 
 ### Changed
 
@@ -58,19 +63,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 - The per-entrypoint `useTLS := certFile != "" && keyFile != ""` listener gate and its implicit listener
   selection (266eb17); the listener is now chosen by `ValidateTLSPosture`/`ResolveTLS`.
 
-## [1.20.15] — 2026-12-29
-
-The P36 dashboard/topology/relay changes merged after v1.20.14.
-
-### Added
-
-- **Dashboard** (P36-06): one CSS token set in `web/src/index.css` for hover / dropdown / menu / field / option
-  states (`--hover-bg*`, `--hover-shadow`, `--menu-*`, `--field-*`, `--option-*`, `--danger-hover-bg`,
-  `--icon-hover-glow`); divergent per-page select classes and inline colour literals removed.
-- **Dashboard** (P36-08): clients announced over another server's connection are first-class on every dashboard —
-  `TopologyData.crossServer` (deduped by client id, `origin`/`originName` per client), the "Clients via other
-  servers" card (origin, latest StatusBadge, `announced`/`forwarded` path), and a `via <origin>` label in the graph.
-
 ### Fixed
 
 - **Relay** (P36-11): the relay re-advertises its directly-connected clients when its client set changes
@@ -87,6 +79,13 @@ The P36 dashboard/topology/relay changes merged after v1.20.14.
   client's short name (`edge-1`) by stripping the `relay/<origin>/` prefix only when it matches the node's
   origin (a mismatched origin keeps the full id — no silent truncation); the wire name and the client id link
   are unchanged.
+- **CI red on main** (P33-08X): `TestP3110A_RealAgentDualFallsBackToPlaintext` and
+  `TestP3113_NoEnrollmentRecordStillRefusesNoPin` now assert the P32-09F F3 sealed-refusal contract: the pin gate
+  answers `PEER_ADMITTED_DENIED`, the dual agent fails closed with no plaintext fallback registration and no sealed
+  record, and the agent is not admitted; the old plaintext-fallback expectation is gone.
+- **Release version source** (P33-08X): `internal/version/version.go` `Semver` is bumped with the tag (`1.20.18`)
+  so GitHub Actions Guard A (image version label == version source) and Guard B (tag resolves to the built sha)
+  pass and the Docker image publishes.
 
 ## [v1.20.14] — 2026-12-27
 
