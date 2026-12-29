@@ -34,7 +34,7 @@ func TestP33_04_BuildEmbedsCA(t *testing.T) {
 	}
 
 	bm := NewBuilderManager("", t.TempDir())
-	bm.SetCAPEMProvider(func() []byte { return cm.CACertPEM() })
+	bm.SetCAPEMProvider(func() ([]byte, error) { return cm.CACertPEM(), nil })
 	build := &BuildConfig{
 		Name:        "p3305-agent",
 		OS:          "linux",

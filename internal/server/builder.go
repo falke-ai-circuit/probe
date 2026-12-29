@@ -129,10 +129,12 @@ type BuilderManager struct {
 	goBinPath string             // path to the go binary (default: "go")
 	clientPkg string             // path to the probe-client package (default: "./cmd/probe-client/")
 	vtScanner *VirusTotalScanner // optional VT scanner for auto-scan after build
-	// caPEMProvider returns the server CA certificate PEM (P33-05). Wired by
-	// the Server; nil (or an empty PEM) means no CA is loaded and a wss://
-	// build is refused rather than emitted unverifiable.
-	caPEMProvider func() []byte
+	// caPEMProvider returns the server CA certificate PEM (P33-05) and an
+	// error when posture=require cannot name a trust anchor that verifies the
+	// served leaf (P33-07F F3). Wired by the Server; nil (or an empty PEM with
+	// no error) means no CA is loaded and a wss:// build is refused rather
+	// than emitted unverifiable.
+	caPEMProvider func() ([]byte, error)
 	// wssURLProvider returns the server's wss:// endpoint when a TLS posture
 	// is active (P33-05F). Empty URL + nil error = no TLS endpoint — keep the
 	// request URL. An error under --tls-posture require (no host resolves)
@@ -166,18 +168,18 @@ func (bm *BuilderManager) wssURL() (string, error) {
 // SetCAPEMProvider wires the builder's source for the server CA certificate
 // PEM (`ca_pem`, P33-05 design §4). Called by the Server so every build sees
 // the same CA the TLS listener uses.
-func (bm *BuilderManager) SetCAPEMProvider(fn func() []byte) {
+func (bm *BuilderManager) SetCAPEMProvider(fn func() ([]byte, error)) {
 	bm.mu.Lock()
 	defer bm.mu.Unlock()
 	bm.caPEMProvider = fn
 }
 
-func (bm *BuilderManager) caPEM() []byte {
+func (bm *BuilderManager) caPEM() ([]byte, error) {
 	bm.mu.RLock()
 	fn := bm.caPEMProvider
 	bm.mu.RUnlock()
 	if fn == nil {
-		return nil
+		return nil, nil
 	}
 	return fn()
 }
@@ -456,7 +458,10 @@ func (bm *BuilderManager) generateConfigB64(build *BuildConfig) (string, error) 
 	// CA loaded is REFUSED — never an agent that can only connect by disabling
 	// verification. `cert` (a path) is never emitted.
 	if strings.HasPrefix(strings.ToLower(serverURL), "wss://") {
-		caPEM := bm.caPEM()
+		caPEM, err := bm.caPEM()
+		if err != nil {
+			return "", err
+		}
 		if len(caPEM) == 0 {
 			return "", fmt.Errorf("build: server URL is wss:// but no CA is loaded — pass --ca-dir before building agents")
 		}

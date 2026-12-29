@@ -51,17 +51,21 @@ type ServerConfig struct {
 
 // ClientConfig holds settings for connect mode.
 type ClientConfig struct {
-	Server       string   `json:"server"`
-	Token        string   `json:"token"`
-	Name         string   `json:"name"`
-	Mode         string   `json:"mode"`
-	Permissions  string   `json:"permissions"`
-	Listen       string   `json:"listen"`
-	MaxRetries   int      `json:"maxRetries"`
-	BackoffMin   string   `json:"backoffMin"`
-	BackoffMax   string   `json:"backoffMax"`
-	TokenFile    string   `json:"tokenFile"`
-	Cert         string   `json:"cert"`
+	Server      string `json:"server"`
+	Token       string `json:"token"`
+	Name        string `json:"name"`
+	Mode        string `json:"mode"`
+	Permissions string `json:"permissions"`
+	Listen      string `json:"listen"`
+	MaxRetries  int    `json:"maxRetries"`
+	BackoffMin  string `json:"backoffMin"`
+	BackoffMax  string `json:"backoffMax"`
+	TokenFile   string `json:"tokenFile"`
+	Cert        string `json:"cert"`
+	// P33-07F F2: ca_pem (PEM text of the server CA, never a key) — same tag
+	// as cmd/probe-client/main.go:154 and cmd/probe/connect.go:47. ca_pem is
+	// tried first by protocol.tlsConfigFor; cert stays the path form.
+	CAPEM        string   `json:"ca_pem,omitempty"`
 	ClientCert   string   `json:"clientCert"`
 	ClientKey    string   `json:"clientKey"`
 	CertFile     string   `json:"certFile"`
@@ -372,6 +376,7 @@ func (uc *UnifiedConfig) ToAgentConfig() agent.Config {
 		Addr:           c.Listen,
 		Token:          tokenVal,
 		CertPath:       c.Cert,
+		CAPEM:          []byte(c.CAPEM),
 		ClientCertFile: c.ClientCert,
 		ClientKeyFile:  c.ClientKey,
 		CertFile:       c.CertFile,

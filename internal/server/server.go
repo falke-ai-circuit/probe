@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -520,7 +521,7 @@ func NewServer(addr string, token string, registryPath string) *Server {
 	}
 	// P33-05: the builder embeds the server CA (`ca_pem`) in every wss://
 	// agent config, so it must read the same CA manager the TLS listener uses.
-	s.builder.SetCAPEMProvider(func() []byte { return s.caManager.CACertPEM() })
+	s.builder.SetCAPEMProvider(func() ([]byte, error) { return s.builderCAPEM() })
 	s.builder.SetWSSURLProvider(func() (string, error) { return s.builderWSSURL() })
 	return s
 }
@@ -529,6 +530,75 @@ func NewServer(addr string, token string, registryPath string) *Server {
 // server's wss:// endpoint (P33-05F). Called at boot before Start/StartTLS.
 func (s *Server) SetTLSHosts(hosts []string) {
 	s.tlsHosts = append([]string(nil), hosts...)
+}
+
+// errBuildNoLeafAnchor is the named refusal for a build on a require server
+// served by an operator --cert-file/--key-file pair when the CA that would be
+// embedded does not verify the served leaf and the leaf is not self-signed
+// (P33-07F F3): silently emitting an unrelated CA is impossible.
+var errBuildNoLeafAnchor = errors.New("build: --tls-posture require with --cert-file/--key-file but no CA signs the served leaf — pass --ca-dir before building agents")
+
+// builderCAPEM returns the PEM trust anchor the builder embeds as `ca_pem`.
+// Normally that is the CA manager's CA. On the require + operator cert-pair
+// door the served leaf may not be signed by that CA, so the candidate anchor
+// is verified against the served leaf with x509: a verifying CA is embedded;
+// a self-signed leaf is embedded as its own anchor (after verifying it
+// against itself); anything else refuses with errBuildNoLeafAnchor.
+func (s *Server) builderCAPEM() ([]byte, error) {
+	var anchor []byte
+	if s.caManager != nil {
+		anchor = s.caManager.CACertPEM()
+	}
+	if s.tlsPosture != TLSPostureRequire || s.certFile == "" || s.keyFile == "" {
+		return anchor, nil
+	}
+	certBytes, err := os.ReadFile(s.certFile)
+	if err != nil {
+		return nil, fmt.Errorf("%w: read served leaf %s: %v", errBuildNoLeafAnchor, s.certFile, err)
+	}
+	block, rest := pem.Decode(certBytes)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("%w: %s carries no certificate PEM", errBuildNoLeafAnchor, s.certFile)
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("%w: parse served leaf: %v", errBuildNoLeafAnchor, err)
+	}
+	interPool := x509.NewCertPool()
+	for {
+		b, r := pem.Decode(rest)
+		if b == nil {
+			break
+		}
+		rest = r
+		if c, perr := x509.ParseCertificate(b.Bytes); perr == nil {
+			interPool.AddCert(c)
+		}
+	}
+	verify := func(pool *x509.CertPool) error {
+		_, verr := leaf.Verify(x509.VerifyOptions{
+			Roots:         pool,
+			Intermediates: interPool,
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		})
+		return verr
+	}
+	if len(anchor) > 0 {
+		pool := x509.NewCertPool()
+		if pool.AppendCertsFromPEM(anchor) && verify(pool) == nil {
+			return anchor, nil
+		}
+	}
+	// Self-signed operator leaf: it is its own trust anchor.
+	if len(leaf.RawIssuer) == len(leaf.RawSubject) && string(leaf.RawIssuer) == string(leaf.RawSubject) &&
+		leaf.CheckSignature(leaf.SignatureAlgorithm, leaf.RawTBSCertificate, leaf.Signature) == nil {
+		pool := x509.NewCertPool()
+		pool.AddCert(leaf)
+		if verify(pool) == nil {
+			return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}), nil
+		}
+	}
+	return nil, errBuildNoLeafAnchor
 }
 
 // errBuildNoTLSHost is the named refusal for a build on a require server
@@ -1243,7 +1313,7 @@ func (s *Server) SetRotatedTokensPath(path string) {
 func (s *Server) SetCADir(dir string) {
 	s.caManager = NewCAManager(dir)
 	if s.builder != nil {
-		s.builder.SetCAPEMProvider(func() []byte { return s.caManager.CACertPEM() })
+		s.builder.SetCAPEMProvider(func() ([]byte, error) { return s.builderCAPEM() })
 		s.builder.SetWSSURLProvider(func() (string, error) { return s.builderWSSURL() })
 	}
 }
@@ -1254,7 +1324,7 @@ func (s *Server) SetCADir(dir string) {
 func (s *Server) SetBuilderPath(path, outputDir string) {
 	s.builder = NewBuilderManager(path, outputDir)
 	if s.caManager != nil {
-		s.builder.SetCAPEMProvider(func() []byte { return s.caManager.CACertPEM() })
+		s.builder.SetCAPEMProvider(func() ([]byte, error) { return s.builderCAPEM() })
 	}
 	s.builder.SetWSSURLProvider(func() (string, error) { return s.builderWSSURL() })
 }

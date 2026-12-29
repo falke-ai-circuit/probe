@@ -121,14 +121,7 @@ func runSupervisor(args []string) {
 				fmt.Fprintf(os.Stderr, "  ✓ serve mode started on %s\n", uc.Server.Addr)
 			}
 		} else if startServe {
-			cfgJSON, _ := json.Marshal(map[string]interface{}{
-				"addr":           "localhost:7700",
-				"rate_limit":     10.0,
-				"rate_burst":     20,
-				"max_concurrent": 5,
-				"registry_path":  "/tmp/probe-registry.json",
-				"allowed_cidr":   "0.0.0.0/0",
-			})
+			cfgJSON, _ := json.Marshal(defaultSupervisorServeConfig())
 			if err := mgr.StartMode("serve", cfgJSON); err != nil {
 				fmt.Fprintf(os.Stderr, "Failed to start serve: %v\n", err)
 			} else {
@@ -264,14 +257,7 @@ func runSupervisorWithAutoStart(uc *UnifiedConfig, configPath string) {
 		}
 	} else if startServe {
 		// Default server config
-		cfgJSON, _ := json.Marshal(map[string]interface{}{
-			"addr":           "localhost:7700",
-			"rate_limit":     10.0,
-			"rate_burst":     20,
-			"max_concurrent": 5,
-			"registry_path":  "/tmp/probe-registry.json",
-			"allowed_cidr":   "0.0.0.0/0",
-		})
+		cfgJSON, _ := json.Marshal(defaultSupervisorServeConfig())
 		if err := mgr.StartMode("serve", cfgJSON); err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to start serve: %v\n", err)
 		} else {
@@ -347,6 +333,55 @@ func runSupervisorWithAutoStart(uc *UnifiedConfig, configPath string) {
 	mgr.StopManagementAPI()
 }
 
+// defaultAllowedCIDR is the supervisor/unified-path default for allowed_cidr
+// (P33-07F F1): the same tailnet-only string as the two entrypoint flags
+// (cmd/probe/serve.go:48, cmd/probe-server/main.go:53) and the unified config
+// default (cmd/probe/config.go). 0.0.0.0/0 stays an operator-explicit escape
+// hatch only — no DEFAULT may disable the filter (server.go:749).
+const defaultAllowedCIDR = "100.64.0.0/10"
+
+// defaultSupervisorServeConfig is the serve config the supervisor starts when
+// the unified config has no server section.
+func defaultSupervisorServeConfig() map[string]interface{} {
+	return map[string]interface{}{
+		"addr":           "localhost:7700",
+		"rate_limit":     10.0,
+		"rate_burst":     20,
+		"max_concurrent": 5,
+		"registry_path":  "/tmp/probe-registry.json",
+		"allowed_cidr":   defaultAllowedCIDR,
+	}
+}
+
+// applyServeFactoryDefaults fills the supervisor serve-factory defaults for
+// absent (zero) options; the CIDR default is defaultAllowedCIDR.
+func applyServeFactoryDefaults(opts *modes.ServerOptions) {
+	if opts.Addr == "" {
+		opts.Addr = "localhost:7700"
+	}
+	if opts.RateLimit == 0 {
+		opts.RateLimit = 10.0
+	}
+	if opts.RateBurst == 0 {
+		opts.RateBurst = 20
+	}
+	if opts.MaxConcurrent == 0 {
+		opts.MaxConcurrent = 5
+	}
+	if opts.RegistryPath == "" {
+		opts.RegistryPath = "/tmp/probe-registry.json"
+	}
+	if opts.AllowedCIDR == "" {
+		opts.AllowedCIDR = defaultAllowedCIDR
+	}
+	// P19-01 §11.4: E2E defaults ON for supervisor-managed serve modes,
+	// matching `probe serve` / probe-server. Zero-value = absent = on;
+	// the factory's other defaults follow the same zero-value pattern.
+	if !opts.E2EEnabled {
+		opts.E2EEnabled = true
+	}
+}
+
 // registerFactories registers all mode factories with the mode manager.
 func registerFactories(mgr *modes.Manager) {
 	mgr.RegisterFactory("serve", func(cfg json.RawMessage) (modes.Mode, error) {
@@ -356,30 +391,7 @@ func registerFactories(mgr *modes.Manager) {
 				return nil, fmt.Errorf("invalid serve config: %w", err)
 			}
 		}
-		if opts.Addr == "" {
-			opts.Addr = "localhost:7700"
-		}
-		if opts.RateLimit == 0 {
-			opts.RateLimit = 10.0
-		}
-		if opts.RateBurst == 0 {
-			opts.RateBurst = 20
-		}
-		if opts.MaxConcurrent == 0 {
-			opts.MaxConcurrent = 5
-		}
-		if opts.RegistryPath == "" {
-			opts.RegistryPath = "/tmp/probe-registry.json"
-		}
-		if opts.AllowedCIDR == "" {
-			opts.AllowedCIDR = "0.0.0.0/0"
-		}
-		// P19-01 §11.4: E2E defaults ON for supervisor-managed serve modes,
-		// matching `probe serve` / probe-server. Zero-value = absent = on;
-		// the factory's other defaults follow the same zero-value pattern.
-		if !opts.E2EEnabled {
-			opts.E2EEnabled = true
-		}
+		applyServeFactoryDefaults(&opts)
 		opts.Version = appVersion
 		return modes.NewServerMode(opts), nil
 	})
