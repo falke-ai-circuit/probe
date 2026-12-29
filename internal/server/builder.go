@@ -134,27 +134,33 @@ type BuilderManager struct {
 	// build is refused rather than emitted unverifiable.
 	caPEMProvider func() []byte
 	// wssURLProvider returns the server's wss:// endpoint when a TLS posture
-	// is active (P33-05F). Empty = no TLS endpoint — keep the request URL.
-	wssURLProvider func() string
+	// is active (P33-05F). Empty URL + nil error = no TLS endpoint — keep the
+	// request URL. An error under --tls-posture require (no host resolves)
+	// refuses the build (P33-05FH).
+	wssURLProvider func() (string, error)
 }
 
 // SetWSSURLProvider wires the builder's source for the server's wss://
 // endpoint (P33-05F, design §4 field table: configMap["server"] is set to
 // wss://<tls-host>:<tls-port>/ws). Wired by the Server.
-func (bm *BuilderManager) SetWSSURLProvider(fn func() string) {
+func (bm *BuilderManager) SetWSSURLProvider(fn func() (string, error)) {
 	bm.mu.Lock()
 	defer bm.mu.Unlock()
 	bm.wssURLProvider = fn
 }
 
-func (bm *BuilderManager) wssURL() string {
+func (bm *BuilderManager) wssURL() (string, error) {
 	bm.mu.RLock()
 	fn := bm.wssURLProvider
 	bm.mu.RUnlock()
 	if fn == nil {
-		return ""
+		return "", nil
 	}
-	return strings.TrimSpace(fn())
+	u, err := fn()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(u), nil
 }
 
 // SetCAPEMProvider wires the builder's source for the server CA certificate
@@ -430,7 +436,11 @@ func (bm *BuilderManager) generateConfigB64(build *BuildConfig) (string, error) 
 	// require must not emit an agent pointing at a plaintext port that is not
 	// open. With no TLS endpoint, the request URL passes through unchanged.
 	serverURL := build.ServerURL
-	if wss := bm.wssURL(); wss != "" {
+	wss, err := bm.wssURL()
+	if err != nil {
+		return "", err
+	}
+	if wss != "" {
 		serverURL = wss
 	}
 	configMap := map[string]interface{}{

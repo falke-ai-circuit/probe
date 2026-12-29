@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -520,7 +521,7 @@ func NewServer(addr string, token string, registryPath string) *Server {
 	// P33-05: the builder embeds the server CA (`ca_pem`) in every wss://
 	// agent config, so it must read the same CA manager the TLS listener uses.
 	s.builder.SetCAPEMProvider(func() []byte { return s.caManager.CACertPEM() })
-	s.builder.SetWSSURLProvider(func() string { return s.builderWSSURL() })
+	s.builder.SetWSSURLProvider(func() (string, error) { return s.builderWSSURL() })
 	return s
 }
 
@@ -530,28 +531,34 @@ func (s *Server) SetTLSHosts(hosts []string) {
 	s.tlsHosts = append([]string(nil), hosts...)
 }
 
-// builderWSSURL builds the server's wss:// endpoint from the ACTIVE TLS
-// posture: scheme wss, host from --tls-host (first value) else --addr's host
-// when it is not a wildcard (the §3 SAN fallback), port from --tls-addr else
-// --addr, path /ws. Empty when no TLS posture is active — the builder then
-// keeps the request's ServerURL pass-through (P33-05F, design §4 field table).
-func (s *Server) builderWSSURL() string {
+// errBuildNoTLSHost is the named refusal for a build on a require server
+// whose TLS host resolution produced no usable host (P33-05FH, gate P33-05GG
+// R1/R2): the builder never passes a plaintext request URL through there.
+var errBuildNoTLSHost = errors.New("build: --tls-posture require but no TLS host resolves — refusing to build an agent without a verifiable wss endpoint")
+
+// builderWSSURL builds the server's wss:// endpoint from the SAME host
+// resolution the leaf certificate was issued with: classifyTLSHosts over the
+// same inputs (--tls-host values, --addr, TLSFallbackHost(advertised-addr)),
+// first DNS name else first IP. An unspecified host is never emitted; when
+// posture is require and no host resolves it returns errBuildNoTLSHost so
+// generateConfigB64 refuses instead of passing the request URL through.
+// Empty URL + nil error when no TLS posture is active.
+func (s *Server) builderWSSURL() (string, error) {
 	if s.tlsPosture != TLSPostureRequire {
-		return ""
+		return "", nil
+	}
+	sans, err := classifyTLSHosts(s.tlsHosts, s.addr, TLSFallbackHost(strings.TrimSpace(s.advertisedAddr)))
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", errBuildNoTLSHost, err)
 	}
 	host := ""
-	if len(s.tlsHosts) > 0 {
-		host = strings.TrimSpace(s.tlsHosts[0])
+	if len(sans.DNS) > 0 {
+		host = sans.DNS[0]
+	} else if len(sans.IPs) > 0 {
+		host = sans.IPs[0].String()
 	}
-	if host == "" {
-		h := tlsHostFromAddr(s.addr)
-		if h == "" || h == "0.0.0.0" || h == "::" || h == "[::]" {
-			h = tlsHostFromAddr(strings.TrimSpace(s.advertisedAddr))
-		}
-		host = h
-	}
-	if host == "" {
-		return ""
+	if tlsHostUnspecified(host) {
+		return "", errBuildNoTLSHost
 	}
 	listen := s.tlsAddr
 	if listen == "" {
@@ -559,9 +566,9 @@ func (s *Server) builderWSSURL() string {
 	}
 	_, port, err := net.SplitHostPort(listen)
 	if err != nil || port == "" {
-		return ""
+		return "", errBuildNoTLSHost
 	}
-	return "wss://" + net.JoinHostPort(host, port) + "/ws"
+	return "wss://" + net.JoinHostPort(host, port) + "/ws", nil
 }
 
 // NewServerWithRateLimit creates a new server with an explicit rate-limit
@@ -1237,7 +1244,7 @@ func (s *Server) SetCADir(dir string) {
 	s.caManager = NewCAManager(dir)
 	if s.builder != nil {
 		s.builder.SetCAPEMProvider(func() []byte { return s.caManager.CACertPEM() })
-		s.builder.SetWSSURLProvider(func() string { return s.builderWSSURL() })
+		s.builder.SetWSSURLProvider(func() (string, error) { return s.builderWSSURL() })
 	}
 }
 
@@ -1249,7 +1256,7 @@ func (s *Server) SetBuilderPath(path, outputDir string) {
 	if s.caManager != nil {
 		s.builder.SetCAPEMProvider(func() []byte { return s.caManager.CACertPEM() })
 	}
-	s.builder.SetWSSURLProvider(func() string { return s.builderWSSURL() })
+	s.builder.SetWSSURLProvider(func() (string, error) { return s.builderWSSURL() })
 }
 
 // SetBuilderGoPath overrides the go binary path used for cross-compilation.

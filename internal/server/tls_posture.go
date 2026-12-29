@@ -155,10 +155,27 @@ func TLSFallbackHost(advertisedAddr string) string {
 	if h := tlsHostFromAddr(strings.TrimSpace(advertisedAddr)); h != "" {
 		return h
 	}
-	if h, err := os.Hostname(); err == nil {
+	if h, err := tlsHostnameLookup(); err == nil {
 		return h
 	}
 	return ""
+}
+
+// tlsHostnameLookup is os.Hostname; a package var so cells can force the
+// fallback host empty (P33-05FH).
+var tlsHostnameLookup = os.Hostname
+
+// tlsHostUnspecified reports whether a host value is empty or an unspecified
+// IP literal (0.0.0.0, ::, [::]). An unspecified address can never be a
+// certificate SAN and can never be dialled (P33-05FH, gate P33-05GG R2).
+func tlsHostUnspecified(v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return true
+	}
+	v = strings.TrimSuffix(strings.TrimPrefix(v, "["), "]")
+	ip := net.ParseIP(v)
+	return ip != nil && ip.IsUnspecified()
 }
 
 // tlsValidHostname is the hostname half of the §3 SAN type rule: labels of
@@ -215,7 +232,7 @@ func classifyTLSHosts(hosts []string, addr, fallbackHost string) (tlsLeafSANs, e
 	values := hosts
 	if len(values) == 0 {
 		h := tlsHostFromAddr(addr)
-		if h == "" || h == "0.0.0.0" || h == "::" || h == "[::]" {
+		if tlsHostUnspecified(h) {
 			h = fallbackHost
 		}
 		values = []string{h}
@@ -224,6 +241,9 @@ func classifyTLSHosts(hosts []string, addr, fallbackHost string) (tlsLeafSANs, e
 		v := strings.TrimSpace(raw)
 		if v == "" {
 			return s, fmt.Errorf("invalid --tls-host value %q: not an IP and not a hostname", raw)
+		}
+		if tlsHostUnspecified(v) {
+			return s, fmt.Errorf("invalid TLS host value %q: unspecified address (0.0.0.0/::) cannot be a certificate SAN", raw)
 		}
 		if ip := net.ParseIP(v); ip != nil {
 			s.IPs = append(s.IPs, ip)
