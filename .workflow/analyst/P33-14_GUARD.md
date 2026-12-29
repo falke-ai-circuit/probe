@@ -5,9 +5,9 @@ owner: analyst=analyst
 workflow: wf_probe1 / P33
 reviewed_by: reviewer
 verdict: NEEDS-REVIEW
-sha: PENDING
-Commit: PENDING
-verdict_sha_of_head: PENDING
+sha: 89e2bb18f5598b78695d903ed75d0b89fdd39ca2
+Commit: 89e2bb18f5598b78695d903ed75d0b89fdd39ca2
+verdict_sha_of_head: 89e2bb18f5598b78695d903ed75d0b89fdd39ca2
 
 Read-only measurement. No code change, no guard built, nothing committed to
 `/opt/data/plugins/hermes_router`.
