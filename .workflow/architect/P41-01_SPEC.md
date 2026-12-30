@@ -9,7 +9,7 @@ verdict_sha_of_head: a3b81ce
 reviewed_by: pending-P41-02
 verdict: NEEDS-REVIEW
 inputs: owner GR15 2026-12-30 (five verbatim reports, §0) · P39-01/02 (radxa as server, node type=server) · P39-05 gate (live OVH serves pre-P39-03/04 UI) · P31 topology identity notes
-open: D1 causes not reproducible in code at a3b81ce — three of four layers proved working by probe (§1.1); the first coder step is a browser-network capture, and the acceptance cell is a UI-level test, not an API call. D3 force layout is a replacement of the layout engine, not a tweak.
+open: D1 causes not reproducible in code at a3b81ce — three of four layers proved working by probe (§1.1) and a fourth candidate added (§D1 candidate (d), the 409 CAPABILITY_MISSING gate, server_api.go:199-214 / api_v1.go:174-182, decided by row A1.0 before any code); the acceptance cell is a UI-level test, not an API call. D2 corrected by measurement: the X11 capture backend is ALREADY in the tree (capture_linux.go, //go:build linux, GetImage over the agent's x11Conn) — the live failures are headless Linux clients (typed PRIMITIVE_UNSUPPORTED / reason noBackend, geometry_linux.go:71-88) and the stale deployed build (P39-05), so the change is capability truth + error vocabulary, not a new backend. D3 force layout is a replacement of the layout engine, not a tweak.
 ```
 
 # P41-01 — five reported defects, one spec
@@ -47,7 +47,21 @@ So the composed id reaches `AgentDetail` intact, the route matches, the API reso
 (`internal/server/relay_routes.go:272-307` `resolveAgentTransport` → relay route), and the tab is rendered whenever `id`
 is present. **The live symptom is therefore not reachable from the source at `a3b81ce`; the remaining candidates are (a)
 the browser URL carries the UN-encoded path (react-router `*` → `<Navigate to="/" replace/>`, `App.tsx:48`), (b) a stale
-deployed bundle, (c) a tab that renders an empty body because the request failed and the error is swallowed.**
+deployed bundle, (c) a tab that renders an empty body because the request failed and the error is swallowed, (d) a typed
+409 the tab prints as nothing.**
+
+**Candidate (d), measured location:** the capability gate — `internal/server/server_api.go:199-214` refuses
+`exec{as:"SYSTEM"}` on `registry.GetHealth(agentID).Capabilities` via `hasCapabilityStrict`; `api_v1.go:174-182`
+reformats any body containing `"lacks required capability"` into `409 CAPABILITY_MISSING` with
+`{"agent_id":…,"ran":false,"exit_code":null}`. `fs-list` (`api_v1.go:353`) and `capture` (`:385-386`) ride the same
+`v1WrapAgentHandler` (`:154-168`, `agentID := r.PathValue("id")` at `:156`). `capabilities_elevation.go:28-31`
+(`defaultCapabilities`) includes `"exec"`, `"filesystem"`, `"capture"` — so if the relayed registry row carries that
+list, the gate passes and (d) is excluded; if the relayed registration writes an empty list, the gate refuses
+everything and the symptom is exactly "it opens but no terminal nor filesystem". A relayed row's capability list is
+UNMEASURED here — row A1.0 reads it before any code is written. `resolveAgentTransport`
+(`relay_routes.go:272-307`) resolves the composed id through `s.conns[agentID]` or `relayRouteFor(agentID)`; a miss is
+`missingRouteError` (`:311-318`) `RefusalRouteGone` "no route: not in the direct conn-map and no relay channel carries
+it" — the other answer A1.0 can return.
 
 **Change (three small, each removable-one-at-a-time):**
 
@@ -69,6 +83,17 @@ deployed bundle, (c) a tab that renders an empty body because the request failed
 
 **Acceptance (re-runnable):**
 ```
+# A1.0 — decides which candidate is live, run BEFORE any code, output in the unit close:
+curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+  "https://139.99.209.235/api/v1/agents/relay%2Ffwd-srv-073dd2f8%2Fdietpi-arr/exec" \
+  -d '{"command":"hostname"}' | jq -c '{ok,code:.error.code,msg:.error.message}'
+#   ok:true                    → (d) excluded, the API half works today (candidate (a)/(b)/(c) stand)
+#   code CAPABILITY_MISSING    → (d) is live: the relayed row's capability list must be written from the relayed hello
+#   code REFUSAL_ROUTE_GONE    → the route key is not the composed id; resolveAgentTransport's key is the defect
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "https://139.99.209.235/api/v1/agents/relay%2Ffwd-srv-073dd2f8%2Fdietpi-arr/capabilities" | jq -c '.data.capabilities'
+```
+```
 cd web && npx vitest run src/pages/AgentDetail.relayed.test.tsx     # ok, 2 cases
 curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" \
   -X POST https://139.99.209.235/api/v1/agents/relay%2Ffwd-srv-073dd2f8%2Fdietpi-arr/exec -d '{"command":"hostname"}'
@@ -81,38 +106,78 @@ browser is NOT running the `a3b81ce` bundle). A fix proven in vitest but not dep
 
 ## D2 — screenshots fail on every client
 
-**What the path is:** `POST /api/v1/agents/{id}/capture` (`api_v1.go:385`), the agent's `capture` capability, then
-frames. Two surfaces exist and they are different code: the one-shot `capture` and the stream
-(`stream-start`/`stream-frame`, `client.ts:149-166`; `ScreenTab.tsx:57`). P31-171R record: headless Linux answered
-`501 PLATFORM_NOT_SUPPORTED` naming the missing tool; `capture` on Windows worked.
+**What the path is, measured at `a3b81ce`:** `POST /api/v1/agents/{id}/capture` (`api_v1.go:385-386`,
+`v1WrapAgentHandler("capture", s.handleAgentCapture)`) → agent `handleCapture` (`internal/agent/capture.go:217`) →
+backend choice at `capture.go:276-310`:
 
-**Root cause (measured, and the reason "no client" works):** on the agent the capture backends are looked up by tool
-name and there is no built-in capture for the platforms the fleet is on. The record is explicit —
-`P31-171R_REVIEW.md:31-47`: `POST /api/v1/agents/radxa-e54c/capture {}` → `HTTP 501`, and
-`POST /stream-start {"fps":5,"quality":80}` → `503 {"code":"PLATFORM_NOT_SUPPORTED","message":"streaming requires a
-display capture tool (import or scrot not found)"}`, exec `which import scrot ffmpeg` → empty.
+    capture.go:278   if a.usesPlatformDisplayCapture() {
+    capture.go:304   frame, err := seam.Capture(capturePlan{Ref: ref, Kind: kind, Window: winID, Rect: rect})
+    capture_display.go:28-35  usesPlatformDisplayCapture(): runtime.GOOS != "linux"  → platform.CaptureDisplay (BitBlt / screencapture)
+    capture_linux.go:1-40     //go:build linux — the X11 backend is ALREADY in the tree (GetImage over the agent's own
+                              x11Conn, x11GetImage = 73, _NET_WM_CM_S0): "Linux reads through the same X11 connection
+                              its tree/geometry path uses" (capture_display.go:24-26)
+    capabilities_elevation.go:28-31  defaultCapabilities includes "capture" — the capability gate at
+                              server_api.go:199-214 is NOT what refuses capture
 
-**Change:** add a capture backend that needs no external tool and works headless on Linux — X11: pure-Go X11
-`GetImage` over the agent's `$DISPLAY` (`github.com/BurntSushi/xgb/xproto`), Wayland: refuse with the existing typed
-code; Windows: keep the existing path. Precedence: in-process X11 → `import` → `scrot` → `ffmpeg`; each backend
-records which one served the frame (`capture_backend` field on the response, additive). For a relayed client the frame
-travels the same relay channel as `exec` — the stream-frame path already pins the composed id
-(`internal/server/p31162_relayed_stream_frame_test.go:128-140`, percent-encoded route), so no relay change.
-Headless-with-no-display must return `PLATFORM_NOT_SUPPORTED` naming what is missing (`$DISPLAY` unset AND no tool).
+**Root cause — a headless Linux client has no display, and the refusal is typed, not a bug:**
+`internal/agent/geometry_linux.go:71-88` (`noBackendFor`): when no X11 display is available the agent answers
+`ErrPrimitiveUnsupported` with `"capture: context %q has no display to capture; no X11 display is available and this
+build's capture backend is X11 only"`, `reason: noBackend`. So on every headless Linux client (dietpi, radxa's
+containers, CTs — i.e. "any client" in this fleet) capture cannot work by construction, and on Windows it does
+(P31-171R: `capture` on Windows worked). The P31-171R record of `501` / `503 "streaming requires a display capture
+tool (import or scrot not found)"` is the DEPLOYED OLDER build on `radxa-e54c` (1.20.13-era stream path); at
+`a3b81ce` there is no `import`/`scrot` lookup anywhere in `internal/` (grep: 0 non-test hits) — the tool-name path in
+that message is gone.
 
-**Risk:** a pure-Go X11 client is a new dependency in the agent binary (arm64 build matrix — P36-03BR); it must be
-build-tagged so Windows/arm64 builds do not pull X11. Rollback = precedence keeps `import`/`scrot` ahead or behind via
-config (`PROBE_CAPTURE_BACKEND=auto|import|scrot|x11`).
+So there are two separate operator facts behind "screenshots dont work on any client":
+
+- R1 — headless Linux clients have no display: today that is a typed refusal (`ErrPrimitiveUnsupported`, `noBackend`)
+  that `ScreenTab.tsx` shows as a raw message, and the tab keeps offering a Screen button as if it could work.
+- R2 — the deployed agent/UI on the fleet is older than `a3b81ce` (P39-05: live OVH serves a pre-P39-03/04 UI; the
+  `radxa-e54c` agent answers with the tool-name 503). A fix that lives only in `a3b81ce` is not on the clients.
+- R3 (UNMEASURED) — whether a relayed capture result (a whole image) crosses the relayed endpoint frame door
+  (`relay_ws.go:909` composed-channel door, `:1203` registered-channel door) at full size, and whether the
+  `stream-frame` poll over a composed id works. The stream-frame path for a composed id is covered by
+  `internal/server/p31162_relayed_stream_frame_test.go:128-140` (percent-encoded route) — that covers the ROUTE, not
+  the payload size.
+
+**Change (do NOT add an X11 backend — it already exists):**
+
+1. **Capability truth, so the button stops lying.** The agent's advertised capability list must drop `capture` when
+   `usesPlatformDisplayCapture()` is false AND the X11 connection cannot be opened (one `Available()` probe on the
+   seam / on the display-open path, `capture.go:289` `openContextDisplay`). The elevated-set list
+   (`capabilities_elevation.go:28-31`) is not edited — the availability answer is applied at
+   `a.advertisedCapabilities()` (`agent_sec.go:737`). A client that cannot capture then reads
+   `capabilities` without `capture`, and the capability gate at `server_api.go:199-214` refuses in milliseconds.
+2. **One error vocabulary in the UI.** `ScreenTab.tsx:41,110` renders `ApiError.code` verbatim
+   (`PRIMITIVE_UNSUPPORTED` with `reason: noBackend`, `CAPABILITY_MISSING`, `NO_FRAME`, `AMBIGUOUS_STREAM`) and stops
+   the poll on the first two; `NO_FRAME` keeps waiting (P31-169 behaviour, `:78-110`). The Screen tab is disabled with
+   the reason line when the capability is absent (the D1 C-1b tab gate shares this code).
+3. **R2 is a deploy row, not a code row**: rebuild + redeploy agent and web bundle (the release cut named in
+   Cross-cutting). Without it the fleet still runs the tool-name build.
+4. **Headless is answered honestly, not papered over.** A virtual display (Xvfb) or a DRM/portal backend is OUT of
+   scope for P41 and named here so the absence is deliberate.
+5. **R3**: if A2.4 fails, the relayed frame door carries the capture result at full size, or the refusal is typed and
+   the UI says so; the frame size in bytes goes into the close report.
+
+**Risk:** conditional `capture` in the capability list changes a value operators compare across versions — the list
+becomes per-client truth, which is what the gate always assumed. A relayed image frame is large; its size must be
+MEASURED (A2.4) before any relayed-door change, not after.
 
 **Acceptance:**
 ```
-go test ./internal/agent -run 'TestP41_02_CaptureBackendPrecedence' -count=1     # ok
-curl -s -X POST -H "Authorization: Bearer $TOKEN" https://139.99.209.235/api/v1/agents/radxa/exec \
-     -d '{"command":"echo $DISPLAY; which import scrot"}'                        # records what the host has
-curl -s -X POST -H "Authorization: Bearer $TOKEN" https://139.99.209.235/api/v1/agents/radxa/capture -d '{}' \
-     | jq -r '.ok, .data.format, .data.backend'                                  # ok, png|jpeg, x11|import|scrot
-curl -s -X POST -H "Authorization: Bearer $TOKEN" https://139.99.209.235/api/v1/agents/radxa-e54c/capture -d '{}' \
-     | jq -r '.error.code'                                                       # today: PLATFORM_NOT_SUPPORTED
+# per client — one direct Windows, one direct headless Linux, one relayed:
+curl -s -H "Authorization: Bearer $TOKEN" "https://139.99.209.235/api/v1/agents/<escaped id>/capabilities" | jq -c '.data.capabilities'
+#   → lists "capture" iff the client has a display
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "https://139.99.209.235/api/v1/agents/<escaped id>/capture" -d '{}' \
+   | jq -c '.ok, .error.code, .error.message'
+#   → display client: ok true; headless: ok false + CAPABILITY_MISSING (gate) or PRIMITIVE_UNSUPPORTED (no display)
+#     — never a 200 with empty pixels
+go test ./internal/agent -run 'TestP41_02_CaptureAvailability' -count=1            # seam available → capability present + ok;
+                                                                                   # seam unavailable → capability absent + typed refusal
+go test ./internal/server -run 'TestP41_02_RelayedCaptureFrame' -count=1           # A2.4 — composed-id relayed frame, size recorded
+cd web && npx vitest run src/components/agent/ScreenTab.test.ts                    # PRIMITIVE_UNSUPPORTED/CAPABILITY_MISSING shown,
+                                                                                   # poll stops; NO_FRAME keeps polling
 ```
 
 ---
@@ -253,7 +318,7 @@ curl -s -X DELETE -H "Authorization: Bearer $TOKEN" https://139.99.209.235/api/v
 
 1. D1: the failing layer is not provable from source at `a3b81ce`; the first coder step is a browser capture of the
    network row for the relayed detail page (and whether the operator's browser is on the pre-P39 bundle).
-2. D2: the pure-Go X11 capture backend is new agent code with an arm64/Windows build matrix — needs its own unit.
+2. D2: no new capture backend — the X11 seam exists at a3b81ce. The open work is the availability probe feeding the capability list and the UI error vocabulary, plus the release cut that puts the current build on the clients; a virtual display (Xvfb) for headless Linux is out of scope and named as such.
 3. D3: force layout is a replacement engine; the five existing layout vitest files assert ring coordinates and must be
    rewritten to invariants.
 4. D5: the revocation surface used by "decommission an agent" must be named by the coder (the deny-list API), since the
