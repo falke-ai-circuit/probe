@@ -5,8 +5,8 @@ owner: analyst=analyst
 workflow: wf_probe1 / P34
 reviewed_by: reviewer
 verdict: NEEDS-REVIEW
-sha: PENDING
-verdict_sha_of_head: PENDING
+sha: 4c11c0bf4123af17c26d1931038f395688274b52
+verdict_sha_of_head: 4c11c0bf4123af17c26d1931038f395688274b52
 
 Read-only measurement. No code change, no host change: only ssh reads + local
 curl/grep. Every fact below is a command output from 2026-12-30 ~05:20–05:45Z.
