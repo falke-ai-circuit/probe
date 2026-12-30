@@ -134,3 +134,140 @@ C. `docker logs operator-op01-probe-1-v12014 | grep -c "[ws] plaintext upgrade"`
 1. Embedded-config override: the live dial is wss://139.99.209.235:7701/ws (builder's wssURL), not the 443 URL in probe-client.json. Same listener (443 DNAT→7701). If the 443 URL must be the literal dial, the builder must emit it (builder.go:445 override) — not changed here.
 2. probe-server.service on the box is still v1.20.13 (port 7702) — not in scope, untouched.
 3. `/opt/data/profiles/operative/memories/USER.md` had a stale password ("pass=dietpi") — corrected in memory.
+
+## 6. OWNER AMENDMENT 2026-12-30 — route dietpi-arr THROUGH RADXA (executed)
+
+Route now: dietpi-arr (aarch64 box) --wss--> radxa server (probe-radxa-v12014, 100.71.4.28:7701) --uplink/relay--> OVH (wss://139.99.209.235:443/ws).
+
+### 6.1 What was blocking the radxa hop on 1.20.18 (measured)
+
+- Peer record `ca_pem` is stored (P33-15) but the 1.20.18 **peer-manager uplink dial** refuses a wss upstream without a CA file (`tlsConfigFor`: "wss:// dial refused: no CA certificate configured … PROBE_TLS_SKIP_VERIFY=true").
+- The **forward path** (`internal/server/forward_uplink.go:577` `websocket.DefaultDialer.Dial`) has no CA knob at all and verifies against the process trust store -> `forward: dial upstream wss://139.99.209.235:443/ws: tls: failed to verify certificate: x509: certificate signed by unknown authority`.
+- StartTLS in this build does not call `bootstrapPeers` (only `Start()` does: server.go:1102): after a TLS-server restart `/api/v1/peers` is empty until the peer doc is re-armed with a PUT (`applyConfig` -> `registerRuntime` -> `spawnLoop`). Observed: GET /api/v1/peers -> `{"peers":[]}` pre-PUT, connected post-PUT.
+
+### 6.2 Radxa container changes (same cmd/mounts/ports, env only)
+
+```
+docker stop probe-radxa-v12014; docker rename probe-radxa-v12014 probe-radxa-v12014-p40pre   (rollback copy, stopped)
+docker run -d --name probe-radxa-v12014 --restart unless-stopped -p 7701:7701 \
+  -v /home/radxa/probe-data:/data -v /home/radxa/probe-secrets:/var/lib/probe \
+  -e PROBE_TLS_SKIP_VERIFY=true -e SSL_CERT_FILE=/data/ca/ovh-ca.pem \
+  ghcr.io/falke-ai-circuit/probe@sha256:7edb1a24a39fbc96e775160bd0ce1ec52879157a1e18f5bfd9ba06043129c628 <same 40-word Cmd>
+```
+`/data/ca/ovh-ca.pem` = OVH CA (631 B, sha256 bd3d3108b839951aa35f17c8a7b966066d2b6fe21f76fc33b79b6b2e958db9fa). The two env vars cover, respectively, the peer-manager dial and the forward-path DefaultDialer.
+
+### 6.3 Uplink peer (radxa -> OVH)
+
+```
+POST /api/v1/peers  {"id":"radxa","upstream":"wss://139.99.209.235:443/ws","token":"<16, never printed>","enabled":true,"uplink":true,"ca_pem":"<OVH CA>"}
+-> 200 {"id":"radxa","upstream":"wss://139.99.209.235:443/ws","token_fp":"7b30e8dd","token_present":true,"enabled":true,"uplink":true,"link_state":"retrying"}
+GET /api/v1/peers  -> link_state "connected"
+```
+(earlier peer id "ovh" was replaced by id "radxa" so the OVH-side relay node reads `radxa`)
+
+radxa docker logs:
+```
+11:04:05 [tls] WARNING: wss:// dial without CA — verification SKIPPED (PROBE_TLS_SKIP_VERIFY=true)
+11:04:06 [relay] connected to upstream wss://139.99.209.235:443/ws (id=radxa, transport=443, candidate 1/1)
+11:04:06 [peers] radxa: uplink wired — forward target set to wss://139.99.209.235:443/ws (peer adoption), 0 carried client(s) re-forwarded
+11:04:06 [peers] radxa: host agent dialling upstream wss://139.99.209.235:443/ws as agent id radxa
+11:04:07 Connected.
+```
+OVH server log:
+```
+11:04:06 [server] relay connected: id=radxa, magic=0x72
+11:04:06 [revoke] deny-list synced to link radxa: 30 entr(y/ies) in 1 batch(es)
+11:04:07 [identity] minted id radxa for agent radxa ... ; [server] agent connected: radxa (linux/arm64, mode=outbound, protocol=2)
+```
+
+### 6.4 Forward policy + dietpi client rebuilt against radxa
+
+```
+POST /api/v1/agents/dietpi-arr/forward-policy {"action":"relay_all"}   (radxa) -> {"ok":true,"policy":"relay_all"}
+GET  /api/v1/agents/dietpi-arr/forward-policy                           -> {"policy":"relay_all"}
+```
+Build on the radxa builder (its wss URL resolves to the first DNS SAN `radxa-e54c`):
+```
+POST /api/v1/builds {"name":"dietpi-arr","os":"linux","arch":"arm64","token":"<radxa 16>","permissions":"full",
+  "server_url":"wss://radxa-e54c:7701/ws","backoff_min":"1s","backoff_max":"60s","wait":true}
+-> build-a68f24b4-da77-46cf-b0d5-27ec727d5f81, linux/arm64, v1.20.18, sha256 56b733d16a7902c59cd1a17e1776c63665f5f87b152ee92e1a94dccbeaee8917, 11698582 B, status complete
+```
+Embedded configB64 decoded from the binary: `server wss://radxa-e54c:7701/ws`, `name dietpi-arr`, `permissions full`, `mode silent`, `ca_pem` 631 B sha256 b10ec65285a5b1aac63f7a9f20a1bfee14c0bced8f35f5b76634ae9533b6c528 (radxa CA), token 16.
+
+Box side (sudo -S -p '' systemctl; the box did not resolve `radxa-e54c`: getent rc 2):
+```
+echo '100.71.4.28 radxa-e54c' >> /etc/hosts        (getent hosts radxa-e54c -> 100.71.4.28)
+sudo -S -p '' systemctl stop probe-client
+cp -p probe-client probe-client.ovh-12018          (11,698,574 B; the direct-OVH 1.20.18 build, kept)
+install -m 755 <new> probe-client                  (11,698,582 B, sha 56b733d1…)
+sudo -S -p '' systemctl start probe-client
+```
+journalctl -u probe-client (11:07:56):
+```
+PROBE Client v1.20.18
+Connecting to wss://radxa-e54c:7701/ws as 'dietpi-arr' (mode: silent)
+agent.go:613: Connecting to wss://radxa-e54c:7701/ws (mode: outbound)
+agent.go:681: Connected.
+```
+radxa docker logs: `11:08:09 [identity] minted id dietpi-arr … ; [server] agent connected: dietpi-arr (linux/arm64, mode=outbound, protocol=2)`
+
+### 6.5 Second hop — radxa relays dietpi-arr to OVH
+
+radxa docker logs:
+```
+11:08:09 [relay] connected to upstream wss://139.99.209.235:443/ws (id=fwd-srv-073dd2f8 …)
+```
+OVH server log:
+```
+11:08:09 [servers] peer up id=radxa link=fwd-srv-073dd2f8 listen=
+11:08:09 [relay-identity] adopted relay fwd-srv-073dd2f8 (token_fp=7b30e8dd scope=shared)
+11:08:09 [server] relay connected: id=fwd-srv-073dd2f8, magic=0xEB
+11:08:09 [server] relay fwd-srv-073dd2f8: channel 1 opened
+11:08:10 [identity] minted id relay/fwd-srv-073dd2f8/dietpi-arr for agent dietpi-arr
+11:08:10 [server] relayed agent registered: relay/fwd-srv-073dd2f8/dietpi-arr (relay=fwd-srv-073dd2f8, channel=1)
+```
+
+### 6.6 Verify from the OVH server (2026-12-30 ~11:11Z)
+
+/api/v1/relays:
+```
+radxa             connected=true  links=0  token_fp 7b30e8dd  connected_at 11:04:06Z
+fwd-srv-073dd2f8  connected=true  links=1  token_fp 7b30e8dd  connected_at 11:08:09Z
+```
+/api/v1/topology:
+```
+edges: server -> radxa (type relay)
+       radxa -> relay/fwd-srv-073dd2f8/dietpi-arr (type relayed)
+nodes: radxa  type=relay name=radxa version=1.20.18 active=true aliases=["fwd-srv-073dd2f8"]
+              identity_confidence=explicit host_id=5097872b5014
+              children=[{id: relay/fwd-srv-073dd2f8/dietpi-arr, type: agent, version 1.20.18,
+                         relayed true, via: radxa, active true, forwarded true}]
+```
+/api/v1/agents (relayed row):
+```
+{"agent_id":"relay/fwd-srv-073dd2f8/dietpi-arr","name":"dietpi-arr","version":"1.20.18","os":"linux","arch":"arm64",
+ "status":"active","connected_at":"2026-12-30T11:08:10Z","last_heartbeat":"2026-12-30T11:10:38Z","last_seen_age_seconds":1,
+ "stale":false,"dispatchable":true,"liveness_source":"relay","via":"fwd-srv-073dd2f8","sec_state":"plaintext","payload_seal":"v0"}
+```
+The direct row `dietpi-arr` is now `status: inactive`, `liveness_source: relay`, `via: fwd-srv-073dd2f8`, `dispatchable: true`,
+`last_heartbeat 10:56:57Z` (it stopped being direct when the client moved at 10:56).
+
+exec round-trip via OVH (routed over the relay; plain id is the dispatchable row):
+```
+POST /api/v1/agents/dietpi-arr/exec {"command":"hostname"}
+{"ok":true,"data":{"exit_code":0,"principal":"dietpi","stdout":"DietPi-NAS\n","stderr":"","timed_out":false,
+ "started_at_utc":"2026-12-30T11:11:42.421982326Z"}}
+```
+(`/api/v1/agents/relay/fwd-srv-073dd2f8/dietpi-arr/exec` -> `404 page not found`: the id carries slashes and does not match the path route; the registry row `dietpi-arr` is the id the API dispatches on.)
+
+OVH `grep -c "plaintext upgrade"` on docker logs → **0**.
+
+### 6.7 Rollback
+- radxa: `docker stop probe-radxa-v12014 && docker rm probe-radxa-v12014 && docker rename probe-radxa-v12014-p40pre probe-radxa-v12014 && docker start probe-radxa-v12014`
+- dietpi: `sudo systemctl stop probe-client && cp -p probe-client.ovh-12018 probe-client && sudo -S -p '' systemctl start probe-client` (dials OVH direct again), remove the /etc/hosts line.
+
+### 6.8 Open items (amendment)
+1. The radxa hop runs on two container env opts because 1.20.18 has no peer `ca_pem` support on the uplink dial (P33-15 is not in this image) and the forward path uses the process trust store (`SSL_CERT_FILE`): `PROBE_TLS_SKIP_VERIFY=true` + `SSL_CERT_FILE=/data/ca/ovh-ca.pem`. A build with P33-15 (peer CA) + a CA knob on `UplinkForwarder.connect` would remove both.
+2. On this build StartTLS does not run `bootstrapPeers` → after any radxa container restart the peer doc must be re-armed by `PUT /api/v1/peers/radxa` (done once at 11:04:05Z).
+3. OVH's relayed child id is prefixed `relay/fwd-srv-073dd2f8/dietpi-arr` (not bare `dietpi-arr`) and the old direct `dietpi-arr` node is left `active:false`; topology merges the two relay sessions (`radxa`, `fwd-srv-073dd2f8`) into the one `radxa` node (aliases), per P30-01.
+4. The radxa server uplink (peer relay) logs its dial as verification SKIPPED (env opt-out); the forward path verified against the OVH CA via SSL_CERT_FILE.
