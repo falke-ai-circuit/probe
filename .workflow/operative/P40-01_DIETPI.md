@@ -2,7 +2,7 @@ unit: P40-01
 owner: operative
 artefact: /opt/data/tmp/probe123/P40/P40-01_DIETPI.md
 sha: 141adca81b18b7de1000fcc8e3ee95fbddfe6413
-suite: child_close_verify --unit P40-01 → PENDING
+suite: child_close_verify --unit P40-01 --repo /opt/data/workspace-operative/probe → CLOSABLE (artefact 10046 B; default repo=hermes_router → NOT CLOSABLE, repo mismatch)
 reviewed_by: (review leg follows)
 verdict: NEEDS-REVIEW
 verdict_sha_of_head: 141adca81b18b7de1000fcc8e3ee95fbddfe6413
