@@ -158,6 +158,10 @@ type RelayMetadata struct {
 	// relay session. Absent on relays too old to send it — absence is "no
 	// claim", which the receiver answers with its guarded host-id path.
 	ServerID string `json:"server_id,omitempty"`
+	// P39-01: this relay IS a probe server — it serves its own downstream port.
+	// Set from cfg.ListenAddr != "" at registration. Absent on older relays:
+	// absence is "no claim" and the upstream keeps today's `relay` node type.
+	ServerRole bool `json:"server_role,omitempty"`
 }
 
 // Frame parses a relay framing header from a byte slice.

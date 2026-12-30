@@ -477,6 +477,9 @@ func (r *Relay) adoptUpstream(idx int, conn *websocket.Conn) error {
 			// if the config had none, then written back to cfg), so the name
 			// on the wire and the name on the session are one value.
 			ServerID: relayID,
+			// P39-01: a listener means this relay is a probe server; a pure
+			// forwarder link has no listener and makes no claim.
+			ServerRole: strings.TrimSpace(r.cfg.ListenAddr) != "",
 			// P30-01 B: what this relay has directly connected, at
 			// registration. The server treats this as a claim by the peer
 			// about its own clients — including clients it keeps local,

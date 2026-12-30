@@ -36,7 +36,10 @@ type relayMetadata struct {
 	// read loop, and is kept on the session under its own lock
 	// (relaySession.advertised).
 	ServerID string `json:"server_id,omitempty"`
-	HostID   string `json:"host_id,omitempty"`
+	// P39-01: the peer relay claims it IS a probe server (it serves its own
+	// listener). Absence is "no claim" — the node stays type `relay`.
+	ServerRole bool   `json:"server_role,omitempty"`
+	HostID     string `json:"host_id,omitempty"`
 	// P30-10: the listener this registration BELONGS TO — not one it serves.
 	// A forwarder link owns no downstream port, so it cannot use ListenAddr
 	// above to say where it runs without claiming a listener of its own;

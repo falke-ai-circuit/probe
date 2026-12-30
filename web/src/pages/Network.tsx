@@ -61,14 +61,14 @@ export function transformTopology(raw: TopoRaw | null): TopologyData | null {
       if (c.type === 'agent') agents.push({ ...c, relayed: true, via: c.via || n.id })
     }
   }
-  const serverNode = raw.nodes.find(n => n.type === 'server')
+  const serverNode = raw.nodes.find(n => n.id === 'server')
   return {
     // /topology carries the server as a node, not a separate key.
     server: serverNode
       ? { id: serverNode.id, name: serverNode.name || serverNode.id, version: (serverNode as { version?: string }).version, connected: true, active: true }
       : { id: 'server', name: 'server', connected: true, active: true },
     agents: agents.map(transform),
-    relays: (raw.nodes || []).filter(n => n.type === 'relay').map(transform),
+    relays: (raw.nodes || []).filter(n => (n.type === 'relay' || n.type === 'server') && n.id !== 'server').map(transform),
     // P30-20: this server's own uplinks, straight off the payload's edges. The
     // Network tab is where an operator checks "where does this box go"; before
     // this the edge was in the payload and thrown away here, so the graph drew

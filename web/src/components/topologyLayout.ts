@@ -155,16 +155,17 @@ export function computeLayout(data: TopologyData): Layout {
   const seen = new Map<string, TopologyNode>()
   for (const n of [...(data.relays || []), ...(data.agents || [])]) {
     if (!n || !n.id || n.id === serverId) continue
-    const candidate: TopologyNode = { ...n, type: n.type === 'relay' ? 'relay' : 'agent' }
+    const candidate: TopologyNode = { ...n, type: n.type === 'relay' ? 'relay' : n.type === 'server' ? 'server' : 'agent' }
     const existing = seen.get(n.id)
     if (!existing) {
       seen.set(n.id, candidate)
       continue
     }
+    const isPeerKind = (t: string) => t === 'relay' || t === 'server'
     const better =
       existing.connected !== candidate.connected
         ? candidate.connected
-        : existing.type !== 'relay' && candidate.type === 'relay'
+        : !isPeerKind(existing.type) && isPeerKind(candidate.type)
     if (better) seen.set(n.id, candidate)
   }
   const others: TopologyNode[] = [...seen.values()].sort((a, b) => a.id.localeCompare(b.id))
@@ -360,7 +361,9 @@ export function computeLayout(data: TopologyData): Layout {
 // a whole hop.
 export function dataFromRaw(raw: { nodes?: any[]; edges?: any[] } | null | undefined): TopologyData {
   const nodes = (raw?.nodes || []).filter((n: any) => n && n.id)
-  const serverNode = nodes.find((n: any) => n.type === 'server')
+  // P39-01: the root is the node with id "server"; a peer server-typed node
+  // must not steal the centre by arriving earlier in the array.
+  const serverNode = nodes.find((n: any) => String(n.id) === 'server')
 
   // The API emits parent→child edges. First edge wins: a duplicated id in the
   // live payload has two edges to the server and picking the last one would
@@ -399,7 +402,7 @@ export function dataFromRaw(raw: { nodes?: any[]; edges?: any[] } | null | undef
   const agents: TopologyNode[] = []
   const relayedIds = new Set<string>()
   const topLevelRelayIds = new Set(
-    nodes.filter((n: any) => n.type === 'relay').map((n: any) => String(n.id)),
+    nodes.filter((n: any) => n.type === 'relay' || (n.type === 'server' && String(n.id) !== 'server')).map((n: any) => String(n.id)),
   )
   const walk = (n: any, via?: string) => {
     if (n.type === 'agent') {
@@ -419,7 +422,7 @@ export function dataFromRaw(raw: { nodes?: any[]; edges?: any[] } | null | undef
   for (const n of nodes) walk(n)
 
   const relays: TopologyNode[] = nodes
-    .filter((n: any) => n.type === 'relay' && !relayedIds.has(n.id))
+    .filter((n: any) => (n.type === 'relay' || n.type === 'server') && String(n.id) !== 'server' && !relayedIds.has(n.id))
     .map(transform)
 
   // P36-08: a client announced over another server's connection is one whose

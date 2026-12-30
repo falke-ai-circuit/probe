@@ -375,3 +375,48 @@ describe('C (legibility) — labels are anchored outside the ring and never coll
     }
   })
 })
+
+describe('P39-01 — a peer server-typed node survives transform + layout', () => {
+  const raw = {
+    nodes: [
+      // peer server arrives BEFORE the local root to prove the root is chosen
+      // by id === "server", never by array order.
+      {
+        id: 'radxa',
+        type: 'server',
+        name: 'radxa',
+        version: '1.20.18',
+        active: true,
+        children: [
+          { id: 'relay/fwd-srv-radxa/dietpi-arr', type: 'agent', name: 'dietpi-arr', active: true, relayed: true },
+        ],
+      },
+      { id: 'server', type: 'server', name: 'ovh', version: '1.20.18', active: true },
+    ],
+    edges: [
+      { from: 'server', to: 'radxa', type: 'relay' },
+      { from: 'radxa', to: 'relay/fwd-srv-radxa/dietpi-arr', type: 'relayed' },
+    ],
+  }
+
+  it('keeps the non-root server node and its child; root is id server', () => {
+    const data = dataFromRaw(raw as any)
+    expect(data.server.id).toBe('server')
+    const peer = data.relays.find(n => n.id === 'radxa')
+    expect(peer).toBeDefined()
+    expect(peer!.type).toBe('server')
+    const client = data.agents.find(a => a.id === 'relay/fwd-srv-radxa/dietpi-arr')
+    expect(client).toBeDefined()
+    expect(client!.parent).toBe('radxa')
+
+    const layout = computeLayout(data)
+    const root = layout.nodes.find(n => n.id === 'server')!
+    const radxa = layout.nodes.find(n => n.id === 'radxa')!
+    const dietpi = layout.nodes.find(n => n.id === 'relay/fwd-srv-radxa/dietpi-arr')!
+    expect(root.depth).toBe(0)
+    expect(root.type).toBe('server')
+    expect(radxa.type).toBe('server')
+    expect(radxa.depth).toBe(1)
+    expect(dietpi.depth).toBe(2)
+  })
+})

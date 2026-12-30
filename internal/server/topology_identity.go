@@ -311,7 +311,10 @@ func (c identityClaim) Listens() bool {
 func mergeProof(claim identityClaim, existing []TopologyNode) (canonical, confidence string, proven bool) {
 	if claim.ServerID != "" {
 		for _, n := range existing {
-			if n.Type != "relay" {
+			// P39-01: a relay that claims server_role is published as
+			// type "server" but is still a peer registration a later
+			// forwarder link must fold into.
+			if n.Type != "relay" && n.Type != "server" {
 				continue
 			}
 			if n.ID == claim.ServerID || containsString(n.Aliases, claim.ServerID) {
@@ -345,7 +348,7 @@ func mergeProof(claim identityClaim, existing []TopologyNode) (canonical, confid
 	rejected := ""
 	var candidates []TopologyNode
 	for _, n := range existing {
-		if n.Type != "relay" || n.HostID != claim.HostID {
+		if (n.Type != "relay" && n.Type != "server") || n.HostID != claim.HostID {
 			continue
 		}
 		// Equal HostID is necessary, not sufficient: see hostIDMayProve.
@@ -666,6 +669,12 @@ func (s *Server) relayNodeFor(rs *relaySession, existing []TopologyNode) (Topolo
 		// mergeProof compares it against OTHER nodes, so a node that never
 		// carries its own claim can never be found by the next registration.
 		node.HostID = rs.metadata.HostID
+		// P39-01: a relay that serves its own listener registers as a probe
+		// server; upstream publishes its node as type "server". Absence on
+		// older relays keeps the existing `relay` type.
+		if rs.metadata.ServerRole {
+			node.Type = "server"
+		}
 	}
 
 	// Children from live relay channels: these ARE forwarded here by
