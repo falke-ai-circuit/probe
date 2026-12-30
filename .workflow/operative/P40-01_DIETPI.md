@@ -1,11 +1,11 @@
 unit: P40-01
 owner: operative
 artefact: /opt/data/tmp/probe123/P40/P40-01_DIETPI.md
-sha: PENDING
+sha: 141adca81b18b7de1000fcc8e3ee95fbddfe6413
 suite: child_close_verify --unit P40-01 → PENDING
 reviewed_by: (review leg follows)
 verdict: NEEDS-REVIEW
-verdict_sha_of_head: PENDING
+verdict_sha_of_head: 141adca81b18b7de1000fcc8e3ee95fbddfe6413
 open: build's embedded config (configB64) wins over probe-client.json → agent dials wss://139.99.209.235:7701/ws (same TLS listener as 443 via DNAT), not the 443 URL written to the file
 
 # P40-01 — dietpi-arr moved onto the wss 1.20.18 build
