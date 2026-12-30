@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo } from 'react'
 import { api } from '../api/client'
 import type { AgentRecord, SensorInfo, SensorAssignment } from '../api/types'
 import { StatusBadge } from '../components/StatusBadge'
+import { StyledSelect as Select } from '../components/StyledSelect'
 
 // Built-in catalog, shipped client-side for the enable/disable flow (labels,
 // categories, arg prompts). The server does not read this list: it checks the
@@ -163,7 +164,7 @@ export default function Sensors() {
           </div>
         </div>
         <div className="page-actions">
-          <select
+          <Select
             value={selectedAgent}
             onChange={(e) => setSelectedAgent(e.target.value)}
             style={{ minWidth: 200 }}
@@ -172,7 +173,7 @@ export default function Sensors() {
             {agents.map((a) => (
               <option key={a.agent_id} value={a.agent_id}>{a.name} · {a.status}</option>
             ))}
-          </select>
+          </Select>
         </div>
       </div>
 
@@ -320,7 +321,7 @@ export default function Sensors() {
         <div
           style={{
             position: 'fixed', inset: 0,
-            background: 'rgba(0,0,0,0.7)',
+            background: 'var(--shadow-a70)',
             display: 'flex', alignItems: 'center', justifyContent: 'center',
             zIndex: 1000,
           }}

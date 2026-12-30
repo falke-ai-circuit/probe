@@ -9,6 +9,7 @@ import {
   looksDeletable,
   purgeInactive,
 } from './agentDelete'
+import { StyledSelect as Select } from '../components/StyledSelect'
 
 const ALL_CAPS = ['exec', 'filesystem', 'process', 'tunnel', 'mitm', 'debug', 'capture', 'input', 'clipboard']
 
@@ -111,7 +112,7 @@ export default function Agents() {
               style={{ paddingLeft: 32 }}
             />
           </div>
-          <select
+          <Select
             value={statusFilter}
             onChange={e => setStatusFilter(e.target.value)}
             style={{ width: 'auto', minWidth: 120 }}
@@ -120,7 +121,7 @@ export default function Agents() {
             <option value="active">Active</option>
             <option value="stale">Stale</option>
             <option value="disconnected">Disconnected</option>
-          </select>
+          </Select>
           <span className="dim" style={{ fontSize: 12 }}>{filteredAgents.length} / {agents.length}</span>
           {staleAgents.length > 0 && (
             <button className="btn btn-sm btn-danger" onClick={requestPurge} data-testid="purge-inactive">
@@ -163,7 +164,7 @@ export default function Agents() {
       )}
 
       {selectedAgent && (
-        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }} onClick={() => setSelectedAgent(null)}>
+        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'var(--shadow-a70)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }} onClick={() => setSelectedAgent(null)}>
           <div className="card" style={{ width: 500, maxWidth: '90vw' }} onClick={e => e.stopPropagation()}>
             <div className="card-title">Capabilities — {selectedAgent.name}</div>
             <p className="dim" style={{ fontSize: 12, marginBottom: 14 }}>Toggle capabilities on/off. Click "Redeploy" to rebuild the agent with the new config and push it through the existing connection.</p>
@@ -184,7 +185,7 @@ export default function Agents() {
       )}
 
       {confirmDelete && (
-        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 110 }} onClick={() => !deleteBusy && setConfirmDelete(null)}>
+        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'var(--shadow-a70)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 110 }} onClick={() => !deleteBusy && setConfirmDelete(null)}>
           <div className="card" style={{ width: 460, maxWidth: '90vw' }} onClick={e => e.stopPropagation()}>
             <div className="card-title">Delete agent?</div>
             <p style={{ fontSize: 13, marginBottom: 6 }}>
@@ -208,7 +209,7 @@ export default function Agents() {
       )}
 
       {confirmPurge && (
-        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 110 }} onClick={() => !deleteBusy && setConfirmPurge(null)}>
+        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'var(--shadow-a70)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 110 }} onClick={() => !deleteBusy && setConfirmPurge(null)}>
           <div className="card" style={{ width: 520, maxWidth: '90vw' }} onClick={e => e.stopPropagation()}>
             <div className="card-title">Remove {confirmPurge.length} inactive agents?</div>
             <p style={{ fontSize: 13, marginBottom: 8 }}>

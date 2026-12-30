@@ -45,20 +45,20 @@ export function SurveyTab({ agentId }: Props) {
   })
 
   return (
-    <div style={{ padding: 16, color: '#00ff41', fontFamily: 'monospace' }}>
+    <div style={{ padding: 16, color: 'var(--green)', fontFamily: 'var(--font-mono)' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-        <h3 style={{ margin: 0, textShadow: '0 0 6px #00ff41' }}>Survey Events</h3>
+        <h3 style={{ margin: 0, textShadow: '0 0 6px var(--green)' }}>Survey Events</h3>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
           <input
             placeholder="Filter by signal/flow/payload…"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             style={{
-              background: '#0a0a0a',
-              border: '1px solid #00ff4166',
-              color: '#00ff41',
+              background: 'var(--bg)',
+              border: '1px solid var(--accent-a40)',
+              color: 'var(--green)',
               padding: '4px 8px',
-              fontFamily: 'monospace',
+              fontFamily: 'var(--font-mono)',
               fontSize: 12,
               width: 280,
             }}
@@ -71,7 +71,7 @@ export function SurveyTab({ agentId }: Props) {
         </div>
       </div>
 
-      {error && <div style={{ color: '#ff6b6b', marginBottom: 12 }}>Error: {error}</div>}
+      {error && <div style={{ color: 'var(--red)', marginBottom: 12 }}>Error: {error}</div>}
 
       {filtered.length === 0 ? (
         <div style={{ opacity: 0.6, padding: 24, textAlign: 'center' }}>
@@ -103,9 +103,9 @@ export function SurveyTab({ agentId }: Props) {
                     fontSize: 11,
                     maxHeight: 120,
                     overflow: 'auto',
-                    background: '#000a0a',
+                    background: 'var(--bg-deep)',
                     padding: 4,
-                    border: '1px solid #00ff4122',
+                    border: '1px solid var(--accent-a20)',
                   }}>
                     {JSON.stringify(e.payload, null, 2)}
                   </pre>
@@ -121,13 +121,13 @@ export function SurveyTab({ agentId }: Props) {
 
 const btn = {
   background: 'transparent',
-  border: '1px solid #00ff41',
-  color: '#00ff41',
+  border: '1px solid var(--green)',
+  color: 'var(--green)',
   padding: '4px 10px',
   cursor: 'pointer',
-  fontFamily: 'monospace',
+  fontFamily: 'var(--font-mono)',
   fontSize: 12,
 } as const
 
-const th = { textAlign: 'left' as const, borderBottom: '1px solid #00ff4144', padding: 6, color: '#00ff41aa' }
-const td = { borderBottom: '1px solid #00ff4122', padding: 6, verticalAlign: 'top' as const }
+const th = { textAlign: 'left' as const, borderBottom: '1px solid var(--accent-a25)', padding: 6, color: 'var(--accent-a60)' }
+const td = { borderBottom: '1px solid var(--accent-a20)', padding: 6, verticalAlign: 'top' as const }

@@ -45,7 +45,7 @@ export function TerminalTab({ agentId }: { agentId: string }) {
       </div>
       <div className="terminal-output" ref={outputRef} onClick={() => inputRef.current?.focus()}>
         {history.length === 0 ? <span className="dim"><TerminalIcon size={12} style={{ display: 'inline', verticalAlign: 'middle' }} /> PROBE Terminal ready. Type a command and press Enter.</span> :
-          history.map((h, i) => (<div key={i}><span style={{ color: '#666' }}>$ </span><span style={{ color: '#fff' }}>{h.cmd}</span>{'\n'}{h.output}{'\n'}</div>))}
+          history.map((h, i) => (<div key={i}><span style={{ color: 'var(--text-dim)' }}>$ </span><span style={{ color: 'var(--white)' }}>{h.cmd}</span>{'\n'}{h.output}{'\n'}</div>))}
         {running && <span className="dim">Executing…</span>}
       </div>
       <div className="terminal-input-row" style={{ flexShrink: 0 }}>

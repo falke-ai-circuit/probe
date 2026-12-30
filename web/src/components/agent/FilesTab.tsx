@@ -150,7 +150,7 @@ export function FilesTab({ agentId, agentOS }: { agentId: string; agentOS?: stri
       <div
         className={`file-pane ${isActive ? 'active' : ''}`}
         onClick={() => setActivePane(side)}
-        style={isActive ? { borderColor: 'var(--green)', boxShadow: '0 0 8px rgba(0,255,65,0.1)' } : {}}
+        style={isActive ? { borderColor: 'var(--green)', boxShadow: '0 0 8px var(--accent-a10)' } : {}}
       >
         <div className="file-pane-header">
           <Folder size={14} /> {path}

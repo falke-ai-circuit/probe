@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react'
 import { api } from '../api/client'
 import type { FileTransfer } from '../api/types'
 import { Upload, Download, Pause, Play, CheckCircle, XCircle, Loader, RefreshCw, FileText, Ban } from 'lucide-react'
+import { StyledSelect as Select } from '../components/StyledSelect'
 
 export default function Transfers() {
   const [transfers, setTransfers] = useState<FileTransfer[]>([])
@@ -82,7 +83,7 @@ export default function Transfers() {
       <div className="card">
         <div className="flex gap-8 mb-16" style={{ alignItems: 'center' }}>
           <div className="card-title" style={{ margin: 0 }}>All Transfers</div>
-          <select value={filter} onChange={e => setFilter(e.target.value)} style={{ width: 'auto', marginBottom: 0 }}>
+          <Select value={filter} onChange={e => setFilter(e.target.value)} style={{ width: 'auto', marginBottom: 0 }}>
             <option value="all">All</option>
             <option value="transferring">In Progress</option>
             <option value="completed">Completed</option>
@@ -90,7 +91,7 @@ export default function Transfers() {
             <option value="paused">Paused</option>
             <option value="pending">Pending</option>
             <option value="cancelled">Cancelled</option>
-          </select>
+          </Select>
           <button className="btn btn-sm" onClick={loadTransfers}><RefreshCw size={14} /> Refresh</button>
         </div>
 

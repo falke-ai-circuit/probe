@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react'
 import { api } from '../api/client'
 import type { AgentRecord, CredentialMatch } from '../api/types'
 import { Key, Search, Trash, Loader, KeyRound, Link, Hash, Ticket } from 'lucide-react'
+import { StyledSelect as Select } from '../components/StyledSelect'
 
 // Regex patterns for credential detection
 const CRED_PATTERNS: { type: string; regex: RegExp; icon: typeof Key }[] = [
@@ -138,12 +139,12 @@ export default function Credentials() {
         <div className="flex gap-8 mb-16" style={{ alignItems: 'flex-end' }}>
           <div className="form-group" style={{ flex: 1, marginBottom: 0 }}>
             <label>Select Agent</label>
-            <select value={selectedAgent} onChange={e => setSelectedAgent(e.target.value)}>
+            <Select value={selectedAgent} onChange={e => setSelectedAgent(e.target.value)}>
               <option value="">— Select an active agent —</option>
               {agents.map(a => (
                 <option key={a.agent_id} value={a.agent_id}>{a.name || a.agent_id.slice(0, 16)} ({a.os})</option>
               ))}
-            </select>
+            </Select>
           </div>
           <button className="btn btn-primary" onClick={scanAgent} disabled={!selectedAgent || scanning}>
             {scanning ? <><Loader size={14} className="spin" /> Scanning…</> : <><Search size={14} /> Scan Agent</>}
@@ -174,10 +175,10 @@ export default function Credentials() {
             Found Credentials ({credentials.length})
           </div>
           {credTypes.length > 0 && (
-            <select value={filter} onChange={e => setFilter(e.target.value)} style={{ width: 'auto' }}>
+            <Select value={filter} onChange={e => setFilter(e.target.value)} style={{ width: 'auto' }}>
               <option value="all">All Types</option>
               {credTypes.map(t => <option key={t} value={t}>{t}</option>)}
-            </select>
+            </Select>
           )}
           {credentials.length > 0 && (
             <button className="btn btn-danger btn-sm" onClick={() => setCredentials([])}>

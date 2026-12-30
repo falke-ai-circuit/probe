@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom'
 import { api, DownloadError } from '../api/client'
 import type { BuildConfig, Profile } from '../api/types'
 import { StatusBadge } from '../components/StatusBadge'
+import { StyledSelect as Select } from '../components/StyledSelect'
 
 const ALL_CAPS = ['exec', 'filesystem', 'process', 'tunnel', 'mitm', 'debug', 'capture', 'input', 'clipboard']
 
@@ -270,12 +271,12 @@ export default function Builder() {
           <div className="flex gap-8" style={{ flexWrap: 'wrap', alignItems: 'flex-end' }}>
             <div className="form-group" style={{ minWidth: 240, marginBottom: 0 }}>
               <label htmlFor="preset-select">Preset</label>
-              <select id="preset-select" value={presetId} onChange={e => setPresetId(e.target.value)}>
+              <Select id="preset-select" value={presetId} onChange={e => setPresetId(e.target.value)}>
                 <option value="">{presets.length ? 'Select a preset…' : 'No presets saved yet'}</option>
                 {presets.map(p => (
                   <option key={p.id} value={p.id}>{p.name} — {p.os}/{p.arch} · {p.permissions}</option>
                 ))}
-              </select>
+              </Select>
             </div>
             <button className="btn btn-sm" id="preset-apply" onClick={() => applyPreset(presetId)} disabled={!presetId}>Apply to wizard</button>
             <button className="btn btn-danger btn-sm" id="preset-delete" onClick={() => removePreset(presetId)} disabled={!presetId}>Delete preset</button>
@@ -303,15 +304,15 @@ export default function Builder() {
             <div className="form-row">
               <div className="form-group">
                 <label>Operating System</label>
-                <select value={os} onChange={e => setOS(e.target.value)}>
+                <Select value={os} onChange={e => setOS(e.target.value)}>
                   {OS_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}
-                </select>
+                </Select>
               </div>
               <div className="form-group">
                 <label>Architecture</label>
-                <select value={arch} onChange={e => setArch(e.target.value)}>
+                <Select value={arch} onChange={e => setArch(e.target.value)}>
                   {ARCH_OPTIONS.map(a => <option key={a} value={a}>{a}</option>)}
-                </select>
+                </Select>
               </div>
             </div>
             <div className="form-group">
@@ -363,9 +364,9 @@ export default function Builder() {
           <div>
             <div className="form-group">
               <label>Permission Level</label>
-              <select value={permissions} onChange={e => setPermissions(e.target.value)}>
+              <Select value={permissions} onChange={e => setPermissions(e.target.value)}>
                 {PERMISSIONS.map(p => <option key={p} value={p}>{p}</option>)}
-              </select>
+              </Select>
             </div>
             {permissions === 'sandboxed' && (
               <div className="form-group">

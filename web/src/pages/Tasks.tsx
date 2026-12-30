@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { api } from '../api/client'
 import type { Task } from '../api/types'
 import { StatusBadge } from '../components/StatusBadge'
+import { StyledSelect as Select } from '../components/StyledSelect'
 
 const CMD_TYPES = ['exec', 'fs-list', 'fs-read', 'fs-write', 'fs-stat', 'proc-list', 'proc-kill', 'proc-start', 'capture']
 const SCHEDULE_TYPES = [
@@ -93,15 +94,15 @@ export default function Tasks() {
           <div className="form-row">
             <div className="form-group">
               <label>Command Type</label>
-              <select value={form.command_type} onChange={e => setForm({ ...form, command_type: e.target.value })}>
+              <Select value={form.command_type} onChange={e => setForm({ ...form, command_type: e.target.value })}>
                 {CMD_TYPES.map(c => <option key={c} value={c}>{c}</option>)}
-              </select>
+              </Select>
             </div>
             <div className="form-group">
               <label>Schedule</label>
-              <select value={form.schedule_type} onChange={e => setForm({ ...form, schedule_type: e.target.value })}>
+              <Select value={form.schedule_type} onChange={e => setForm({ ...form, schedule_type: e.target.value })}>
                 {SCHEDULE_TYPES.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
-              </select>
+              </Select>
             </div>
           </div>
           {form.schedule_type === 'delayed' && (

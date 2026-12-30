@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { api, ApiError } from '../../api/client'
 import { Camera, Video, Square, Monitor, MousePointer, Keyboard } from 'lucide-react'
+import { StyledSelect as Select } from '../StyledSelect'
 
 export function ScreenTab({ agentId }: { agentId: string }) {
   const [screenshot, setScreenshot] = useState('')
@@ -200,23 +201,23 @@ export function ScreenTab({ agentId }: { agentId: string }) {
           <>
             <label className="dim" style={{ fontSize: 11, display: 'flex', alignItems: 'center', gap: 4 }}>
               FPS
-              <select value={fps} onChange={e => { setFps(Number(e.target.value)); if (streaming) { stopStream(); setTimeout(startStream, 100) } }} style={{ padding: '2px 6px', fontSize: 11 }}>
+              <Select value={fps} onChange={e => { setFps(Number(e.target.value)); if (streaming) { stopStream(); setTimeout(startStream, 100) } }} style={{ padding: '2px 6px', fontSize: 11 }}>
                 <option value={1}>1</option>
                 <option value={2}>2</option>
                 <option value={5}>5</option>
                 <option value={10}>10</option>
                 <option value={15}>15</option>
                 <option value={20}>20</option>
-              </select>
+              </Select>
             </label>
             <label className="dim" style={{ fontSize: 11, display: 'flex', alignItems: 'center', gap: 4 }}>
               Q
-              <select value={quality} onChange={e => { setQuality(Number(e.target.value)); if (streaming) { stopStream(); setTimeout(startStream, 100) } }} style={{ padding: '2px 6px', fontSize: 11 }}>
+              <Select value={quality} onChange={e => { setQuality(Number(e.target.value)); if (streaming) { stopStream(); setTimeout(startStream, 100) } }} style={{ padding: '2px 6px', fontSize: 11 }}>
                 <option value={30}>30</option>
                 <option value={50}>50</option>
                 <option value={60}>60</option>
                 <option value={80}>80</option>
-              </select>
+              </Select>
             </label>
           </>
         )}

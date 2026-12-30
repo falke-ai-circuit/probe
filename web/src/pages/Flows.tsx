@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useMemo } from 'react'
 import { api } from '../api/client'
 import type { FlowRecord, FlowTrigger, FlowStep, FlowRun, AgentRecord } from '../api/types'
 import { StatusBadge } from '../components/StatusBadge'
+import { StyledSelect as Select } from '../components/StyledSelect'
 
 const STEP_TYPES = ['command', 'wait', 'branch', 'compute_diff', 'classify', 'emit', 'loop']
 const STEP_COLORS: Record<string, string> = {
@@ -242,11 +243,11 @@ export default function Flows() {
             <>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
                 <input className="toolbar-input" style={{ flex: 1, minWidth: 0, fontWeight: 600 }} value={selectedFlow.name || ''} onChange={e => setSelectedFlow({ ...selectedFlow, name: e.target.value })} placeholder="flow name" />
-                <select style={{ width: 120 }} value={selectedFlow.trigger?.type || 'once'} onChange={e => setSelectedFlow({ ...selectedFlow, trigger: { ...selectedFlow.trigger, type: e.target.value } as FlowTrigger })}>
+                <Select style={{ width: 120 }} value={selectedFlow.trigger?.type || 'once'} onChange={e => setSelectedFlow({ ...selectedFlow, trigger: { ...selectedFlow.trigger, type: e.target.value } as FlowTrigger })}>
                   <option value="once">once</option>
                   <option value="delayed">delayed</option>
                   <option value="recurring">recurring</option>
-                </select>
+                </Select>
                 {selectedFlow.trigger?.type === 'recurring' && (
                   <input type="number" className="toolbar-input" style={{ width: 90 }} placeholder="interval s" value={selectedFlow.trigger?.interval_seconds || 300} onChange={e => setSelectedFlow({ ...selectedFlow, trigger: { ...selectedFlow.trigger, interval_seconds: Number(e.target.value) } as FlowTrigger })} />
                 )}
@@ -294,7 +295,7 @@ export default function Flows() {
                   const color = STEP_COLORS[step.type] || 'var(--cyan)'
                   const st = statusFor(step.id)
                   const borderColor = st === 'running' ? 'var(--cyan)' : st === 'ok' ? 'var(--green)' : st === 'error' ? 'var(--red)' : color
-                  const glow = st === 'running' ? '0 0 14px rgba(0,229,255,0.5)' : 'none'
+                  const glow = st === 'running' ? '0 0 14px var(--cyan)' : 'none'
                   return (
                     <div
                       key={step.id}
@@ -302,7 +303,7 @@ export default function Flows() {
                       style={{
                         position: 'absolute', left: p.x, top: p.y, width: NODE_W, minHeight: NODE_H,
                         background: 'var(--bg-input)', border: `2px solid ${borderColor}`, borderRadius: 8, padding: 10,
-                        boxShadow: glow || '0 0 12px rgba(0,0,0,0.3)', cursor: 'grab', userSelect: 'none',
+                        boxShadow: glow || '0 0 12px var(--shadow-a30)', cursor: 'grab', userSelect: 'none',
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
@@ -311,9 +312,9 @@ export default function Flows() {
                         <span style={{ marginLeft: 'auto', fontSize: 10, color: 'var(--text-muted)' }}>{step.id}</span>
                         <button className="btn btn-sm btn-danger" style={{ padding: '0 6px' }} onClick={() => removeStep(idx)}>×</button>
                       </div>
-                      <select style={{ width: '100%', marginBottom: 6 }} value={step.type} onChange={e => updateStep(idx, { type: e.target.value as FlowStep['type'] })}>
+                      <Select style={{ width: '100%', marginBottom: 6 }} value={step.type} onChange={e => updateStep(idx, { type: e.target.value as FlowStep['type'] })}>
                         {STEP_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
-                      </select>
+                      </Select>
                       {step.type === 'command' && (
                         <input className="toolbar-input" style={{ width: '100%' }} placeholder="command_type (e.g. sensor_read)" value={step.command_type || ''} onChange={e => updateStep(idx, { command_type: e.target.value })} />
                       )}

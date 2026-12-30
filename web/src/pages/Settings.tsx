@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { api } from '../api/client'
 import type { Operator, EnrollmentToken, RevokedAgent, AuditEntry, SecurityStatus, SettingsStatus } from '../api/types'
 import { Shield, ShieldAlert, ShieldCheck, Ban, Activity, Lock } from 'lucide-react'
+import { StyledSelect as Select } from '../components/StyledSelect'
 
 const ROLES = ['admin', 'operator', 'viewer']
 
@@ -135,9 +136,9 @@ export default function Settings() {
           </div>
           <div className="form-group">
             <label>Role</label>
-            <select value={newOpRole} onChange={e => setNewOpRole(e.target.value)}>
+            <Select value={newOpRole} onChange={e => setNewOpRole(e.target.value)}>
               {ROLES.map(r => <option key={r} value={r}>{r}</option>)}
-            </select>
+            </Select>
           </div>
           <div className="form-group">
             <label>Token (optional)</label>
@@ -326,7 +327,7 @@ export default function Settings() {
                 </span>
               </div>
               {settings.tls.state === 'tls_without_client_ca' && (
-                <div className="mono" style={{ fontSize: 11, marginTop: 4, color: 'var(--red, #d9534f)' }}>
+                <div className="mono" style={{ fontSize: 11, marginTop: 4, color: 'var(--red)' }}>
                   downgrade-visible: wss dials will be refused until a client CA is configured
                 </div>
               )}

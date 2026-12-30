@@ -30,8 +30,8 @@ function NodeShape({ node, onClick, onDragStart }: {
   onDragStart: (e: React.MouseEvent) => void
 }) {
   const active = node.active !== false && node.connected
-  const color = active ? '#00ff41' : '#4a5a4a'
-  const glow = active ? '0 0 8px rgba(0,255,65,0.6)' : 'none'
+  const color = active ? 'var(--green)' : 'var(--text-dim)'
+  const glow = active ? '0 0 8px var(--accent-a60)' : 'none'
   const opacity = active ? 1 : 0.4
   const strokeDash = active ? 'none' : '4,3'
   const label = clientDisplayName(node)
@@ -63,11 +63,11 @@ function NodeShape({ node, onClick, onDragStart }: {
     return (
       <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart}>
         <polygon points={pts}
-          fill="rgba(0,255,65,0.08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
+          fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
           style={{ filter: `drop-shadow(${glow})` }} />
-        <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} fontFamily="monospace">{label}</text>
-        {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
-        {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
+        <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} style={{ fontFamily: 'var(--font-mono)' }}>{label}</text>
+        {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="var(--text-dim)" fontSize={9} style={{ fontFamily: 'var(--font-mono)' }}>{sub}</text>}
+        {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="var(--red)" fontSize={8} style={{ fontFamily: 'var(--font-mono)' }}>{statusLabel}</text>}
       </g>
     )
   }
@@ -80,12 +80,12 @@ function NodeShape({ node, onClick, onDragStart }: {
     return (
       <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart}>
         <rect x={node.x - s} y={node.y - s} width={s * 2} height={s * 2} rx={4}
-          fill="rgba(0,255,65,0.08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
+          fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
           style={{ filter: `drop-shadow(${glow})` }} />
-        <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} fontFamily="monospace">{label}</text>
-        {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
-        {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
-        {node.stateReason && <text x={lx} y={ly + 42} textAnchor={anchor} fill="#ff8c42" fontSize={8} fontFamily="monospace" data-uplink-reason={node.stateReason}>{node.stateReason}</text>}
+        <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} style={{ fontFamily: 'var(--font-mono)' }}>{label}</text>
+        {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="var(--text-dim)" fontSize={9} style={{ fontFamily: 'var(--font-mono)' }}>{sub}</text>}
+        {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="var(--red)" fontSize={8} style={{ fontFamily: 'var(--font-mono)' }}>{statusLabel}</text>}
+        {node.stateReason && <text x={lx} y={ly + 42} textAnchor={anchor} fill="var(--orange)" fontSize={8} style={{ fontFamily: 'var(--font-mono)' }} data-uplink-reason={node.stateReason}>{node.stateReason}</text>}
       </g>
     )
   }
@@ -98,17 +98,17 @@ function NodeShape({ node, onClick, onDragStart }: {
   const r = 22
   return (
     <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart} data-node-kind="client">
-      <circle cx={node.x} cy={node.y} r={r} fill="rgba(0,255,65,0.08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
+      <circle cx={node.x} cy={node.y} r={r} fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
         style={{ filter: `drop-shadow(${glow})` }} />
       <circle cx={node.x} cy={node.y} r={7} fill={color} fillOpacity={active ? 0.35 : 0.15} />
-      <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} fontFamily="monospace">{label}</text>
-      {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="#5a7a5a" fontSize={9} fontFamily="monospace">{sub}</text>}
+      <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} style={{ fontFamily: 'var(--font-mono)' }}>{label}</text>
+      {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="var(--text-dim)" fontSize={9} style={{ fontFamily: 'var(--font-mono)' }}>{sub}</text>}
       {/* P36-08: a client announced over another server's connection carries
           its origin under the label, so the graph says which link it came by. */}
       {node.origin && (
-        <text x={lx} y={ly + (sub ? 26 : 14)} textAnchor={anchor} fill="#5a7a5a" fontSize={9} fontFamily="monospace">{`via ${node.originName || node.origin}`}</text>
+        <text x={lx} y={ly + (sub ? 26 : 14)} textAnchor={anchor} fill="var(--text-dim)" fontSize={9} style={{ fontFamily: 'var(--font-mono)' }}>{`via ${node.originName || node.origin}`}</text>
       )}
-      {statusLabel && <text x={lx} y={ly + 40} textAnchor={anchor} fill="#ff4444" fontSize={8} fontFamily="monospace">{statusLabel}</text>}
+      {statusLabel && <text x={lx} y={ly + 40} textAnchor={anchor} fill="var(--red)" fontSize={8} style={{ fontFamily: 'var(--font-mono)' }}>{statusLabel}</text>}
     </g>
   )
 }
@@ -294,7 +294,7 @@ export function TopologyGraph({ data: externalData }: {
     // Fixed, never derived from the measurement: the measurement reads this
     // element's own height, so feeding it back would be a layout loop.
     height: fullscreen ? '100vh' : DEFAULT_HEIGHT,
-    background: '#0a0f0a',
+    background: 'var(--bg-card)',
     border: '1px solid var(--border-glow)',
     borderRadius: 4,
     overflow: 'hidden',
@@ -337,7 +337,7 @@ export function TopologyGraph({ data: externalData }: {
                 <circle
                   cx={0} cy={0} r={ring.radius}
                   fill="none"
-                  stroke="#1a2a1a"
+                  stroke="var(--border)"
                   strokeWidth={1}
                   strokeDasharray="2,6"
                 />
@@ -345,9 +345,9 @@ export function TopologyGraph({ data: externalData }: {
                   x={Math.cos(ring.labelAngle) * ring.radius}
                   y={Math.sin(ring.labelAngle) * ring.radius}
                   textAnchor="middle"
-                  fill="#3a4a3a"
+                  fill="var(--text-dim)"
                   fontSize={9}
-                  fontFamily="monospace"
+                  style={{ fontFamily: 'var(--font-mono)' }}
                 >
                   {ring.depth} hop{ring.depth === 1 ? '' : 's'}
                 </text>
@@ -377,7 +377,7 @@ export function TopologyGraph({ data: externalData }: {
                   key={i}
                   x1={from.x + ux * inset} y1={from.y + uy * inset}
                   x2={to.x - ux * inset} y2={to.y - uy * inset}
-                  stroke={edgeActive ? '#00ff41' : '#4a5a4a'}
+                  stroke={edgeActive ? 'var(--green)' : 'var(--text-dim)'}
                   strokeWidth={1.5}
                   strokeDasharray={edge.relayed || edge.degraded ? '6,4' : (edgeActive ? 'none' : '4,3')}
                   opacity={edgeActive ? 0.6 : 0.3}
@@ -411,18 +411,18 @@ export function TopologyGraph({ data: externalData }: {
           minWidth: 360, zIndex: 20, boxShadow: 'var(--menu-shadow)',
         }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12 }}>
-            <strong style={{ color: '#00ff41', fontFamily: 'monospace' }}>{selectedNode.name}</strong>
+            <strong style={{ color: 'var(--green)', fontFamily: 'var(--font-mono)' }}>{selectedNode.name}</strong>
             <button className="btn btn-sm" onClick={() => setSelectedNode(null)}><X size={14} /></button>
           </div>
-          <div style={{ fontSize: 11, color: '#5a7a5a', marginBottom: 12, fontFamily: 'monospace' }}>
+          <div style={{ fontSize: 11, color: 'var(--text-dim)', marginBottom: 12, fontFamily: 'var(--font-mono)' }}>
             ID: {selectedNode.id} | {selectedNode.relayed ? 'Relayed' : 'Direct'} | {selectedNode.version || '—'}
           </div>
           <button className="btn btn-sm" style={{ width: '100%', marginBottom: 12 }}
             onClick={() => navigate(`/agents/${encodeURIComponent(selectedNode.id)}`)}>
             Open Agent Detail →
           </button>
-          <div style={{ borderTop: '1px solid #1a2a1a', paddingTop: 12 }}>
-            <div style={{ fontSize: 11, color: '#5a7a5a', marginBottom: 6 }}>RECONFIGURE SERVER</div>
+          <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
+            <div style={{ fontSize: 11, color: 'var(--text-dim)', marginBottom: 6 }}>RECONFIGURE SERVER</div>
             <input
               className="input" style={{ width: '100%', marginBottom: 6, fontSize: 12 }}
               placeholder="ws://new-server:80/ws"
@@ -441,7 +441,7 @@ export function TopologyGraph({ data: externalData }: {
               <RefreshCw size={12} /> Reconnect Agent
             </button>
             {reconfigureResult && (
-              <div style={{ fontSize: 11, marginTop: 6, fontFamily: 'monospace', color: reconfigureResult.startsWith('✓') ? '#00ff41' : '#ff4444' }}>
+              <div style={{ fontSize: 11, marginTop: 6, fontFamily: 'var(--font-mono)', color: reconfigureResult.startsWith('✓') ? 'var(--green)' : 'var(--red)' }}>
                 {reconfigureResult}
               </div>
             )}
@@ -457,10 +457,10 @@ export function TopologyGraph({ data: externalData }: {
           minWidth: 400, zIndex: 20, boxShadow: 'var(--menu-shadow)',
         }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12 }}>
-            <strong style={{ color: '#00ff41', fontFamily: 'monospace' }}>Reconfigure All Agents</strong>
+            <strong style={{ color: 'var(--green)', fontFamily: 'var(--font-mono)' }}>Reconfigure All Agents</strong>
             <button className="btn btn-sm" onClick={() => setShowReconfigureAll(false)}><X size={14} /></button>
           </div>
-          <div style={{ fontSize: 11, color: '#5a7a5a', marginBottom: 12 }}>
+          <div style={{ fontSize: 11, color: 'var(--text-dim)', marginBottom: 12 }}>
             Broadcast new server address to all connected agents. They will save the new config and reconnect.
           </div>
           <input
@@ -481,7 +481,7 @@ export function TopologyGraph({ data: externalData }: {
             <RefreshCw size={12} /> Broadcast to All Agents
           </button>
           {reconfigureResult && (
-            <div style={{ fontSize: 11, marginTop: 6, fontFamily: 'monospace', color: reconfigureResult.startsWith('✓') ? '#00ff41' : '#ff4444' }}>
+            <div style={{ fontSize: 11, marginTop: 6, fontFamily: 'var(--font-mono)', color: reconfigureResult.startsWith('✓') ? 'var(--green)' : 'var(--red)' }}>
               {reconfigureResult}
             </div>
           )}
