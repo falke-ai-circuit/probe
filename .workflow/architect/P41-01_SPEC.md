@@ -8,6 +8,7 @@ head_at_spec: a3b81ce
 verdict_sha_of_head: a3b81ce
 reviewed_by: pending-P41-02
 verdict: NEEDS-REVIEW
+amended_by: P41-01 addendum (D4: encoded routes / existing rows / relay_delete prefix / identities kept working — explicit)
 inputs: owner GR15 2026-12-30 (five verbatim reports, §0) · P39-01/02 (radxa as server, node type=server) · P39-05 gate (live OVH serves pre-P39-03/04 UI) · P31 topology identity notes
 open: D1 causes not reproducible in code at a3b81ce — three of four layers proved working by probe (§1.1) and a fourth candidate added (§D1 candidate (d), the 409 CAPABILITY_MISSING gate, server_api.go:199-214 / api_v1.go:174-182, decided by row A1.0 before any code); the acceptance cell is a UI-level test, not an API call. D2 corrected by measurement: the X11 capture backend is ALREADY in the tree (capture_linux.go, //go:build linux, GetImage over the agent's x11Conn) — the live failures are headless Linux clients (typed PRIMITIVE_UNSUPPORTED / reason noBackend, geometry_linux.go:71-88) and the stale deployed build (P39-05), so the change is capability truth + error vocabulary, not a new backend. D3 force layout is a replacement of the layout engine, not a tweak.
 ```
@@ -237,7 +238,9 @@ them can be rekeyed safely for rows that already exist:
 | `l3_terminus.go:66-77` (L3 AAD uses the composed id) | a different id = a different AEAD input = channel refused |
 | existing registry rows / audit rows / topology `via` | historical |
 
-So: **`id` unchanged; `name` (the display string) becomes the peer name.** Server-side change: the topology node for a
+So: **`id` unchanged; `name` (the display string) becomes the peer name.** Consequences kept working by
+construction: encoded routes unchanged (the id is byte-identical — D1's mux probe), existing registry/audit/policy rows
+unchanged, `relay_delete` prefix scan unchanged, agent identities unchanged. Server-side change: the topology node for a
 relayed child sets `Name` from the canonical parent node's `Name` when the parent is a merged peer/server node —
 `topology_identity.go:695-720` (`agentNode.Name = vc.agentID` is today the composed id) plus the edge/`via` stays the
 link id. Concretely in `relayNodeFor` when `rs.metadata.ServerID`/alias merge resolves to a peer node with id `radxa`
