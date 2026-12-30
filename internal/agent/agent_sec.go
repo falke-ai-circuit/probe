@@ -735,6 +735,7 @@ func (a *Agent) agentInfoEnvelope() protocol.Envelope {
 		Mode:            a.cfg.Mode,
 		ProtocolVersion: "2",
 		Capabilities:    a.advertisedCapabilities(),
+		ServerRole:      a.cfg.ServerRole,
 	}
 	return protocol.Envelope{ID: "agent-info", Type: "agent_info", Result: mustMarshal(info)}
 }

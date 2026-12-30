@@ -96,6 +96,10 @@ type AdvertisedChild = relay.AdvertisedChild
 type TopologyNode struct {
 	ID            string         `json:"id"`
 	Type          string         `json:"type"` // "server", "relay", "agent"
+	// P33-19: an agent node that declared it runs on a probe-server host
+	// (`probe serve`). The graph paints it with the server glyph while its
+	// type stays "agent" — the edge/child contract is unchanged.
+	ServerRole    bool           `json:"server_role,omitempty"`
 	Name          string         `json:"name"`
 	Version       string         `json:"version,omitempty"`
 	Modes         string         `json:"modes,omitempty"`
@@ -712,6 +716,7 @@ func (s *Server) relayNodeFor(rs *relaySession, existing []TopologyNode) (Topolo
 		}
 		if agentRecord, err := s.registry.GetHealth(vc.agentID); err == nil {
 			agentNode.Version = agentRecord.Version
+			agentNode.ServerRole = agentRecord.ServerRole
 		}
 		children = append(children, agentNode)
 		seen[vc.agentID] = true

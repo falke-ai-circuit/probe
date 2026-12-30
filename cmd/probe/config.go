@@ -72,10 +72,15 @@ type ClientConfig struct {
 	KeyFile      string   `json:"keyFile"`
 	SandboxDir   string   `json:"sandbox_dir"`
 	Capabilities []string `json:"capabilities"`
-	// P19-01: pointer so "e2e_enabled": false is honoured verbatim; absent
+	// P33-19: this connect agent runs on the same host as a probe server
+	// (`probe serve`); reported in agent_info so topology paints the node
+	// with the server glyph. Supervisor auto-start sets it when a serve
+	// mode is started from the same config.
+	ServerRole bool `json:"server_role,omitempty"`
+	// P19-01: pointer so an explicit "e2e_enabled": false is honoured verbatim; absent
 	// resolves to default-on in applyDefaults.
 	E2EEnabled *bool `json:"e2e_enabled,omitempty"`
-	// P32-07: failover_revocation on the unified schema too (this is the
+	// P32-07: failover_revocation on the unified schema too
 	// schema `probe supervisor --config` consumes). Same contract as the
 	// flat client schemas: "" / "degraded" (default) or "strict";
 	// validated at load by agent.ResolveFailoverRevocation.

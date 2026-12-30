@@ -71,34 +71,23 @@ function p3019Topology(serverName: string): TopologyData {
   }
 }
 
-describe('P30-19 server glyph', () => {
-  it('A1: the server node is drawn as a <rect>, and no six-point <polygon> exists anywhere', async () => {
+describe('P30-19 server glyph (P33-19: servers are hexagons)', () => {
+  it('A1: the server node is drawn as a six-point <polygon> (hexagon), not a rect or circle', async () => {
     const host = await p3019Render(p3019Topology('ovh-eu-1'))
 
     const server = p3019NodeShapes(host, 'ovh-eu-1')
     expect(server, 'the server node is not on the canvas at all').not.toBeNull()
 
     const kinds = server!.shapes.map(s => s.tagName.toLowerCase())
-    expect(kinds, `server node shapes = ${JSON.stringify(kinds)}; want a rect and no polygon`).toContain('rect')
-    expect(kinds).not.toContain('polygon')
-
-    // The defect, stated as a count: the hexagon was the graph's only polygon.
-    const polys = Array.from(host.querySelectorAll('polygon'))
-    expect(polys.length, `graph still draws ${polys.length} polygon(s)`).toBe(0)
-    for (const p of polys) {
-      const pts = (p.getAttribute('points') || '').trim().split(/\s+/).filter(Boolean)
-      expect(pts.length, 'a six-point polygon is the hexagon the unit removes').not.toBe(6)
-    }
-
-    // Rectangular, not accidentally square: the relay below is the square one.
-    const rect = server!.shapes.find(s => s.tagName.toLowerCase() === 'rect')!
-    const w = Number(rect.getAttribute('width'))
-    const h = Number(rect.getAttribute('height'))
-    expect(w > 0 && h > 0, `server rect has no area (${w}x${h})`).toBe(true)
-    expect(w, `server rect is ${w}x${h} — a square is the relay glyph`).not.toBe(h)
+    expect(kinds, `server node shapes = ${JSON.stringify(kinds)}; want a polygon hexagon`).toContain('polygon')
+    expect(kinds).not.toContain('rect')
+    expect(kinds).not.toContain('circle')
+    const poly = server!.shapes.find(s => s.tagName.toLowerCase() === 'polygon')!
+    const pts = (poly.getAttribute('points') || '').trim().split(/\s+/).filter(Boolean)
+    expect(pts.length, `server hexagon has ${pts.length} points, want 6`).toBe(6)
   })
 
-  it('A1b: the relay glyph is untouched — still a rounded <rect> — and stays distinguishable from the server', async () => {
+  it('A1b: the relay glyph is untouched — still a rounded <rect> — and stays distinguishable from the server hexagon', async () => {
     const host = await p3019Render(p3019Topology('ovh-eu-1'))
 
     const relay = p3019NodeShapes(host, 'radxa-e54c')
@@ -108,21 +97,35 @@ describe('P30-19 server glyph', () => {
     expect(relayRect!.getAttribute('rx'), 'the relay square lost its rounded corners').toBe('4')
 
     const server = p3019NodeShapes(host, 'ovh-eu-1')!
-    const serverRect = server.shapes.find(s => s.tagName.toLowerCase() === 'rect')!
-    const geometry = (r: Element) => ({
-      w: Number(r.getAttribute('width')),
-      h: Number(r.getAttribute('height')),
-      rx: Number(r.getAttribute('rx') || 0),
-    })
-    const sv = geometry(serverRect)
-    const rl = geometry(relayRect!)
+    const serverPoly = server.shapes.find(s => s.tagName.toLowerCase() === 'polygon')!
+    expect(serverPoly, 'the server glyph is not the hexagon').toBeDefined()
+    expect(server.shapes.some(s => s.tagName.toLowerCase() === 'rect'), 'server and relay share the rect silhouette').toBe(false)
+  })
 
-    // Server: sharp corners, wider than tall. Relay: rounded square. Two
-    // different silhouettes, so the operator never has to read the label to
-    // tell a server from a relay.
-    expect(sv.rx, 'server corners must be sharp so the silhouette differs from the rounded relay square').toBe(0)
-    expect(sv.w !== rl.w || sv.h !== rl.h || sv.rx !== rl.rx, 'server and relay render identically').toBe(true)
-    expect(sv.w > sv.h, `server rect ${sv.w}x${sv.h} is not wider than tall`).toBe(true)
+  it('A1c: an agent that declared server_role paints the server hexagon (radxa case)', async () => {
+    const data: TopologyData = {
+      server: { id: 'server', name: 'ovh-eu-1', version: '1.20.18', connected: true, active: true },
+      relays: [],
+      agents: [
+        { id: 'radxa-e54c', name: 'radxa-e54c', version: '1.20.18', type: 'agent', server_role: true, connected: true, active: true },
+        { id: 'plain-client', name: 'plain-client', version: '1.20.18', type: 'agent', connected: true, active: true },
+      ],
+    }
+    const host = await p3019Render(data)
+
+    const radxa = p3019NodeShapes(host, 'radxa-e54c')
+    expect(radxa, 'the radxa node is not on the canvas').not.toBeNull()
+    const kinds = radxa!.shapes.map(s => s.tagName.toLowerCase())
+    expect(kinds, `radxa node shapes = ${JSON.stringify(kinds)}; want a polygon hexagon`).toContain('polygon')
+    expect(kinds).not.toContain('circle')
+    const poly = radxa!.shapes.find(s => s.tagName.toLowerCase() === 'polygon')!
+    expect((poly.getAttribute('points') || '').trim().split(/\s+/).filter(Boolean).length).toBe(6)
+
+    // A plain client stays the circle: the server claim is what moves the glyph.
+    const client = p3019NodeShapes(host, 'plain-client')!
+    const clientKinds = client.shapes.map(s => s.tagName.toLowerCase())
+    expect(clientKinds).toContain('circle')
+    expect(clientKinds).not.toContain('polygon')
   })
 
   it('A5: two genuinely different hosts still render as two nodes', async () => {

@@ -130,7 +130,13 @@ func runSupervisor(args []string) {
 		}
 
 		if startConnect && uc.Client != nil {
-			cfgJSON, _ := json.Marshal(connectPayloadFromClient(uc.Client, *configPath))
+			cp := connectPayloadFromClient(uc.Client, *configPath)
+			// P33-19: the same config also starts serve, so this agent's host
+			// IS a probe server — report it for the topology server glyph.
+			if startServe {
+				cp.ServerRole = true
+			}
+			cfgJSON, _ := json.Marshal(cp)
 			if err := mgr.StartMode("connect", cfgJSON); err != nil {
 				fmt.Fprintf(os.Stderr, "Failed to start connect: %v\n", err)
 			} else {
@@ -252,7 +258,12 @@ func runSupervisorWithAutoStart(uc *UnifiedConfig, configPath string) {
 	if startConnect && uc != nil && uc.Client != nil {
 		agentCfg := uc.ToAgentConfig()
 		// Wrap agent.Config in JSON for the factory
-		cfgJSON, _ := json.Marshal(connectPayloadFromClient(uc.Client, configPath))
+		cp := connectPayloadFromClient(uc.Client, configPath)
+		// P33-19: same config starts serve → this host is a probe server.
+		if startServe {
+			cp.ServerRole = true
+		}
+		cfgJSON, _ := json.Marshal(cp)
 		if err := mgr.StartMode("connect", cfgJSON); err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to start connect: %v\n", err)
 		} else {
@@ -363,6 +374,8 @@ type connectPayload struct {
 	// payload to the connect factory; without it the supervisor connect path
 	// dialled wss:// with no trust anchor.
 	CAPEM string `json:"ca_pem,omitempty"`
+	// P33-19: probe-server host marker (topology server glyph).
+	ServerRole bool `json:"server_role,omitempty"`
 }
 
 func connectPayloadFromClient(c *ClientConfig, configPath string) connectPayload {
@@ -375,6 +388,7 @@ func connectPayloadFromClient(c *ClientConfig, configPath string) connectPayload
 		ConfigPath:         configPath,
 		FailoverRevocation: c.FailoverRevocation,
 		CAPEM:              c.CAPEM,
+		ServerRole:         c.ServerRole,
 	}
 }
 
@@ -397,6 +411,8 @@ func buildConnectAgentConfig(cfg json.RawMessage) (agent.Config, error) {
 		FailoverRevocation string `json:"failover_revocation"`
 		// P33-07FH F2: ca_pem from the supervisor payload.
 		CAPEM string `json:"ca_pem,omitempty"`
+		// P33-19: probe-server host marker from the supervisor payload.
+		ServerRole bool `json:"server_role,omitempty"`
 	}
 	if len(cfg) > 0 {
 		if err := json.Unmarshal(cfg, &c); err != nil {
@@ -439,6 +455,8 @@ func buildConnectAgentConfig(cfg json.RawMessage) (agent.Config, error) {
 		FailoverRevocation: failoverRev,
 		// P33-07FH F2: the embedded CA PEM reaches the agent dial path.
 		CAPEM: []byte(c.CAPEM),
+		// P33-19: agent_info server marker.
+		ServerRole: c.ServerRole,
 	}
 	return ac, nil
 }

@@ -47,19 +47,22 @@ function NodeShape({ node, onClick, onDragStart }: {
   const ly = node.y + node.labelDy
   const anchor = node.labelAnchor
 
-  if (node.type === 'server') {
-    // Rectangular (P30-19). This was a hexagon — a six-point <polygon> — and
-    // the operator could not tell the server box from the relay square at a
-    // glance. The server is now a SHARP-CORNERED WIDE rectangle and the relay
-    // below stays the ROUNDED square: two different silhouettes, so the shape
-    // says which is which without reading the label. Widening it (rather than
-    // squaring it) is what keeps the two glyphs distinct even when they sit on
-    // the same row.
-    const halfW = 34
-    const halfH = 22
+  // P33-19: every probe server paints as a HEXAGON — the local server node
+  // AND an agent that declared it runs a probe server on its host
+  // (`server_role`, e.g. radxa). The relay stays the ROUNDED square and
+  // clients stay CIRCLES; three silhouettes, so the shape says which is which
+  // without reading the label.
+  if (node.type === 'server' || node.server_role === true) {
+    const R = 28
+    const pts = [0, 1, 2, 3, 4, 5]
+      .map(i => {
+        const a = (Math.PI / 3) * i
+        return `${(node.x + R * Math.cos(a)).toFixed(1)},${(node.y + R * Math.sin(a)).toFixed(1)}`
+      })
+      .join(' ')
     return (
       <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart}>
-        <rect x={node.x - halfW} y={node.y - halfH} width={halfW * 2} height={halfH * 2}
+        <polygon points={pts}
           fill="rgba(0,255,65,0.08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
           style={{ filter: `drop-shadow(${glow})` }} />
         <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} fontFamily="monospace">{label}</text>

@@ -63,14 +63,16 @@ describe('D — the component still renders what it rendered before', () => {
     expect(html).toContain('<svg')
   })
 
-  it('draws one glyph per node type: a sharp server rect, rounded relay squares, agent circles', () => {
+  it('draws one glyph per node type: a server hexagon, rounded relay squares, agent circles', () => {
     const html = render()
-    // P30-19 replaced the server hexagon with a sharp-cornered wide rect, so the
-    // server is no longer the graph's only <polygon> — there is none at all.
-    expect(count(html, /<polygon/g)).toBe(0)
+    // P33-19 restored the operator's convention: every probe server is a
+    // six-point <polygon> (the server node here), relays stay rounded rects,
+    // clients stay circles.
+    expect(count(html, /<polygon/g)).toBe(1)
     expect(count(html, /<rect[^>]*rx="4"/g)).toBe(2) // two relays
-    // The server rect is the one WITHOUT rx: sharp corners are its silhouette.
-    expect(count(html, /<rect(?![^>]*rx=)[^>]*stroke-width="2"/g)).toBe(1)
+    // No sharp-cornered rect remains for the server — the relay rects all
+    // carry rx=4.
+    expect(count(html, /<rect(?![^>]*rx=)[^>]*stroke-width="2"/g)).toBe(0)
     expect(count(html, /<circle[^>]*stroke-width="2"/g)).toBe(2) // two agents
     // Hop rings are separate circles (one per depth), unfilled and un-stroked-width-2.
     expect(count(html, /<circle[^>]*stroke-dasharray="2,6"/g)).toBe(2)
@@ -112,8 +114,8 @@ describe('D — the component still renders what it rendered before', () => {
 
   it('renders a lone server without crashing and without NaN', () => {
     const html = render({ server: data.server, relays: [], agents: [] })
-    expect(count(html, /<polygon/g)).toBe(0)
-    expect(count(html, /<rect(?![^>]*rx=)[^>]*stroke-width="2"/g)).toBe(1)
+    expect(count(html, /<polygon/g)).toBe(1)
+    expect(count(html, /<rect(?![^>]*rx=)[^>]*stroke-width="2"/g)).toBe(0)
     expect(html).not.toContain('NaN')
   })
 })

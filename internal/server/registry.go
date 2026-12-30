@@ -54,6 +54,9 @@ type AgentRecord struct {
 	Arch          string        `json:"arch"`
 	Mode          string        `json:"mode"`
 	Capabilities  []string      `json:"capabilities,omitempty"` // capabilities advertised by the agent
+	// P33-19: the agent declared it runs on a probe-server host
+	// (agent_info server_role). Display-only for topology's server glyph.
+	ServerRole    bool          `json:"server_role,omitempty"`
 	ConnectedAt   string        `json:"connected_at"`
 	LastHeartbeat string        `json:"last_heartbeat"`
 	Status        string        `json:"status"` // "active", "inactive", "stale", "error"
@@ -223,9 +226,14 @@ func NewRegistry(savePath string) *Registry {
 }
 
 // Register adds or updates an agent record.
-func (r *Registry) Register(agentID, name, version, goos, arch, mode string, capabilities []string) {
+func (r *Registry) Register(agentID, name, version, goos, arch, mode string, capabilities []string, serverRole ...bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	role := false
+	roleClaimed := len(serverRole) > 0
+	if roleClaimed {
+		role = serverRole[0]
+	}
 
 	now := time.Now().UTC()
 	nowStr := now.Format(time.RFC3339)
@@ -236,6 +244,9 @@ func (r *Registry) Register(agentID, name, version, goos, arch, mode string, cap
 		rec.Arch = arch
 		rec.Mode = mode
 		rec.Capabilities = capabilities
+		if roleClaimed {
+			rec.ServerRole = role
+		}
 		rec.LastHeartbeat = nowStr
 		rec.lastHeartbeat = now
 		rec.Status = "active"
@@ -263,6 +274,7 @@ func (r *Registry) Register(agentID, name, version, goos, arch, mode string, cap
 			Arch:                arch,
 			Mode:                mode,
 			Capabilities:        capabilities,
+			ServerRole:          role,
 			ConnectedAt:         nowStr,
 			LastHeartbeat:       nowStr,
 			Status:              "active",

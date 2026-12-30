@@ -52,6 +52,8 @@ type ConfigFile struct {
 	Permissions  string   `json:"permissions"`
 	SandboxDir   string   `json:"sandbox_dir"`
 	Capabilities []string `json:"capabilities"`
+	// P33-19: declared probe-server host (topology server glyph).
+	ServerRole bool `json:"server_role,omitempty"`
 	// P19-01: pointer so an explicit "e2e_enabled": false is honoured while
 	// an absent field resolves to default-on via resolveE2EEnabled.
 	E2EEnabled *bool `json:"e2e_enabled,omitempty"`
@@ -240,6 +242,7 @@ func runConnect(args []string) {
 		Permissions:    fcfg.Permissions,
 		SandboxDir:     fcfg.SandboxDir,
 		Capabilities:   fcfg.Capabilities,
+		ServerRole:     fcfg.ServerRole,
 		// P19-01 §11.4: E2E defaults ON for every agent start; the config's
 		// e2e_enabled overrides explicitly (pointer, absent = default on).
 		// P23-14 (a): --e2e, when passed, overrides the config value; absent

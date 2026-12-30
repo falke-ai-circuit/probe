@@ -590,7 +590,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		// handleMessages carries its frames upstream from now on, and the
 		// link map records the channel so a policy toggle can pull it back
 		// down live without touching the client's socket.
-		s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities)
+		s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities, info.ServerRole)
 		s.sessions.CreateSession(agentID)
 		s.mu.Lock()
 		s.conns[agentID] = dc
@@ -634,7 +634,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Register agent
-	s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities)
+	s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities, info.ServerRole)
 
 	// Create session
 	s.sessions.CreateSession(agentID)

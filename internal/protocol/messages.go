@@ -285,6 +285,11 @@ type AgentInfo struct {
 	Mode            string   `json:"mode"` // "outbound", "inbound", "dual"`
 	ProtocolVersion string   `json:"protocol_version,omitempty"` // "1" = original, "2" = post-refactor. Missing = "1" (old agent).
 	Capabilities    []string `json:"capabilities,omitempty"` // capabilities the agent advertises (e.g. "exec", "filesystem", "capture")
+	// P33-19: the agent declares that this host also runs a probe server
+	// (`probe serve`). Display-only marker for /api/v1/topology, so the graph
+	// paints the node with the server glyph instead of a client circle.
+	// Absent = no claim (a plain client, or an agent too old to say).
+	ServerRole bool `json:"server_role,omitempty"`
 }
 
 // --- Command params ---

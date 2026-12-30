@@ -176,6 +176,10 @@ type Config struct {
 	// server on connect (e.g. "exec", "filesystem", "capture"). When empty,
 	// the server treats the agent as having all capabilities (backward compat).
 	Capabilities []string
+	// ServerRole marks this agent as one that runs on a probe-server host
+	// (P33-19). It is only a claim carried in agent_info for the topology
+	// graph (server glyph); it grants and gates nothing.
+	ServerRole bool
 	// ConfigPath is the path to the config file used to start this agent,
 	// resolved at startup by ResolveConfigPath (explicit flag, probe-client.json,
 	// agent-named <exe>.json, the single .json beside the exe). It is empty when

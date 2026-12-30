@@ -1626,7 +1626,7 @@ func (s *Server) handleRelayConnection(conn *websocket.Conn, firstData []byte, p
 						s.connWriteMu[agentID] = &session.writeMu
 					}
 					s.mu.Unlock()
-					s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities)
+					s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities, info.ServerRole)
 					s.sessions.CreateSession(agentID)
 					// P21-08: per-link counters, hooked where the agent is
 					// admitted on this link.
@@ -2333,7 +2333,7 @@ func (s *Server) processAgentMessage(session *relaySession, chanID uint32, agent
 					agentID, session.relayID, chanID, info.Name)
 				return
 			}
-			s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities)
+			s.registry.Register(agentID, info.Name, info.Version, info.OS, info.Arch, info.Mode, info.Capabilities, info.ServerRole)
 			s.sessions.CreateSession(agentID)
 			log.Printf("[server] relayed agent registered: %s", agentID)
 			return

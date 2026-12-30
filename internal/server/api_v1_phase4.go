@@ -396,6 +396,8 @@ func (s *Server) handleV1Topology(w http.ResponseWriter, r *http.Request) {
 			Version: agentInfo.Version,
 			Active:  connMap[agentInfo.AgentID],
 		}
+		// P33-19: the agent declared it runs a probe server on its host.
+		node.ServerRole = agentInfo.ServerRole
 		// Include forward policy if set (Step 11)
 		policy := s.GetForwardPolicy(agentInfo.AgentID)
 		if policy != "" && policy != "relay" {

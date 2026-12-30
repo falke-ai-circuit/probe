@@ -25,6 +25,9 @@ export interface TopologyNode {
   name: string
   version?: string
   type: 'server' | 'agent' | 'relay'
+  // P33-19: this agent node declared it runs on a probe-server host
+  // (agent_info server_role). The graph paints it with the server glyph.
+  server_role?: boolean
   connected: boolean
   active: boolean
   parent?: string // parent node id (for edge drawing and depth)
@@ -372,6 +375,8 @@ export function dataFromRaw(raw: { nodes?: any[]; edges?: any[] } | null | undef
     name: n.name || n.id,
     version: n.version,
     type: n.type === 'relay' ? 'relay' : n.type === 'server' ? 'server' : 'agent',
+    // P33-19: the server-role claim rides through from /api/v1/topology.
+    server_role: n.server_role === true,
     connected: n.active !== false,
     active: n.active !== false,
     // `via` names the origin relay of a forwarded client and is more specific
