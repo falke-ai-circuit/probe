@@ -5,8 +5,8 @@ owner: coder
 workflow: wf_probe1 / P33
 reviewed_by: reviewer
 verdict: PASS
-Commit: PENDING_SHA
-verdict_sha_of_head: PENDING_SHA
+Commit: cb057861fa03cb7689c7a897f6ce132674f4235b
+verdict_sha_of_head: cb057861fa03cb7689c7a897f6ce132674f4235b
 
 Source: `/opt/data/tmp/probe123/P33/P33-14_GUARD.md` A3 (analyst).
 
