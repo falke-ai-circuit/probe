@@ -5,9 +5,9 @@ owner: operative
 workflow: wf_probe1 / P33
 reviewed_by: reviewer
 verdict: NEEDS-REVIEW
-sha: PENDING
-Commit: PENDING
-verdict_sha_of_head: PENDING
+sha: 01c4e4ee2eab8002cb32f79822ef0e9d3ba1225e
+Commit: 01c4e4ee2eab8002cb32f79822ef0e9d3ba1225e
+verdict_sha_of_head: 01c4e4ee2eab8002cb32f79822ef0e9d3ba1225e
 
 ## Verdict table
 
