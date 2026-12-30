@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { useParams, Link } from 'react-router-dom'
-import { api } from '../api/client'
+import { Link } from 'react-router-dom'
+import { api, errorText } from '../api/client'
+import { useAgentId } from '../api/agentId'
 import type { AgentRecord, AuditEntry } from '../api/types'
 import { StatusBadge } from '../components/StatusBadge'
 import { TerminalTab } from '../components/agent/TerminalTab'
@@ -29,7 +30,7 @@ const tabs = [
 type TabName = typeof tabs[number]['name']
 
 export default function AgentDetail() {
-  const { id } = useParams<{ id: string }>()
+  const id = useAgentId()
   const [agent, setAgent] = useState<AgentRecord | null>(null)
   const [audit, setAudit] = useState<AuditEntry[]>([])
   const [activeTab, setActiveTab] = useState<TabName>('Terminal')
@@ -47,7 +48,9 @@ export default function AgentDetail() {
       try {
         const a = await api.getAgent(id)
         if (!cancelled) { setAgent(a); setError('') }
-      } catch (e) { if (!cancelled) setError((e as Error).message) }
+      } catch (e) {
+        if (!cancelled) setError(errorText(e))
+      }
     }
     loadAgent()
     const interval = setInterval(loadAgent, 5000)

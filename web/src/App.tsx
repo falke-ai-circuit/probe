@@ -34,6 +34,9 @@ export default function App() {
           <Route path="/" element={<Dashboard />} />
           <Route path="/agents" element={<Agents />} />
           <Route path="/agents/:id" element={<AgentDetail />} />
+          {/* P41-02: relayed ids contain slashes; the raw (un-encoded) URL must
+              reach the same detail page instead of falling through to `*`. */}
+          <Route path="/agents/*" element={<AgentDetail />} />
           <Route path="/builds" element={<Builder />} />
           {/* Profiles are presets inside Builder (P18-05). The old URL keeps
               working: it redirects into the preset strip. */}

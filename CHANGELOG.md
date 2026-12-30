@@ -32,6 +32,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 
 ### Fixed
 
+- **Relayed clients are operable from their detail page** (P41-02): the detail route accepts both the
+  percent-encoded form (`/agents/relay%2F<link>%2F<name>`) and the raw slash form (`/agents/relay/<link>/<name>`),
+  and `useAgentId()` decodes the path remainder exactly once so Terminal and Files requests carry the composed
+  `relay/<link>/<name>` id. Terminal and Files errors now show the typed refusal code plus message instead of a
+  bare string, so a capability or route refusal is visible in the pane.
 - **Servers paint as a hexagon; radxa shown as a server** (P33-19): an agent can declare `server_role`
   (config `"server_role": true`, or auto-set by `probe supervisor` when the same config starts `serve`),
   carried in `agent_info` → registry → `/api/v1/topology` (`"server_role": true` on the agent node, type

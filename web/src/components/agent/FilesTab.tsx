@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
-import { api } from '../../api/client'
+import { api, errorText } from '../../api/client'
 import { Folder, File, ArrowUp, RefreshCw, ChevronLeft, Download, Upload, Loader } from 'lucide-react'
 
 interface FileEntry { name: string; size: number; is_dir: boolean; mod_time?: string }
@@ -30,7 +30,7 @@ export function FilesTab({ agentId, agentOS }: { agentId: string; agentOS?: stri
       const arr = Array.isArray(res) ? res : (res as { entries?: FileEntry[] })?.entries || []
       setEntries(arr.sort((a, b) => { if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1; return a.name.localeCompare(b.name) }))
       setPath(dir)
-    } catch (e) { setError((e as Error).message); setEntries([]) }
+    } catch (e) { setError(errorText(e)); setEntries([]) }
     finally { setLoading(false) }
   }, [agentId])
 
@@ -103,7 +103,7 @@ export function FilesTab({ agentId, agentOS }: { agentId: string; agentOS?: stri
       const res = await api.fsRead(agentId, fp)
       const c = typeof res === 'string' ? res : (res as { content?: string })?.content || JSON.stringify(res, null, 2)
       setFileContent(c); setViewingPath(fp); setShowViewer(true)
-    } catch (e) { setError((e as Error).message) } finally { setLoading(false) }
+    } catch (e) { setError(errorText(e)) } finally { setLoading(false) }
   }
 
   // Download: pull file from agent to server. The server chooses the
@@ -115,7 +115,7 @@ export function FilesTab({ agentId, agentOS }: { agentId: string; agentOS?: stri
       const remotePath = joinPath(currentPath, entry.name)
       const res = await api.createTransfer(agentId, 'download', remotePath) as { id?: string }
       setTransferMsg(`Download started: ${entry.name} (ID: ${res?.id?.slice(0, 12) || '?'}) — check Transfers page for progress`)
-    } catch (e) { setError((e as Error).message) }
+    } catch (e) { setError(errorText(e)) }
   }
 
   // Upload: push file from server to agent. The source is resolved inside the
@@ -127,7 +127,7 @@ export function FilesTab({ agentId, agentOS }: { agentId: string; agentOS?: stri
       const remotePath = joinPath(currentPath, entry.name)
       const res = await api.createTransfer(agentId, 'upload', remotePath) as { id?: string }
       setTransferMsg(`Upload started: ${entry.name} (ID: ${res?.id?.slice(0, 12) || '?'}) — check Transfers page for progress`)
-    } catch (e) { setError((e as Error).message) }
+    } catch (e) { setError(errorText(e)) }
   }
 
   if (showViewer) {

@@ -35,6 +35,13 @@ export class ApiError extends Error {
   }
 }
 
+// P41-02: one error rendering for every operator surface — keep the typed
+// code, not just the human message, so a refusal can be acted on.
+export function errorText(e: unknown): string {
+  if (e instanceof ApiError) return `${e.code}: ${e.message}`
+  return e instanceof Error ? e.message : String(e)
+}
+
 // DownloadError carries the HTTP status of a failed artefact download so the
 // UI can surface a typed message (e.g. "Download failed: 401") instead of
 // silently opening a blank tab.

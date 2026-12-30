@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
-import { api } from '../../api/client'
+import { api, errorText } from '../../api/client'
 import { Terminal as TerminalIcon, Play, Trash2 } from 'lucide-react'
 
 interface HistoryEntry { cmd: string; output: string }
@@ -24,7 +24,9 @@ export function TerminalTab({ agentId }: { agentId: string }) {
       const res = await api.execCmd(agentId, command)
       const text = typeof res === 'string' ? res : (res as { output?: string })?.output || (res as { stdout?: string })?.stdout || JSON.stringify(res, null, 2)
       setHistory(prev => [...prev, { cmd: command, output: text }])
-    } catch (e) { setHistory(prev => [...prev, { cmd: command, output: `Error: ${(e as Error).message}` }]) }
+    } catch (e) {
+      setHistory(prev => [...prev, { cmd: command, output: `Error: ${errorText(e)}` }])
+    }
     finally { setRunning(false); setCmd(''); scrollDown() }
   }
 
