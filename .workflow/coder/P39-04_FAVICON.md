@@ -6,7 +6,7 @@ owner: coder=code
 reviewed_by: reviewer
 verdict: PASS
 **Commit:** 89942b6018c258cf1e3572030c5e790ff0c12f48
-verdict_sha_of_head: 89942b6018c258cf1e3572030c5e790ff0c12f48
+verdict_sha_of_head: 75f89b8bba2c160a4fc90787edb35d4f2b0ced7b
 
 Repo: /opt/data/workspace-operative/probe (main, web/). Code commit `89942b6`.
 No Go source change was needed: `embed.go:15` already has `//go:embed all:web/dist`, so the rebuilt `web/dist` favicon assets are embedded and served by `internal/server/ui.go`.
