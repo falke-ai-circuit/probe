@@ -18,6 +18,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 
 ### Fixed
 
+- **Servers paint as a hexagon; radxa shown as a server** (P33-19): an agent can declare `server_role`
+  (config `"server_role": true`, or auto-set by `probe supervisor` when the same config starts `serve`),
+  carried in `agent_info` → registry → `/api/v1/topology` (`"server_role": true` on the agent node, type
+  stays `agent`). `TopologyGraph` now paints every probe server — the local `server` node and any
+  `server_role` agent such as `radxa-e54c` — as a six-point hexagon; relays keep the rounded square and
+  clients keep the circle. The P30-19 rect-for-server / P36-01 no-polygon cells were updated to the
+  hexagon contract.
 - **Agent page slow / per-agent audit unbounded** (P33-18): `GET /api/v1/agents/{id}/audit` now applies the
   P37-01 bounds (`ClampAuditLimit`: default 200, max 1000, `?limit=` clamped, optional `?from`/`?to`,
   response shape unchanged); the handler used to return the agent's whole audit log (224 MB / 14.5 s on
