@@ -5,10 +5,12 @@ milestone: P39 — HOST CUTOVER UI (P39-03/04 deploy)
 owner: operative=infra
 reviewed_by: pending-review
 verdict: PASS
-verdict_sha_of_head: PENDING
-sha: PENDING
+verdict_sha_of_head: 57e5afa760eb6ea35ce03b7caf866f410c5616d1
+sha: 57e5afa760eb6ea35ce03b7caf866f410c5616d1
 open: radxa restart needs peer re-arm PUT (listen ":7701") + dietpi probe-client restart to re-register the relayed child (same as P39-07); exec hostname on the radxa host agent returns the container id (cba56ad3e75f)
 ```
+
+**Commit:** 57e5afa760eb6ea35ce03b7caf866f410c5616d1
 
 # P39-08 — HOST CUTOVER for P39-03/04 (UI unification + favicon) at 0d70c53
 
@@ -25,7 +27,7 @@ OVH (CT100 container operator-op01-probe-1-v12014):
 - AFTER: `Up 9 seconds (healthy)`; `docker exec … sha256sum /app/probe` → `b441e82bcb7fa521dcdde7c215aab7ce16dedf97e7d58af725df8a66cdf738e4`; `/app/probe --version` → `PROBE v1.20.18`.
 
 radxa (100.71.4.28, host via paramiko ssh, user radxa):
-- binary at `/home/radxa/probe-bin/probe-cli-arm64-0d70c53` (sha matches); old container renamed `probe-radxa-v12014-p39pre`→ wait: renamed to `probe-radxa-v12014-p3908pre` (stopped); new container `probe-radxa-v12014` id `cba56ad3e75f` with same image + same cmd + `-v /home/radxa/probe-bin/probe-cli-arm64-0d70c53:/app/probe:ro -e PROBE_TLS_SKIP_VERIFY=true -e SSL_CERT_FILE=/data/ca/ovh-ca.pem`.
+- binary at `/home/radxa/probe-bin/probe-cli-arm64-0d70c53` (sha matches); old container renamed `probe-radxa-v12014-p3908pre` (stopped); new container `probe-radxa-v12014` id `cba56ad3e75f` with same image + same cmd + `-v /home/radxa/probe-bin/probe-cli-arm64-0d70c53:/app/probe:ro -e PROBE_TLS_SKIP_VERIFY=true -e SSL_CERT_FILE=/data/ca/ovh-ca.pem`.
 - AFTER: `Up 8 seconds`; `docker exec … sha256sum /app/probe` → `0f17aa255e1eabcd65a180d4158983fe050a35532fadb115229aacc2c333e572`; `--version` → `PROBE v1.20.18`.
 - post-restart: `PUT /api/v1/peers/radxa` (upstream wss://139.99.209.235:443/ws, listen ":7701", ca_pem OVH CA) → `"link_state":"connected","updated_at":"2026-12-30T22:04:04Z"`; dietpi probe-client restarted 22:04:09 → `Connected.`; OVH topology node radxa: `type:"server"`, `modes:"listen=:7701"`, children `["relay/fwd-srv-073dd2f8/dietpi-arr"]`, aliases `["fwd-srv-073dd2f8"]`, host_id `cba56ad3e75f`.
 
