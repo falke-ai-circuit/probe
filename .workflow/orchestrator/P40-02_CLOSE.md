@@ -26,5 +26,5 @@ Open items carried from P40-01 §6.8: radxa hop runs with two env opts because 1
 
 P40 closes: P40-01 PASS, P40-02 (this) PASS. Pointer next: P39 (PROBE UI UNIFICATION + RADXA AS A SERVER, 6 units planned, P39-01 architect not yet dispatched).
 
-**Commit:** pending
-verdict_sha_of_head: pending
+**Commit:** 874cf27
+verdict_sha_of_head: 874cf27
