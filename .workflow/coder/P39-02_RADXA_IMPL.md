@@ -6,7 +6,7 @@ owner: coder=coder
 reviewed_by: reviewer
 verdict: PASS
 sha: 39e95d9
-verdict_sha_of_head: 39e95d9
+verdict_sha_of_head: 1861948
 
 Repo: /opt/data/workspace-operative/probe (main). Code commit `39e95d9`
 (pushed). Measurements 2026-12-30 13:20–14:05Z. Commands run with
