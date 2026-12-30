@@ -5,10 +5,12 @@ milestone: P39 — HOST CUTOVER (P39-02 deploy + T2/T3/T5)
 owner: operative=host
 reviewed_by: pending-review
 verdict: PASS
-verdict_sha_of_head: PENDING
-sha: PENDING
+verdict_sha_of_head: 5aa5235c8786f1b56bdc12ac911fc8a5fe55b6d0
+sha: 5aa5235c8786f1b56bdc12ac911fc8a5fe55b6d0
 open: radxa peer record needs listen ":7701" for server_role (relay.go:482 ListenAddr != "" ← peer record listen); that also makes peerManager attempt a downstream listener on :7701 → EADDRINUSE (gave up after 35 attempts in 15s); radxa-e54c client link is a systemd unit (radxa-e54c-agent.service), not a probe-relay container — the brief's T2 docker command found no such container
 ```
+
+**Commit:** 5aa5235c8786f1b56bdc12ac911fc8a5fe55b6d0
 
 # P39-07 — HOST CUTOVER for P39-02 (OVH + radxa deploy, T2/T3/T5)
 
