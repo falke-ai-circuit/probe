@@ -591,7 +591,7 @@ func TestP2108_BlackHoledHopBounded(t *testing.T) {
 	if chain.Failing.Error == "" {
 		t.Errorf("failing hop has no error text: %s", raw)
 	}
-	if elapsed > time.Second {
+	if elapsed > chainObserveTimeout+time.Second {
 		t.Errorf("chain endpoint took %v with a black-holed hop; bound is %v", elapsed, chainObserveTimeout)
 	}
 	t.Logf("bounded read answered in %v (per-hop bound %v)", elapsed, chainObserveTimeout)

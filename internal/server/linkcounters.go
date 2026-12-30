@@ -52,7 +52,12 @@ import (
 const (
 	// chainObserveTimeout bounds one hop's status read. Relays are observed in
 	// parallel, so the endpoint costs this bound once, not once per hop.
-	chainObserveTimeout = 300 * time.Millisecond
+	//
+	// P34-04: 300ms was measured against loopback only; a WAN relay status
+	// read (Hetzner, P23-06) measured 0.78-0.84s RTT and therefore read
+	// state=down with "context deadline exceeded". 2s covers that round trip
+	// with ~2.4x headroom while a black-holed hop still costs at most 2s.
+	chainObserveTimeout = 2 * time.Second
 
 	// chainStateUp / chainStateDown / chainStateDegraded reuse the vocabulary
 	// already in the tree (topology edges and agent rows), not a third one.
@@ -328,14 +333,15 @@ func (l *linkStat) listenAddr() string {
 // chainHop is one node on a path. State uses up/down/degraded; Error is present
 // exactly when the hop is not up.
 type chainHop struct {
-	ID       string        `json:"id"`
-	Role     string        `json:"role"` // "server" | "relay" | "agent"
-	State    string        `json:"state"`
-	Error    string        `json:"error,omitempty"`
-	Channels int           `json:"channels,omitempty"`
-	Link     *LinkCounters `json:"link,omitempty"` // counters for the link INTO this hop
-	Observed bool          `json:"observed"`       // false = last known, not read this request
-	LastSeen string        `json:"last_seen,omitempty"`
+	ID        string        `json:"id"`
+	Role      string        `json:"role"` // "server" | "relay" | "agent"
+	State     string        `json:"state"`
+	Error     string        `json:"error,omitempty"`
+	Channels  int           `json:"channels,omitempty"`
+	Transport string        `json:"transport,omitempty"` // P34-04: the hop's own reported upstream transport (relay status upstream.transport; e.g. "443")
+	Link      *LinkCounters `json:"link,omitempty"`      // counters for the link INTO this hop
+	Observed  bool          `json:"observed"`            // false = last known, not read this request
+	LastSeen  string        `json:"last_seen,omitempty"`
 }
 
 // chainFailing names the hop that broke the path. "degraded" without this is
@@ -382,6 +388,7 @@ type relayStatusDoc struct {
 	Upstream struct {
 		State     string `json:"state"`
 		LastError string `json:"last_error"`
+		Transport string `json:"transport"` // P34-04: relay's winning candidate port, e.g. "443"
 	} `json:"upstream"`
 	Downstream struct {
 		Listen   string            `json:"listen"`
@@ -541,6 +548,10 @@ func (s *Server) observeChains(lr liveRelay) []chainView {
 			h.Observed = false
 		}
 	} else if doc != nil {
+		// P34-04: the relay's own status names the transport that actually won
+		// its uplink (relay/status.go UpstreamStatus.Transport). Carry it into
+		// the chain hop so the chain view reports the same fact.
+		relayHop.Transport = doc.Upstream.Transport
 		nested = doc.Downstream.Nested
 		for _, n := range nested {
 			state := chainStateUp
