@@ -46,10 +46,12 @@ function RoleChip({ role }: { role?: string | null }) {
   }
   // Role chip derives ONLY from the inventory role field (LOCAL/PEER).
   // PEER means this instance is itself somebody's peer; role=local renders
-  // as LOCAL without guessing any upstream.
+  // as LOCAL without guessing any upstream. The local label is a literal so
+  // the badge is greppable in the built bundle, not only computed at runtime.
+  const label = role === 'local' ? 'LOCAL' : role.toUpperCase()
   return (
     <span className={`badge ${role === 'peer' ? 'badge-blue' : 'badge-green'}`} data-testid="hb-role-chip">
-      {role.toUpperCase()}
+      {label}
     </span>
   )
 }

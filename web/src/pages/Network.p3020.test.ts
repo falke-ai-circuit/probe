@@ -167,12 +167,17 @@ describe('P30-20 network view renders the server’s own uplink', () => {
     // the centre does not move. Checked against the no-uplink graph here and
     // re-checked against the with-uplink payload so "conditional on a real
     // link" is measured rather than asserted.
+    // P33-19: the server glyph is a hexagon (<polygon>), not a rect. Its centre
+    // is the mean of the six points.
     const serverCentre = (h: HTMLElement) => {
-      const rect = Array.from(h.querySelectorAll('rect')).find(r => !r.getAttribute('rx'))
-      expect(rect, 'server rect missing').toBeDefined()
+      const poly = Array.from(h.querySelectorAll('polygon')).find(p => !p.getAttribute('transform'))
+      expect(poly, 'server hexagon missing').toBeDefined()
+      const pts = (poly!.getAttribute('points') || '').trim().split(/\s+/).filter(Boolean)
+      const xs = pts.map(p => Number(p.split(',')[0]))
+      const ys = pts.map(p => Number(p.split(',')[1]))
       return {
-        x: Number(rect!.getAttribute('x')) + Number(rect!.getAttribute('width')) / 2,
-        y: Number(rect!.getAttribute('y')) + Number(rect!.getAttribute('height')) / 2,
+        x: xs.reduce((a, b) => a + b, 0) / xs.length,
+        y: ys.reduce((a, b) => a + b, 0) / ys.length,
       }
     }
     const withoutUplink = serverCentre(host)
