@@ -6,7 +6,7 @@ workflow: wf_probe1 / P34
 reviewed_by: reviewer
 verdict: PASS
 sha: 6111faa
-verdict_sha_of_head: 6111faa
+verdict_sha_of_head: 9b5f04d
 
 Repo: /opt/data/workspace-operative/probe (main). All commands 2026-12-30
 07:50–09:05Z.
