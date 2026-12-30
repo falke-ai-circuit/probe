@@ -7,6 +7,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 
 ### Added
 
+- **Radxa runs as a server, not a client** (P39-01/02/07): a relay registration may declare
+  `server_role`; `/api/v1/topology` types that relay node as `server` and the web keeps the
+  non-root server-typed peer plus its `server` root id; `mergeProof` folds the relay's forwarders
+  into it. Host cutover: the `radxa-e54c` probe-relay client (systemd `radxa-e54c-agent.service`)
+  is stopped/disabled and decommissioned, the peer is re-armed with `listen :7701`, and the
+  `dietpi-arr` child keeps working behind it (`exec` exit 0). Rollback = `systemctl enable --now
+  radxa-e54c-agent`.
+- **UI unified on the ANCHOR M13-01 design tokens** (P39-03/04/08): Inter + JetBrains Mono, one
+  `:root` colour set with no raw literals outside it, and a single `StyledSelect` (keyboard
+  ArrowDown/Enter/Escape) replacing 16 native selects across the pages; hover/focus glow unified.
+  The ANCHOR favicon set (svg/png/ico/shortcut/apple, `favicon.ico` 8025 B) is linked from
+  `web/index.html` and served as `image/vnd.microsoft.icon`. Deployed to OVH and radxa (P39-08):
+  `/favicon.ico` 200 `image/vnd.microsoft.icon` 8025 B, `assets/index-C49pRtEk.js` 371594 B.
+
 - **Peer relay wss CA** (P33-15): a peer record now carries an optional `ca_pem` (PEM text of the CA
   certificate, never a key) persisted in `default_peers[id].ca_pem`; `POST`/`PUT /api/v1/peers` accept it
   (garbage PEM and key material refused with `400 PEER_CA_INVALID`), the GET view shows it, and an omitted
