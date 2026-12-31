@@ -32,6 +32,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 
 ### Fixed
 
+- **Dashboard node menu is themed and offers open / remove / decommission** (P41-06): clicking a
+  topology node opens an `ActionMenu`/`StyledSelect`-token popover (`--menu-*`, no native `<select>`)
+  with actions by node type: peer servers open their window or remove the peer; relays can remove
+  the link; agents can open detail, reconfigure, remove (`DELETE /api/v1/agents/{id}`), or
+  decommission (typed confirm, `POST …/revoke` then `DELETE`). A 409 `AGENT_CONNECTED` /
+  `RELAY_CONNECTED` surfaces the typed code with a "disconnect it first" hint, and the answer
+  reports the endpoint that responded. Deleting a server/relay row also tears down the
+  forward-uplink wiring via `RetireForwarder`.
 - **Dashboard topology is force-directed and legible at default zoom** (P41-05): `topologyLayout.ts`
   now lays out every connected client and server with a deterministic force simulation (seeded,
   300 iterations, root pinned at the centre, no radial hop rings); the radial ring packer is gone

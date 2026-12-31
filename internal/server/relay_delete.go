@@ -199,6 +199,11 @@ func (s *Server) handleV1DeleteRelay(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("relay %s not found in relays or servers", relayID))
 		return
 	}
+	// P41-06: a server/relay decommission must also tear down this server's
+	// forward-uplink wiring; otherwise the deleted peer record can be re-adopted
+	// by an old link. RetireForwarder drops the live link without changing the
+	// configured target (forward_policy.go:367).
+	s.RetireForwarder()
 	s.auditPeer(relayID, "relay.deleted", "", map[string]any{
 		"policies_removed": policiesRemoved,
 	})

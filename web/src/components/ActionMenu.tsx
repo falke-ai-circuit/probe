@@ -1,5 +1,60 @@
 import { useState, useEffect, useRef, useLayoutEffect, ReactNode } from 'react'
 
+interface MenuSurfaceProps {
+  x: number
+  y: number
+  onClose: () => void
+  label?: string
+  children: ReactNode
+}
+
+/**
+ * MenuSurface — a click-anchored menu using the same `--menu-*` popover
+ * tokens as StyledSelect/`.kebab-menu-fixed`. Fixed position so the graph's
+ * overflow clip cannot cut it off; viewport-clamped; closes on outside click
+ * and Escape.
+ */
+export function MenuSurface({ x, y, onClose, label, children }: MenuSurfaceProps) {
+  const menuRef = useRef<HTMLDivElement>(null)
+  const [pos, setPos] = useState({ top: y, left: x })
+
+  useLayoutEffect(() => {
+    const MENU_WIDTH = 240
+    const MENU_HEIGHT = 280
+    const MARGIN = 8
+    const left = Math.max(MARGIN, Math.min(x, (typeof window !== 'undefined' ? window.innerWidth : 1024) - MENU_WIDTH - MARGIN))
+    const top = Math.max(MARGIN, Math.min(y, (typeof window !== 'undefined' ? window.innerHeight : 768) - MENU_HEIGHT - MARGIN))
+    setPos({ top, left })
+  }, [x, y])
+
+  useEffect(() => {
+    const onDoc = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) onClose()
+    }
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    document.addEventListener('mousedown', onDoc)
+    document.addEventListener('keydown', onEsc)
+    return () => {
+      document.removeEventListener('mousedown', onDoc)
+      document.removeEventListener('keydown', onEsc)
+    }
+  }, [onClose])
+
+  return (
+    <div
+      ref={menuRef}
+      className="kebab-menu-fixed graph-node-menu"
+      role="menu"
+      aria-label={label}
+      style={{ top: pos.top, left: pos.left }}
+    >
+      {children}
+    </div>
+  )
+}
+
 interface ActionMenuProps {
   children: (close: () => void) => ReactNode
   label?: string

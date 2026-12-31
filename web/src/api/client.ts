@@ -101,6 +101,10 @@ export const api = {
   getAgent: (id: string) => apiFetch<AgentRecord>(`/agents/${encodeURIComponent(id)}`),
   deleteAgent: (id: string) =>
     apiFetch<{ removed: string }>(`/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  revokeAgent: (id: string) =>
+    apiFetch<{ revoked: string }>(`/agents/${encodeURIComponent(id)}/revoke`, { method: 'POST', body: '{}' }),
+  deleteServer: (id: string) =>
+    apiFetch<{ removed: string; policies_removed?: number }>(`/servers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getAgentHealth: (id: string) => apiFetch<AgentRecord>(`/agents/${encodeURIComponent(id)}/health`),
   getAgentAudit: (id: string, limit = 200) =>
     apiFetch<AuditEntry[]>(`/agents/${encodeURIComponent(id)}/audit?limit=${limit}`),

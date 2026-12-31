@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { api } from '../api/client'
+import { api, ApiError, errorText } from '../api/client'
 import { Maximize2, Minimize2, RefreshCw, X } from 'lucide-react'
+import { MenuSurface } from './ActionMenu'
 import {
   computeLayout,
   dataFromRaw,
@@ -49,7 +50,7 @@ function persistZoom(z: number): void {
 
 function NodeShape({ node, onClick, onDragStart }: {
   node: PositionedNode
-  onClick: () => void
+  onClick: (e: React.MouseEvent) => void
   onDragStart: (e: React.MouseEvent) => void
 }) {
   const active = node.active !== false && node.connected
@@ -84,7 +85,7 @@ function NodeShape({ node, onClick, onDragStart }: {
       })
       .join(' ')
     return (
-      <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart}>
+      <g data-node-id={node.id} style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart}>
         <title>{node.id}</title>
         <polygon points={pts}
           fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
@@ -102,7 +103,7 @@ function NodeShape({ node, onClick, onDragStart }: {
     // named" must not read as "absent" (P30-20).
     const s = 24
     return (
-      <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart}>
+      <g data-node-id={node.id} style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart}>
         <title>{node.id}</title>
         <rect x={node.x - s} y={node.y - s} width={s * 2} height={s * 2} rx={4}
           fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
@@ -122,7 +123,7 @@ function NodeShape({ node, onClick, onDragStart }: {
   // core reuses the node's own colour, so no new colour enters the graph.
   const r = 22
   return (
-    <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart} data-node-kind="client">
+    <g data-node-id={node.id} style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart} data-node-kind="client">
       <title>{node.id}</title>
       <circle cx={node.x} cy={node.y} r={r} fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
         style={{ filter: `drop-shadow(${glow})` }} />
@@ -172,6 +173,10 @@ export function TopologyGraph({ data: externalData, zoom: zoomProp }: {
   const dragState = useRef<{ type: 'pan' | 'node'; id?: string; startX: number; startY: number; origX?: number; origY?: number } | null>(null)
   const [nodeOverrides, setNodeOverrides] = useState<Record<string, { x: number; y: number }>>({})
   const [selectedNode, setSelectedNode] = useState<TopologyNode | null>(null)
+  const [nodeMenu, setNodeMenu] = useState<{ node: TopologyNode; x: number; y: number } | null>(null)
+  const [menuBusy, setMenuBusy] = useState(false)
+  const [menuResult, setMenuResult] = useState<{ ok: boolean; text: string } | null>(null)
+  const [confirmDecommission, setConfirmDecommission] = useState<string | null>(null)
   const [reconfigureUrl, setReconfigureUrl] = useState('')
   const [reconfigureToken, setReconfigureToken] = useState('')
   const [reconfigureResult, setReconfigureResult] = useState('')
@@ -251,21 +256,94 @@ export function TopologyGraph({ data: externalData, zoom: zoomProp }: {
 
   const nodeById = (id: string) => positionedNodes.find(n => n.id === id)
 
-  const handleNodeClick = (id: string) => {
-    if (id === data?.server.id) {
-      // Server node clicked — open reconfigure-all dialog
-      setShowReconfigureAll(true)
-      setReconfigureUrl('')
-      setReconfigureResult('')
-      return
+  const handleNodeClick = (node: TopologyNode, e: React.MouseEvent) => {
+    e.stopPropagation()
+    setNodeMenu({ node, x: e.clientX, y: e.clientY })
+    setMenuResult(null)
+    setConfirmDecommission(null)
+    setMenuBusy(false)
+  }
+
+  const closeNodeMenu = () => {
+    if (!menuBusy) setNodeMenu(null)
+  }
+
+  const removeNodeLocally = (id: string) => {
+    setData(prev => prev ? {
+      ...prev,
+      relays: prev.relays.filter(n => n.id !== id),
+      agents: prev.agents.filter(n => n.id !== id),
+    } : prev)
+    if (externalData === undefined) fetchTopology()
+  }
+
+  const actionPath = (node: TopologyNode, method: 'DELETE' | 'POST', suffix = '') =>
+    `${method === 'DELETE' ? 'DELETE' : 'POST'} /api/v1/${node.type === 'relay' || node.type === 'server' ? 'servers' : 'agents'}/${encodeURIComponent(node.id)}${suffix}`
+
+  const actionFailure = (method: 'DELETE' | 'POST', node: TopologyNode, e: unknown, suffix = '') => {
+    const code = e instanceof ApiError
+      ? e.code
+      : (typeof e === 'object' && e !== null && 'code' in e ? String((e as { code?: unknown }).code ?? '') : '')
+    const hint = code === 'AGENT_CONNECTED' || code === 'RELAY_CONNECTED'
+      ? ' — disconnect it first, then retry'
+      : ''
+    return `${actionPath(node, method, suffix)} failed: ${errorText(e)}${hint}`
+  }
+
+  const handleRemoveNode = async (node: TopologyNode) => {
+    setMenuBusy(true)
+    setMenuResult(null)
+    try {
+      if (node.type === 'relay' || node.type === 'server') await api.deleteServer(node.id)
+      else await api.deleteAgent(node.id)
+      removeNodeLocally(node.id)
+      setMenuResult({ ok: true, text: `${actionPath(node, 'DELETE')} → 200` })
+    } catch (e) {
+      setMenuResult({ ok: false, text: actionFailure('DELETE', node, e) })
+    } finally {
+      setMenuBusy(false)
     }
-    // Agent/relay node clicked — open edit dialog
-    const node = [...(data?.agents || []), ...(data?.relays || [])].find(n => n.id === id)
-    if (node) {
-      setSelectedNode(node)
-      setReconfigureUrl('')
-      setReconfigureResult('')
+  }
+
+  const handleDecommissionAgent = async (node: TopologyNode) => {
+    if (confirmDecommission !== node.name && confirmDecommission !== node.id) return
+    setMenuBusy(true)
+    setMenuResult(null)
+    let text = ''
+    try {
+      await api.revokeAgent(node.id)
+      text = `${actionPath(node, 'POST', '/revoke')} → 200`
+      await api.deleteAgent(node.id)
+      text += `; ${actionPath(node, 'DELETE')} → 200`
+      removeNodeLocally(node.id)
+      setMenuResult({ ok: true, text })
+    } catch (e) {
+      const failed = text
+        ? `${text}; ${actionFailure(text.includes('/revoke') ? 'DELETE' : 'POST', node, e, text.includes('/revoke') ? '' : '/revoke')}`
+        : actionFailure('POST', node, e, '/revoke')
+      setMenuResult({ ok: false, text: failed })
+    } finally {
+      setMenuBusy(false)
     }
+  }
+
+  const openNodeDetail = (node: TopologyNode) => {
+    setNodeMenu(null)
+    navigate(`/agents/${encodeURIComponent(node.id)}`)
+  }
+
+  const openReconfigureAgent = (node: TopologyNode) => {
+    setNodeMenu(null)
+    setSelectedNode(node)
+    setReconfigureUrl('')
+    setReconfigureResult('')
+  }
+
+  const openReconfigureAll = () => {
+    setNodeMenu(null)
+    setShowReconfigureAll(true)
+    setReconfigureUrl('')
+    setReconfigureResult('')
   }
 
   const handleReconfigureAgent = async () => {
@@ -436,13 +514,98 @@ export function TopologyGraph({ data: externalData, zoom: zoomProp }: {
               <NodeShape
                 key={n.id}
                 node={n}
-                onClick={() => handleNodeClick(n.id)}
+                onClick={(e) => handleNodeClick(n, e)}
                 onDragStart={e => handleMouseDown(e, n.id)}
               />
             ))}
           </g>
         </svg>
       )}
+
+      {/* P41-06 — click-a-node action menu. Same --menu-* tokens as
+          StyledSelect/ActionMenu; no native select anywhere in the graph. */}
+      {nodeMenu && (() => {
+        const nm = nodeMenu.node
+        const display = clientDisplayName(nm)
+        const isRoot = nm.id === data?.server.id
+        const isServer = nm.type === 'server' || nm.server_role === true
+        const isRelay = nm.type === 'relay'
+        const isAgent = !isRoot && !isServer && !isRelay
+        return (
+          <MenuSurface x={nodeMenu.x} y={nodeMenu.y} onClose={closeNodeMenu} label={`${display} actions`}>
+            <div className="graph-menu-title" title={nm.id}>
+              <strong title={nm.id}>{display}</strong>
+              <span className="graph-menu-kind">{isRoot ? 'this server' : (isServer ? 'server' : (isRelay ? 'relay' : 'client'))}</span>
+            </div>
+            {isRoot && (
+              <button className="graph-menu-item" disabled={menuBusy} onClick={openReconfigureAll}>
+                Reconfigure All Agents…
+              </button>
+            )}
+            {!isRoot && isServer && (
+              <>
+                <button className="graph-menu-item" disabled={menuBusy} onClick={() => openNodeDetail(nm)}>
+                  Open Server Window
+                </button>
+                <button className="graph-menu-item is-danger" disabled={menuBusy} onClick={() => handleRemoveNode(nm)}>
+                  Remove Server
+                </button>
+              </>
+            )}
+            {isRelay && (
+              <button className="graph-menu-item is-danger" disabled={menuBusy} onClick={() => handleRemoveNode(nm)}>
+                Remove Relay
+              </button>
+            )}
+            {isAgent && (
+              <>
+                <button className="graph-menu-item" disabled={menuBusy} onClick={() => openNodeDetail(nm)}>
+                  Open Agent Detail
+                </button>
+                <button className="graph-menu-item" disabled={menuBusy} onClick={() => openReconfigureAgent(nm)}>
+                  Reconfigure Agent…
+                </button>
+                <button className="graph-menu-item is-danger" disabled={menuBusy} onClick={() => handleRemoveNode(nm)}>
+                  Remove Agent
+                </button>
+                <button className="graph-menu-item is-danger" disabled={menuBusy} onClick={() => setConfirmDecommission('')}>
+                  Decommission Agent
+                </button>
+              </>
+            )}
+            {isAgent && confirmDecommission !== null && (
+              <div className="graph-menu-confirm">
+                <div className="graph-menu-hint">
+                  Decommission revokes the agent identity, then deletes the row. Type&nbsp;
+                  <span className="mono" title={nm.id}>{display}</span> to confirm.
+                </div>
+                <input
+                  className="input"
+                  aria-label="Decommission confirmation"
+                  placeholder={display}
+                  value={confirmDecommission}
+                  onChange={e => setConfirmDecommission(e.target.value)}
+                />
+                <button
+                  className="graph-menu-item is-danger"
+                  disabled={menuBusy || (confirmDecommission !== display && confirmDecommission !== nm.id)}
+                  onClick={() => handleDecommissionAgent(nm)}
+                >
+                  Confirm Decommission
+                </button>
+                <button className="graph-menu-item" disabled={menuBusy} onClick={() => setConfirmDecommission(null)}>
+                  Cancel
+                </button>
+              </div>
+            )}
+            {menuResult && (
+              <div role="status" className={`graph-menu-result${menuResult.ok ? '' : ' is-error'}`}>
+                {menuResult.text}
+              </div>
+            )}
+          </MenuSurface>
+        )
+      })()}
 
       {/* Agent edit dialog */}
       {selectedNode && (
