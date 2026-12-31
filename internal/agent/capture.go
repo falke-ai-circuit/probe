@@ -288,16 +288,29 @@ func (a *Agent) handleCapture(env protocol.Envelope) protocol.Envelope {
 	} else {
 		probe, pref, refusal := a.openContextDisplay(env, "capture", params.Context, params.Window)
 		if refusal != nil {
-			return *refusal
+			// P41-11: on a headless Linux host the X11 open is refused before a
+			// frame is read. Fall back to the console framebuffer when one is
+			// readable, but only for the default (no explicit non-X context)
+			// screen/region request; window capture still needs X11 geometry.
+			if params.Context == nil && kind != "window" {
+				if fb, fbref, ok := a.framebufferCaptureBackend(params); ok {
+					seam, ref = fb, fbref
+				} else {
+					return *refusal
+				}
+			} else {
+				return *refusal
+			}
+		} else {
+			s, ok := probe.(captureSeam)
+			if !ok {
+				// A display seam that cannot produce pixels: the honest answer is
+				// the §11 501, not a capture synthesised from something else.
+				probe.Close()
+				return noBackend(env, "capture")
+			}
+			seam, ref = s, pref
 		}
-		s, ok := probe.(captureSeam)
-		if !ok {
-			// A display seam that cannot produce pixels: the honest answer is
-			// the §11 501, not a capture synthesised from something else.
-			probe.Close()
-			return noBackend(env, "capture")
-		}
-		seam, ref = s, pref
 	}
 	defer seam.Close()
 

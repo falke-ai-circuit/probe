@@ -351,6 +351,9 @@ type Agent struct {
 	// Nil means the build decides (X11 on linux, platform CaptureDisplay
 	// elsewhere); a test sets it to drive the platform path on any host.
 	capturePlatform func() bool
+	// captureFB overrides the Linux framebuffer availability probe. Nil means
+	// probe /dev/fb0; a test sets it to drive the framebuffer path on any host.
+	captureFB func() bool
 	// clickWindow is this agent's effective double-click interval, resolved
 	// once at construction from Config.DoubleClickMS. The gesture's spacing is
 	// derived from it (clickSpacing), so a seat configured below the 400 ms

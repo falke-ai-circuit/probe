@@ -32,6 +32,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 
 ### Fixed
 
+- **Headless Linux capture has a real backend and capability truth holds** (P41-11):
+  a Linux agent with no X11 display now falls back to the kernel console framebuffer
+  (`/dev/fb0`, 16/32 bpp) for screen/region capture instead of refusing every call;
+  capability advertisement includes `capture` only when X11 or the framebuffer is readable,
+  so a host with neither drops `capture` and the server gate answers the typed
+  `409 CAPABILITY_MISSING` instead of dispatching into a transport-level 501.
 - **PROBE favicon is the owner-supplied green broken-ring mark** (P42-01): the P41-10
   generated cyan P is retired. `web/public/favicon.svg` is now a clean vector redraw
   of the source image — a neon-green broken ring with an inner curved stroke, a soft

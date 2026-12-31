@@ -46,11 +46,14 @@ func (a *Agent) captureAvailable() bool {
 		return a.plat != nil
 	}
 	probe, _, refusal := a.openContextDisplay(protocol.Envelope{}, "capture", nil, "")
-	if refusal != nil || probe == nil {
-		return false
+	if refusal == nil && probe != nil {
+		_ = probe.Close()
+		return true
 	}
-	_ = probe.Close()
-	return true
+	// P41-11: a headless Linux host may still have a usable console
+	// framebuffer. Advertise capture when that backend can produce a frame;
+	// hosts with neither X11 nor /dev/fb0 drop capture and get the 409 gate.
+	return a.framebufferCaptureAvailable()
 }
 
 // platformCaptureSeam adapts Platform.CaptureDisplay to captureSeam.

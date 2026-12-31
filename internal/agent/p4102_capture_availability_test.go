@@ -43,6 +43,7 @@ func TestP41_02_CaptureAvailability(t *testing.T) {
 		t.Setenv("DISPLAY", ":99")
 		a := &Agent{}
 		a.openDisplay = func(int) (windowProbe, error) { return nil, errors.New("no X display") }
+		a.captureFB = func() bool { return false }
 		if hasCapabilityForP4102(a.advertisedCapabilities(), "capture") {
 			t.Fatalf("capabilities = %v, want capture absent when the display seam is unavailable", a.advertisedCapabilities())
 		}
