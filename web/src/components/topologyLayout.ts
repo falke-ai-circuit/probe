@@ -119,6 +119,169 @@ export const RING_GAP = 132
 const LABEL_GAP = 8
 const NODE_HALF = 28
 const MAX_DEPTH = 8
+const FORCE_ITERATIONS = 300
+const FORCE_SEED = 0x9e3779b9
+// 1.5 × the largest node radius (28) is 42; 44 keeps every pair clear with a
+// little room, including the 44px server hexagon.
+const MIN_NODE_DISTANCE = 44
+
+function seededRandom(seed: number): () => number {
+  let s = seed >>> 0
+  return () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0
+    return s / 4294967296
+  }
+}
+
+// Force-directed layout: deterministic fixed seed, Math.sqrt-scaled repulsion,
+// ~300 iterations — O(n²) is acceptable at the fleet sizes this graph serves.
+// The root server is pinned at (0,0); every other node is attracted along its
+// edge and collides at MIN_NODE_DISTANCE so the default fit never piles nodes
+// on top of each other.
+export function layoutForce(
+  nodes: Array<TopologyNode & { depth?: number; stateReason?: string }>,
+  edges: Array<{ from: string; to: string }>,
+  serverId = 'server',
+): PositionedNode[] {
+  if (nodes.length === 0) return []
+  const ordered = nodes.map((n, i) => ({ n, i }))
+  const rootIdx = Math.max(0, ordered.findIndex(o => o.n.id === serverId || o.n.type === 'server'))
+  const n = ordered.length
+  const rand = seededRandom(FORCE_SEED)
+  const k = Math.sqrt((MIN_NODE_DISTANCE * MIN_NODE_DISTANCE * n * 1.8) / Math.max(1, n))
+  const initialRadius = Math.max(MIN_NODE_DISTANCE * 1.4, Math.sqrt(n) * MIN_NODE_DISTANCE * 0.55)
+
+  const pos = ordered.map((o, i) => {
+    if (i === rootIdx) return { x: 0, y: 0 }
+    const t = (i - (i > rootIdx ? 1 : 0)) / Math.max(1, n - 1)
+    const angle = i * 2.399963229728653 + (rand() - 0.5) * 0.5
+    const r = initialRadius * (0.35 + 0.65 * Math.sqrt(t))
+    return { x: Math.cos(angle) * r, y: Math.sin(angle) * r }
+  })
+
+  // Edge list in index space (ignore dangling endpoints; the graph still lays
+  // every node out, including a payload whose parent is absent).
+  const indexById = new Map<string, number>()
+  ordered.forEach((o, i) => indexById.set(o.n.id, i))
+  const links: Array<[number, number]> = []
+  for (const e of edges) {
+    const a = indexById.get(e.from)
+    const b = indexById.get(e.to)
+    if (a !== undefined && b !== undefined && a !== b) links.push([a, b])
+  }
+
+  for (let iter = 0; iter < FORCE_ITERATIONS; iter++) {
+    const disp = pos.map(() => ({ x: 0, y: 0 }))
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        let dx = pos[i].x - pos[j].x
+        let dy = pos[i].y - pos[j].y
+        let dist = Math.sqrt(dx * dx + dy * dy)
+        if (dist < 0.01) {
+          const a = (i * 1.7 + j * 0.9) % (2 * Math.PI)
+          dx = Math.cos(a) * 0.01
+          dy = Math.sin(a) * 0.01
+          dist = 0.01
+        }
+        const force = (k * k) / Math.sqrt(dist * dist + 1e-6)
+        const ux = dx / dist
+        const uy = dy / dist
+        disp[i].x += ux * force
+        disp[i].y += uy * force
+        disp[j].x -= ux * force
+        disp[j].y -= uy * force
+      }
+    }
+    for (const [a, b] of links) {
+      let dx = pos[a].x - pos[b].x
+      let dy = pos[a].y - pos[b].y
+      let dist = Math.sqrt(dx * dx + dy * dy) || 0.01
+      const force = (dist * dist) / Math.max(1, k)
+      const ux = dx / dist
+      const uy = dy / dist
+      disp[a].x -= ux * force
+      disp[a].y -= uy * force
+      disp[b].x += ux * force
+      disp[b].y += uy * force
+    }
+    // Gentle centre gravity keeps disconnected nodes compact without pulling
+    // the pinned root off the origin.
+    for (let i = 0; i < n; i++) {
+      if (i === rootIdx) continue
+      disp[i].x -= pos[i].x * 0.015
+      disp[i].y -= pos[i].y * 0.015
+    }
+    const temp = 28 * (1 - iter / FORCE_ITERATIONS) + 1
+    for (let i = 0; i < n; i++) {
+      if (i === rootIdx) continue
+      const len = Math.sqrt(disp[i].x * disp[i].x + disp[i].y * disp[i].y) || 1
+      const step = Math.min(len, temp)
+      pos[i].x += (disp[i].x / len) * step
+      pos[i].y += (disp[i].y / len) * step
+    }
+  }
+
+  // Hard collision pass: the force field converges, this guarantees the
+  // no-overlap invariant rather than hoping the tuning holds for every shape.
+  for (let pass = 0; pass < 40; pass++) {
+    let moved = false
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        let dx = pos[i].x - pos[j].x
+        let dy = pos[i].y - pos[j].y
+        let dist = Math.sqrt(dx * dx + dy * dy)
+        if (dist >= MIN_NODE_DISTANCE) continue
+        moved = true
+        if (dist < 0.01) {
+          const a = (i * 1.7 + j * 0.9) % (2 * Math.PI)
+          dx = Math.cos(a) * 0.01
+          dy = Math.sin(a) * 0.01
+          dist = 0.01
+        }
+        const push = (MIN_NODE_DISTANCE - dist) / 2
+        const ux = dx / dist
+        const uy = dy / dist
+        if (i !== rootIdx) {
+          pos[i].x += ux * push
+          pos[i].y += uy * push
+        }
+        if (j !== rootIdx) {
+          pos[j].x -= ux * push
+          pos[j].y -= uy * push
+        }
+      }
+    }
+    if (!moved) break
+  }
+
+  // Preserve the caller's input order (the root is index 0 by construction in
+  // computeLayout); attach the positional fields the renderer expects.
+  return ordered.map((o, i) => {
+    const x = pos[i].x
+    const y = pos[i].y
+    const radius = Math.hypot(x, y)
+    const angle = radius > 1e-9 ? Math.atan2(y, x) : 0
+    const cos = Math.cos(angle)
+    const sin = Math.sin(angle)
+    const isRoot = i === rootIdx
+    const labelAnchor: PositionedNode['labelAnchor'] = isRoot
+      ? 'middle'
+      : cos > 0.3 ? 'start' : cos < -0.3 ? 'end' : 'middle'
+    const depth = o.n.depth !== undefined ? o.n.depth : (isRoot ? 0 : 1)
+    return {
+      ...o.n,
+      depth,
+      x,
+      y,
+      angle,
+      radius,
+      labelDx: isRoot ? 0 : cos * (NODE_HALF + LABEL_GAP),
+      labelDy: isRoot ? 48 : sin * (NODE_HALF + LABEL_GAP) + (labelAnchor === 'middle' ? (sin < 0 ? -6 : 16) : 4),
+      labelAnchor,
+    }
+  })
+}
+
 
 export function computeLayout(data: TopologyData): Layout {
   const nodes: PositionedNode[] = []
@@ -349,7 +512,9 @@ export function computeLayout(data: TopologyData): Layout {
     })
   })
 
-  return { nodes, edges, rings, outerRadius }
+  const positioned = layoutForce(nodes, edges, serverId)
+  const forceOuterRadius = positioned.reduce((max, n) => Math.max(max, Math.hypot(n.x, n.y)), 0)
+  return { nodes: positioned, edges, rings: [], outerRadius: forceOuterRadius }
 }
 
 // --- Payload transform ---

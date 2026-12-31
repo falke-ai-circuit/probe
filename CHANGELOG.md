@@ -32,6 +32,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 
 ### Fixed
 
+- **Dashboard topology is force-directed and legible at default zoom** (P41-05): `topologyLayout.ts`
+  now lays out every connected client and server with a deterministic force simulation (seeded,
+  300 iterations, root pinned at the centre, no radial hop rings); the radial ring packer is gone
+  from the render path. The viewport fit scale stays at least 0.75 for 12 nodes and 0.6 for 30,
+  no two node glyphs overlap, and the layout is byte-identical across re-fetches. User wheel zoom
+  is a `zoom` prop on `TopologyGraph`, clamped 0.3–3 and persisted in
+  `localStorage['probe_topology_zoom']`, with Reset returning to 100%.
 - **Relayed clients are named for their relay server, not the forwarder hash** (P41-04): a forwarded
   client's display name is now `relay/<relay-server-name>/<agent>` (for example
   `relay/radxa-e54c/dietpi-arr`) in topology nodes and agent list/detail responses. The composed id

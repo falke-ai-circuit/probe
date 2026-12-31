@@ -21,6 +21,29 @@ const FIT_MARGIN = 24
 const RING_LABEL_ROOM = 76
 // panel height when not fullscreen (the canvas is measured, this is its box)
 const DEFAULT_HEIGHT = 340
+const ZOOM_STORAGE_KEY = 'probe_topology_zoom'
+
+function clampZoom(z: number): number {
+  return Math.max(0.3, Math.min(3, Number.isFinite(z) ? z : 1))
+}
+
+function readStoredZoom(): number {
+  try {
+    if (typeof localStorage === 'undefined') return 1
+    const raw = Number(localStorage.getItem(ZOOM_STORAGE_KEY))
+    return Number.isFinite(raw) && raw > 0 ? clampZoom(raw) : 1
+  } catch {
+    return 1
+  }
+}
+
+function persistZoom(z: number): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(ZOOM_STORAGE_KEY, String(z))
+  } catch {
+    // storage unavailable (private mode / SSR) — zoom still works in-memory
+  }
+}
 
 // --- Node shape renderers ---
 
@@ -118,17 +141,32 @@ function NodeShape({ node, onClick, onDragStart }: {
 
 // --- Main component ---
 
-export function TopologyGraph({ data: externalData }: {
+export function TopologyGraph({ data: externalData, zoom: zoomProp }: {
   // Optional pre-fetched topology. When given, the component stops its own
   // polling and renders the caller's data instead — existing consumers that
   // pass nothing keep the default self-fetch behaviour.
   data?: TopologyData | null
+  // Optional user zoom (1 = fit). When omitted, the component keeps its own
+  // state and persists it per user under probe_topology_zoom.
+  zoom?: number
 } = {}) {
   const navigate = useNavigate()
   const [data, setData] = useState<TopologyData | null>(null)
   const [error, setError] = useState('')
   const [fullscreen, setFullscreen] = useState(false)
-  const [zoom, setZoom] = useState(1)
+  const [zoom, setZoomState] = useState(() => clampZoom(zoomProp ?? readStoredZoom()))
+  useEffect(() => {
+    if (zoomProp !== undefined) setZoomState(clampZoom(zoomProp))
+  }, [zoomProp])
+  const setZoom = (next: number | ((z: number) => number)) => {
+    setZoomState(prev => {
+      const raw = typeof next === 'function' ? next(prev) : next
+      const z = clampZoom(raw)
+      persistZoom(z)
+      return z
+    })
+  }
+  useEffect(() => { persistZoom(zoom) }, [zoom])
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const containerRef = useRef<HTMLDivElement>(null)
   const dragState = useRef<{ type: 'pan' | 'node'; id?: string; startX: number; startY: number; origX?: number; origY?: number } | null>(null)

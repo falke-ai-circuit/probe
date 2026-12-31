@@ -15,7 +15,7 @@ import { TopologyGraph, type TopologyData } from './TopologyGraph'
 
 // The component's prop type comes from a defaulted destructure; cast to the
 // explicit FC shape for createElement. The runtime contract is identical.
-const Graph = TopologyGraph as unknown as FC<{ data?: TopologyData | null }>
+const Graph = TopologyGraph as unknown as FC<{ data?: TopologyData | null; zoom?: number }>
 
 const data: TopologyData = {
   server: { id: 'srv', name: 'operator', version: '1.20.4', connected: true, active: true },
@@ -74,8 +74,8 @@ describe('D — the component still renders what it rendered before', () => {
     // carry rx=4.
     expect(count(html, /<rect(?![^>]*rx=)[^>]*stroke-width="2"/g)).toBe(0)
     expect(count(html, /<circle[^>]*stroke-width="2"/g)).toBe(2) // two agents
-    // Hop rings are separate circles (one per depth), unfilled and un-stroked-width-2.
-    expect(count(html, /<circle[^>]*stroke-dasharray="2,6"/g)).toBe(2)
+    // P41-05: force-directed layout has no radial hop rings.
+    expect(count(html, /<circle[^>]*stroke-dasharray="2,6"/g)).toBe(0)
   })
 
   it('keeps the connected / inactive distinction', () => {
@@ -98,10 +98,14 @@ describe('D — the component still renders what it rendered before', () => {
     expect(count(html, /<line[^>]*stroke-dasharray="none"/g)).toBeGreaterThanOrEqual(1)
   })
 
-  it('renders the hop rings with their captions', () => {
+  it('renders the force-directed graph with every node and no radial hop rings', () => {
     const html = render()
-    expect(html).toContain('1 hop')
-    expect(html).toContain('2 hops')
+    expect(html).not.toContain('1 hop')
+    expect(html).not.toContain('2 hops')
+    // four non-root nodes: two relays + two agents
+    expect(count(html, /<circle[^>]*stroke-width="2"/g)).toBe(2)
+    expect(count(html, /<rect[^>]*rx="4"/g)).toBe(2)
+    expect(count(html, /<polygon/g)).toBe(1)
   })
 
   it('keeps the pan/zoom transform and the zoom controls', () => {
@@ -110,6 +114,23 @@ describe('D — the component still renders what it rendered before', () => {
     expect(html).toMatch(/scale\(/)
     expect(html).toContain('Reset')
     expect(html).toContain('100%')
+  })
+
+  it('persists user zoom under probe_topology_zoom and honors the zoom prop', () => {
+    localStorage.setItem('probe_topology_zoom', '1.5')
+    const html = render()
+    expect(html).toContain('150%')
+    localStorage.removeItem('probe_topology_zoom')
+
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const r = createRoot(host)
+    act(() => {
+      r.render(createElement(MemoryRouter, null, createElement(Graph, { data, zoom: 1.25 })))
+    })
+    expect(host.innerHTML).toContain('125%')
+    act(() => r.unmount())
+    host.remove()
   })
 
   it('renders a lone server without crashing and without NaN', () => {
