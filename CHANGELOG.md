@@ -37,7 +37,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
   (`/dev/fb0`, 16/32 bpp) for screen/region capture instead of refusing every call;
   capability advertisement includes `capture` only when X11 or the framebuffer is readable,
   so a host with neither drops `capture` and the server gate answers the typed
-  `409 CAPABILITY_MISSING` instead of dispatching into a transport-level 501.
+  `409 CAPABILITY_MISSING` instead of dispatching into a transport-level 501. The
+  pure-Go X11 setup request now pads the auth protocol name and data to 4-byte
+  boundaries as the X11 spec requires, so an existing Xwayland display answers
+  instead of hanging the capability probe.
 - **PROBE favicon is the owner-supplied green broken-ring mark** (P42-01): the P41-10
   generated cyan P is retired. `web/public/favicon.svg` is now a clean vector redraw
   of the source image — a neon-green broken ring with an inner curved stroke, a soft

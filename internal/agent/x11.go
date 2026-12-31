@@ -88,14 +88,20 @@ func (x *x11Conn) Close() error { return x.c.Close() }
 // Xvfb substrate is started with.
 func (x *x11Conn) handshake(num int) error {
 	name, data := xauthorityCookie(num)
-	req := make([]byte, 12+len(name)+len(data))
+	// X11 setup request: the auth protocol name and auth data are each
+	// padded to a 4-byte boundary. Xvfb tolerated the unpadded form, but
+	// Xwayland waits for the 2 pad bytes after the 18-byte name and never
+	// answers — a real DISPLAY therefore hung the capability probe.
+	namePad := (4 - len(name)%4) % 4
+	dataPad := (4 - len(data)%4) % 4
+	req := make([]byte, 12+len(name)+namePad+len(data)+dataPad)
 	req[0] = 'l' // little-endian
 	binary.LittleEndian.PutUint16(req[2:4], 11)
 	binary.LittleEndian.PutUint16(req[4:6], 0)
 	binary.LittleEndian.PutUint16(req[6:8], uint16(len(name)))
 	binary.LittleEndian.PutUint16(req[8:10], uint16(len(data)))
 	copy(req[12:], name)
-	copy(req[12+len(name):], data)
+	copy(req[12+len(name)+namePad:], data)
 	if _, err := x.c.Write(req); err != nil {
 		return err
 	}
