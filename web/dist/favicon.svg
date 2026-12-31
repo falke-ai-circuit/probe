@@ -1,19 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="PROBE">
-  <!-- P42-01: PROBE's owner-supplied mark redrawn as vector: a neon-green
-       broken ring (one upper-left gap) with an inner curved stroke/spiral on a
-       near-black tile, plus an SVG Gaussian glow. P41-10 cyan P is retired. -->
+  <!-- P42-01R: PROBE favicon — transparent canvas, no tile or background shape.
+       A neon-green broken ring and inner curved stroke with a green Gaussian
+       glow (owner correction 2026-12-31: transparent bg, glowy green radar). -->
   <defs>
-    <radialGradient id="probe-tile" cx="50%" cy="50%" r="65%">
-      <stop offset="0" stop-color="#0f2c1c"/>
-      <stop offset="1" stop-color="#040a06"/>
-    </radialGradient>
-    <filter id="probe-glow" x="-20%" y="-20%" width="140%" height="140%">
-      <feGaussianBlur in="SourceGraphic" stdDeviation="1.4" result="wide"/>
+    <filter id="probe-glow" x="-30%" y="-30%" width="160%" height="160%" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="2.6" result="wide"/>
       <feColorMatrix in="wide" type="matrix"
-        values="0 0 0 0 0.18  0 0 0 0 1  0 0 0 0 0.29  0 0 0 0.49 0" result="wideGreen"/>
-      <feGaussianBlur in="SourceGraphic" stdDeviation="0.5" result="tight"/>
+        values="0 0 0 0 0.0  0 0 0 0 1  0 0 0 0 0.25  0 0 0 0.55 0" result="wideGreen"/>
+      <feGaussianBlur in="SourceGraphic" stdDeviation="0.85" result="tight"/>
       <feColorMatrix in="tight" type="matrix"
-        values="0 0 0 0 0.55  0 0 0 0 1  0 0 0 0 0.46  0 0 0 0.68 0" result="tightGreen"/>
+        values="0 0 0 0 0.10  0 0 0 0 1  0 0 0 0 0.35  0 0 0 0.75 0" result="tightGreen"/>
       <feMerge>
         <feMergeNode in="wideGreen"/>
         <feMergeNode in="tightGreen"/>
@@ -21,9 +17,10 @@
       </feMerge>
     </filter>
   </defs>
-  <rect x="0.6" y="0.6" width="62.8" height="62.8" rx="9.4" fill="url(#probe-tile)" stroke="#3a9a5c" stroke-width="2.0"/>
-  <g fill="none" stroke="#9dff84" stroke-linecap="round" stroke-linejoin="round" filter="url(#probe-glow)">
-    <path d="M 21.2 11.9 A 23 23 0 1 1 9.4 28.0" stroke-width="5.6"/>
-    <path d="M 29.1 42.8 A 11.2 11.2 0 1 1 42.8 34.9" stroke-width="5.2"/>
+  <g fill="none" stroke="#2dff70" stroke-linecap="round" stroke-linejoin="round" filter="url(#probe-glow)">
+    <g transform="translate(32 32) scale(0.94) translate(-32 -32)">
+      <path d="M 21.2 11.9 A 23 23 0 1 1 9.4 28.0" stroke-width="5.6"/>
+      <path d="M 29.1 42.8 A 11.2 11.2 0 1 1 42.8 34.9" stroke-width="5.2"/>
+    </g>
   </g>
 </svg>

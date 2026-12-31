@@ -18,11 +18,14 @@ const ASSETS = [
 // (replacing the P41-10 cyan P). Raster files are copied into web/dist at build
 // time and the built index must link every one of them.
 describe('P42-01 — PROBE favicon set', () => {
-  it('ships all six PROBE assets in web/public and web/dist', () => {
+  it('ships all six PROBE assets byte-identical in web/public and web/dist', () => {
     for (const asset of ASSETS) {
       for (const dir of [PUBLIC, DIST]) {
         expect(statSync(resolve(dir, asset)).size, `${dir}/${asset}`).toBeGreaterThan(0)
       }
+      const pub = readFileSync(resolve(PUBLIC, asset))
+      const dist = readFileSync(resolve(DIST, asset))
+      expect(Buffer.compare(pub, dist), `${asset} public != dist`).toBe(0)
     }
   })
 
@@ -37,13 +40,18 @@ describe('P42-01 — PROBE favicon set', () => {
     expect(dist).not.toContain('ANCHOR')
   })
 
-  it('is the owner green broken-ring mark, not ANCHOR or the cyan P', () => {
+  it('is the transparent green glowing broken-ring mark, not a tile or cyan P', () => {
     const svg = readFileSync(resolve(PUBLIC, 'favicon.svg'), 'utf8')
     expect(svg).toContain('aria-label="PROBE"')
     expect(svg).not.toContain('ANCHOR')
     expect(svg).not.toContain('anchor')
     expect(svg).toContain('id="probe-glow"')
-    expect(svg).toContain('stroke="#9dff84"')
+    expect(svg).toContain('stroke="#2dff70"')
+    expect(svg).not.toContain('#9dff84')
+    expect(svg).not.toContain('probe-tile')
+    expect(svg).not.toContain('radialGradient')
+    expect(svg).not.toContain('<rect')
+    expect(svg).not.toContain('fill="url(')
     expect(svg).not.toContain('probe-mark')
     expect(svg).not.toContain('#0b7f99')
   })
