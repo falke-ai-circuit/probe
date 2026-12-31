@@ -1,17 +1,29 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="PROBE">
-  <!-- PROBE mark (P41-10): a bold cyan P on a transparent canvas. A dark
-       under-stroke gives the mark an edge on light browser chrome; the bright
-       cyan gradient carries it on dark chrome. Solid silhouette so the bowl
-       and stem still read at 16 px. -->
+  <!-- P42-01: PROBE's owner-supplied mark redrawn as vector: a neon-green
+       broken ring (one upper-left gap) with an inner curved stroke/spiral on a
+       near-black tile, plus an SVG Gaussian glow. P41-10 cyan P is retired. -->
   <defs>
-    <linearGradient id="probe-mark" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#7ceeff"/>
-      <stop offset="0.5" stop-color="#1cc8e6"/>
-      <stop offset="1" stop-color="#0b7f99"/>
-    </linearGradient>
+    <radialGradient id="probe-tile" cx="50%" cy="50%" r="65%">
+      <stop offset="0" stop-color="#0f2c1c"/>
+      <stop offset="1" stop-color="#040a06"/>
+    </radialGradient>
+    <filter id="probe-glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="1.4" result="wide"/>
+      <feColorMatrix in="wide" type="matrix"
+        values="0 0 0 0 0.18  0 0 0 0 1  0 0 0 0 0.29  0 0 0 0.49 0" result="wideGreen"/>
+      <feGaussianBlur in="SourceGraphic" stdDeviation="0.5" result="tight"/>
+      <feColorMatrix in="tight" type="matrix"
+        values="0 0 0 0 0.55  0 0 0 0 1  0 0 0 0 0.46  0 0 0 0.68 0" result="tightGreen"/>
+      <feMerge>
+        <feMergeNode in="wideGreen"/>
+        <feMergeNode in="tightGreen"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
   </defs>
-  <path d="M14 8H40C52.15 8 62 17.85 62 30C62 42.15 52.15 52 40 52H30V58H14V8Z M30 20H40C45.52 20 50 24.48 50 30C50 35.52 45.52 40 40 40H30V20Z"
-        fill="#042a36" stroke="#042a36" stroke-width="8" stroke-linejoin="round" fill-rule="evenodd"/>
-  <path d="M14 8H40C52.15 8 62 17.85 62 30C62 42.15 52.15 52 40 52H30V58H14V8Z M30 20H40C45.52 20 50 24.48 50 30C50 35.52 45.52 40 40 40H30V20Z"
-        fill="url(#probe-mark)" fill-rule="evenodd"/>
+  <rect x="0.6" y="0.6" width="62.8" height="62.8" rx="9.4" fill="url(#probe-tile)" stroke="#3a9a5c" stroke-width="2.0"/>
+  <g fill="none" stroke="#9dff84" stroke-linecap="round" stroke-linejoin="round" filter="url(#probe-glow)">
+    <path d="M 21.2 11.9 A 23 23 0 1 1 9.4 28.0" stroke-width="5.6"/>
+    <path d="M 29.1 42.8 A 11.2 11.2 0 1 1 42.8 34.9" stroke-width="5.2"/>
+  </g>
 </svg>

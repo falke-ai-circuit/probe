@@ -32,6 +32,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 
 ### Fixed
 
+- **PROBE favicon is the owner-supplied green broken-ring mark** (P42-01): the P41-10
+  generated cyan P is retired. `web/public/favicon.svg` is now a clean vector redraw
+  of the source image — a neon-green broken ring with an inner curved stroke, a soft
+  SVG Gaussian glow and a near-black tile — and the matching ICO / 16 / 32 / 48 PNG /
+  180 px apple-touch set is in `web/public` and the rebuilt `web/dist`. `index.html`
+  links all six; the built binary serves `/favicon.ico` as
+  `image/vnd.microsoft.icon`.
 - **PROBE has its own cyan-P favicon** (P41-10): the ANCHOR favicon set copied in P39-04 is
   replaced by a PROBE-specific mark (`favicon.svg`, `favicon.ico`, 16/32/48 PNG, 180 px
   apple-touch icon) in `web/public` and the rebuilt `web/dist`; `index.html` links all six

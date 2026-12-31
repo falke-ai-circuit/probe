@@ -14,9 +14,10 @@ const ASSETS = [
   'apple-touch-icon.png',
 ]
 
-// P41-10: PROBE has its own cyan-P favicon set. The raster files are copied into
-// web/dist at build time; the built index must link every one of them.
-describe('P41-10 — PROBE favicon set', () => {
+// P42-01: PROBE's favicon is the owner-supplied glowing green broken-ring mark
+// (replacing the P41-10 cyan P). Raster files are copied into web/dist at build
+// time and the built index must link every one of them.
+describe('P42-01 — PROBE favicon set', () => {
   it('ships all six PROBE assets in web/public and web/dist', () => {
     for (const asset of ASSETS) {
       for (const dir of [PUBLIC, DIST]) {
@@ -36,11 +37,14 @@ describe('P41-10 — PROBE favicon set', () => {
     expect(dist).not.toContain('ANCHOR')
   })
 
-  it('is a PROBE mark, not ANCHOR, and carries no ANCHOR aria-label', () => {
+  it('is the owner green broken-ring mark, not ANCHOR or the cyan P', () => {
     const svg = readFileSync(resolve(PUBLIC, 'favicon.svg'), 'utf8')
     expect(svg).toContain('aria-label="PROBE"')
     expect(svg).not.toContain('ANCHOR')
     expect(svg).not.toContain('anchor')
-    expect(svg).toContain('url(#probe-mark)')
+    expect(svg).toContain('id="probe-glow"')
+    expect(svg).toContain('stroke="#9dff84"')
+    expect(svg).not.toContain('probe-mark')
+    expect(svg).not.toContain('#0b7f99')
   })
 })
