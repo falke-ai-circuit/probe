@@ -5,10 +5,12 @@ milestone: P41 — HOST CUTOVER (P41-02..06 + P41-10)
 owner: operative=infra
 reviewed_by: pending-review
 verdict: PASS
-verdict_sha_of_head: PENDING
-sha: PENDING
+verdict_sha_of_head: 0dc163ac10863004c8ebce7a60b297619e55613d
+sha: 0dc163ac10863004c8ebce7a60b297619e55613d
 open: favicon served as image/x-icon (5176 B) not image/vnd.microsoft.icon; topology child name is relay/radxa/dietpi-arr (peer id) not relay/radxa-e54c/dietpi-arr; relayed exec needs URL-encoded id (%2F) — unencoded path → 404
 ```
+
+**Commit:** 0dc163ac10863004c8ebce7a60b297619e55613d
 
 # P41-07 — HOST CUTOVER for P41 (build cdf76e5)
 
