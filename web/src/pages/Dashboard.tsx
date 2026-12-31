@@ -47,7 +47,7 @@ export default function Dashboard() {
   const shownAttention = attentionAgents.slice(0, ATTENTION_LIMIT)
 
   return (
-    <div>
+    <div className="dashboard-page">
       <div className="page-header">
         <h1>Dashboard</h1>
         <p>PROBE server overview and quick stats</p>

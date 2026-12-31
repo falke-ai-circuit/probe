@@ -57,7 +57,7 @@ function NodeShape({ node, onClick, onDragStart }: {
 }) {
   const active = node.active !== false && node.connected
   const color = active ? 'var(--green)' : 'var(--text-dim)'
-  const glow = active ? '0 0 8px var(--accent-a60)' : 'none'
+  const glow = active ? 'var(--graph-node-glow)' : 'none'
   const opacity = active ? 1 : 0.4
   const strokeDash = active ? 'none' : '4,3'
   const label = clientDisplayName(node)
@@ -91,7 +91,7 @@ function NodeShape({ node, onClick, onDragStart }: {
         <title>{node.id}</title>
         <polygon points={pts}
           fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
-          style={{ filter: `drop-shadow(${glow})` }} />
+          style={{ filter: glow }} />
         <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={LABEL_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{label}</text>
         {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="var(--text-dim)" fontSize={SUB_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{sub}</text>}
         {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="var(--red)" fontSize={STATUS_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{statusLabel}</text>}
@@ -109,7 +109,7 @@ function NodeShape({ node, onClick, onDragStart }: {
         <title>{node.id}</title>
         <rect x={node.x - s} y={node.y - s} width={s * 2} height={s * 2} rx={4}
           fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
-          style={{ filter: `drop-shadow(${glow})` }} />
+          style={{ filter: glow }} />
         <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={LABEL_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{label}</text>
         {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="var(--text-dim)" fontSize={SUB_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{sub}</text>}
         {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="var(--red)" fontSize={STATUS_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{statusLabel}</text>}
@@ -128,8 +128,8 @@ function NodeShape({ node, onClick, onDragStart }: {
     <g data-node-id={node.id} style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart} data-node-kind="client">
       <title>{node.id}</title>
       <circle cx={node.x} cy={node.y} r={r} fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
-        style={{ filter: `drop-shadow(${glow})` }} />
-      <circle cx={node.x} cy={node.y} r={7} fill={color} fillOpacity={active ? 0.35 : 0.15} />
+        style={{ filter: glow }} />
+      <circle cx={node.x} cy={node.y} r={7} fill={color} fillOpacity={active ? 0.45 : 0.15} style={{ filter: active ? 'var(--graph-node-glow)' : 'none' }} />
       <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={LABEL_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{label}</text>
       {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="var(--text-dim)" fontSize={SUB_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{sub}</text>}
       {/* P36-08: a client announced over another server's connection carries
@@ -415,7 +415,8 @@ export function TopologyGraph({ data: externalData, zoom: zoomProp }: {
     height: fullscreen ? '100vh' : DEFAULT_HEIGHT,
     background: 'var(--bg-card)',
     border: '1px solid var(--border-glow)',
-    borderRadius: 4,
+    borderRadius: 'var(--radius)',
+    boxShadow: 'var(--dashboard-glow)',
     overflow: 'hidden',
     zIndex: fullscreen ? 9999 : 'auto',
     marginBottom: 16,
@@ -499,7 +500,8 @@ export function TopologyGraph({ data: externalData, zoom: zoomProp }: {
                   stroke={edgeActive ? 'var(--green)' : 'var(--text-dim)'}
                   strokeWidth={1.5}
                   strokeDasharray={edge.relayed || edge.degraded ? '6,4' : (edgeActive ? 'none' : '4,3')}
-                  opacity={edgeActive ? 0.6 : 0.3}
+                  opacity={edgeActive ? 0.75 : 0.3}
+                  style={{ filter: edgeActive ? 'var(--graph-edge-glow)' : 'none' }}
                   data-edge-type={edge.uplink ? 'uplink' : (edge.relayed ? 'relayed' : 'direct')}
                   data-edge-state={edge.uplink ? (edge.degraded ? 'down' : 'up') : undefined}
                 >
@@ -611,7 +613,7 @@ export function TopologyGraph({ data: externalData, zoom: zoomProp }: {
       {selectedNode && (
         <div style={{
           position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%,-50%)',
-          background: 'var(--menu-bg)', border: '1px solid var(--menu-border)', borderRadius: 6, padding: 20,
+          background: 'var(--menu-bg)', border: '1px solid var(--menu-border)', borderRadius: 'var(--radius)', padding: 20,
           minWidth: 360, zIndex: 20, boxShadow: 'var(--menu-shadow)',
         }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12 }}>
@@ -657,7 +659,7 @@ export function TopologyGraph({ data: externalData, zoom: zoomProp }: {
       {showReconfigureAll && (
         <div style={{
           position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%,-50%)',
-          background: 'var(--menu-bg)', border: '1px solid var(--menu-border)', borderRadius: 6, padding: 20,
+          background: 'var(--menu-bg)', border: '1px solid var(--menu-border)', borderRadius: 'var(--radius)', padding: 20,
           minWidth: 400, zIndex: 20, boxShadow: 'var(--menu-shadow)',
         }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12 }}>
