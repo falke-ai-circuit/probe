@@ -286,6 +286,11 @@ func (a *Agent) handleCapture(env protocol.Envelope) protocol.Envelope {
 		if refusal != nil {
 			return *refusal
 		}
+	} else if wl, wlref, ok := a.waylandCaptureBackend(params, kind); ok {
+		// P41-15: a Wayland seat's rendered display lives in the compositor,
+		// not in its rootless Xwayland root or legacy /dev/fb0. Prefer the
+		// Wayland screencopy source for default screen/region captures.
+		seam, ref = wl, wlref
 	} else {
 		probe, pref, refusal := a.openContextDisplay(env, "capture", params.Context, params.Window)
 		if refusal != nil {
@@ -339,6 +344,22 @@ func (a *Agent) handleCapture(env protocol.Envelope) protocol.Envelope {
 	}
 	if derr := validateCaptureFrame(frame); derr != nil {
 		return captureDecodeRefusal(env, ref, kind, params.Window, derr)
+	}
+	// P41-15 / P41-01 D2: an all-zero RGB frame is an empty-pixels success, not
+	// a capture. It is the signature of a framebuffer that carries no rendered
+	// display (the DietPi rootless Xwayland / legacy fb0 case); refuse it with
+	// the typed no-backend answer instead of returning 200 with black pixels.
+	if !captureFrameHasPixels(frame) {
+		return protocol.NewErrorDetail(env.ID, protocol.ErrPrimitiveUnsupported,
+			"capture: backend returned an all-black frame; no rendered display is available through this backend",
+			map[string]interface{}{
+				"reason":  protocol.ReasonNoBackend,
+				"backend": ref.Resolved,
+				"context": ref.Resolved,
+				"target":  kind,
+				"window":  params.Window,
+				"ran":     false,
+			})
 	}
 
 	hash := hashCapturePixels(frame.Pix)
@@ -408,6 +429,18 @@ func validateCaptureFrame(f *captureFrame) error {
 		return fmt.Errorf("backend reported %dx%d (%d bytes expected) but produced %d", f.W, f.H, f.W*f.H*4, len(f.Pix))
 	}
 	return nil
+}
+
+// captureFrameHasPixels reports whether the frame carries any non-black RGB
+// value. Alpha is ignored: backends set it to 0xff, and a fully transparent
+// all-zero frame is still no rendered content.
+func captureFrameHasPixels(f *captureFrame) bool {
+	for i := 0; i+2 < len(f.Pix); i += 4 {
+		if f.Pix[i] != 0 || f.Pix[i+1] != 0 || f.Pix[i+2] != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 var errCaptureNoFrame = fmt.Errorf("backend produced no frame")

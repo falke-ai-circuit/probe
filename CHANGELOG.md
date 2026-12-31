@@ -32,6 +32,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 
 ### Fixed
 
+- **Relayed Wayland capture returns the rendered frame, never an empty 200** (P41-15):
+  a Linux agent on a Wayland compositor (labwc) now captures the compositor's
+  output through `grim` instead of falling through to its rootless Xwayland
+  root or legacy `/dev/fb0` buffer, where the DietPi seat produced a 1920x1080
+  all-zero frame. The Wayland socket is discovered from the user runtime
+  directory when the service has no `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`;
+  capability advertisement probes this backend before X11/fb0. Any backend
+  that still yields an all-black RGB frame is refused with the typed
+  `PRIMITIVE_UNSUPPORTED`/`NO_BACKEND` answer (P41-01 D2), never a 200 with
+  empty pixels.
 - **Relayed clients carry the relay server's canonical name** (P41-13): a relay
   registration now advertises a display-only `server_name` (the server's
   TLS-host DNS name, e.g. `radxa-e54c`) beside its unchanged `server_id`. The

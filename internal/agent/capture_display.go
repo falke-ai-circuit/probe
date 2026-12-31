@@ -45,6 +45,13 @@ func (a *Agent) captureAvailable() bool {
 	if a.usesPlatformDisplayCapture() {
 		return a.plat != nil
 	}
+	// P41-15: a Wayland seat renders into the compositor's output, not the
+	// rootless Xwayland root or the legacy /dev/fb0 console buffer. Probe it
+	// before X11/fb0 so the capability list reflects the backend the handler
+	// will actually use.
+	if a.waylandCaptureAvailable() {
+		return true
+	}
 	probe, _, refusal := a.openContextDisplay(protocol.Envelope{}, "capture", nil, "")
 	if refusal == nil && probe != nil {
 		_ = probe.Close()
@@ -129,14 +136,21 @@ func decodePlatformCapture(res protocol.CaptureResult) (*captureFrame, error) {
 	if err != nil {
 		return nil, &captureDecodeError{Backend: "platform", Err: fmt.Errorf("base64: %w", err)}
 	}
+	return decodeEncodedCapture("platform", raw)
+}
+
+// decodeEncodedCapture turns encoded image bytes (grim PNG, platform capture
+// output) into the RGBA8, stride-normalised frame §10 hashes. Each backend
+// names itself in a decode error rather than pretending the bytes were X11.
+func decodeEncodedCapture(backend string, raw []byte) (*captureFrame, error) {
 	img, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
-		return nil, &captureDecodeError{Backend: "platform", Err: fmt.Errorf("decode: %w", err)}
+		return nil, &captureDecodeError{Backend: backend, Err: fmt.Errorf("decode: %w", err)}
 	}
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	if w <= 0 || h <= 0 {
-		return nil, &captureDecodeError{Backend: "platform", Err: fmt.Errorf("decoded a %dx%d image", w, h)}
+		return nil, &captureDecodeError{Backend: backend, Err: fmt.Errorf("decoded a %dx%d image", w, h)}
 	}
 	if px := w * h; px > protocol.CaptureMaxPixels {
 		return nil, &captureTooLargeError{Px: px}
