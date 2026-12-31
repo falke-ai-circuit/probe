@@ -32,6 +32,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 
 ### Fixed
 
+- **Small topology graphs default to a legible fit** (P41-12): `fitTopologyScale` now fits
+  per-axis node extents (including label room) instead of a single bounding circle, and
+  applies a 0.75 floor for graphs of 12 nodes or fewer (0.6 above) so the live 6-node fleet
+  no longer renders at CTM 0.575 with 8 px labels. Main labels rise to 13 layout px, sub
+  labels 10 px and status text 9 px; the deterministic ring layout, parent-before-child
+  ordering and persisted zoom are unchanged. The topology layout suite now asserts the
+  floor on the live 6-node fixture as well as the 12- and 30-node cases.
 - **Headless Linux capture has a real backend and capability truth holds** (P41-11):
   a Linux agent with no X11 display now falls back to the kernel console framebuffer
   (`/dev/fb0`, 16/32 bpp) for screen/region capture instead of refusing every call;

@@ -3,6 +3,7 @@ import {
   computeLayout,
   layoutForce,
   dataFromRaw,
+  fitTopologyScale,
   type Layout,
   type TopologyData,
   type TopologyNode,
@@ -29,11 +30,7 @@ function server(id = 'srv'): TopologyData['server'] {
 const dist = (x: number, y: number) => Math.hypot(x, y)
 
 function fitScale(layout: Layout, width = 900, height = 340): number {
-  if (!layout.outerRadius) return 1
-  // Same viewport rule TopologyGraph uses: fit the bounding radius + label room.
-  const extent = 2 * (layout.outerRadius + 76)
-  const raw = Math.min((width - 48) / extent, (height - 48) / extent)
-  return Math.max(0.25, Math.min(1.4, raw))
+  return fitTopologyScale(layout, width, height)
 }
 
 function assertNoOverlap(layout: Layout, min = 1.5 * 28) {
@@ -139,6 +136,13 @@ describe('P41-05 — D3 force-directed invariants', () => {
     const a = layoutForce(liveNodes, computeLayout(dataFromRaw(ovhPayload as any)).edges)
     const b = layoutForce(liveNodes, computeLayout(dataFromRaw(ovhPayload as any)).edges)
     expect(JSON.stringify(b.map(n => [n.id, n.x, n.y]))).toBe(JSON.stringify(a.map(n => [n.id, n.x, n.y])))
+  })
+
+  it('the live 6-node fixture fits at scale >= 0.75 (P41-12 legibility floor)', () => {
+    const layout = computeLayout(dataFromRaw(ovhPayload as any))
+    expect(layout.nodes).toHaveLength(6)
+    expect(fitTopologyScale(layout, 1128, 338)).toBeGreaterThanOrEqual(0.75)
+    expect(fitTopologyScale(layout, 900, 340)).toBeGreaterThanOrEqual(0.75)
   })
 
   it('12 nodes fit at scale >= 0.75 with zero overlapping pairs', () => {

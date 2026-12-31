@@ -7,6 +7,7 @@ import {
   computeLayout,
   dataFromRaw,
   clientDisplayName,
+  fitTopologyScale,
   type TopologyData,
   type TopologyNode,
   type PositionedNode,
@@ -16,10 +17,11 @@ import {
 // types from the component. The layout itself lives in topologyLayout.ts.
 export type { TopologyData, TopologyNode, TopologyUplink } from './topologyLayout'
 
-// margin kept clear of the canvas edge when fitting the rings to the viewport
-const FIT_MARGIN = 24
-// radial room reserved outside the outermost ring for its labels
-const RING_LABEL_ROOM = 76
+// P41-12: the default view must stay legible; main labels are 13 layout px
+// and the fit floor keeps their rendered height above the 8 px failure.
+const LABEL_FONT_SIZE = 13
+const SUB_FONT_SIZE = 10
+const STATUS_FONT_SIZE = 9
 // panel height when not fullscreen (the canvas is measured, this is its box)
 const DEFAULT_HEIGHT = 340
 const ZOOM_STORAGE_KEY = 'probe_topology_zoom'
@@ -90,9 +92,9 @@ function NodeShape({ node, onClick, onDragStart }: {
         <polygon points={pts}
           fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
           style={{ filter: `drop-shadow(${glow})` }} />
-        <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} style={{ fontFamily: 'var(--font-mono)' }}>{label}</text>
-        {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="var(--text-dim)" fontSize={9} style={{ fontFamily: 'var(--font-mono)' }}>{sub}</text>}
-        {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="var(--red)" fontSize={8} style={{ fontFamily: 'var(--font-mono)' }}>{statusLabel}</text>}
+        <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={LABEL_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{label}</text>
+        {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="var(--text-dim)" fontSize={SUB_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{sub}</text>}
+        {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="var(--red)" fontSize={STATUS_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{statusLabel}</text>}
       </g>
     )
   }
@@ -108,10 +110,10 @@ function NodeShape({ node, onClick, onDragStart }: {
         <rect x={node.x - s} y={node.y - s} width={s * 2} height={s * 2} rx={4}
           fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
           style={{ filter: `drop-shadow(${glow})` }} />
-        <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} style={{ fontFamily: 'var(--font-mono)' }}>{label}</text>
-        {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="var(--text-dim)" fontSize={9} style={{ fontFamily: 'var(--font-mono)' }}>{sub}</text>}
-        {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="var(--red)" fontSize={8} style={{ fontFamily: 'var(--font-mono)' }}>{statusLabel}</text>}
-        {node.stateReason && <text x={lx} y={ly + 42} textAnchor={anchor} fill="var(--orange)" fontSize={8} style={{ fontFamily: 'var(--font-mono)' }} data-uplink-reason={node.stateReason}>{node.stateReason}</text>}
+        <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={LABEL_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{label}</text>
+        {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="var(--text-dim)" fontSize={SUB_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{sub}</text>}
+        {statusLabel && <text x={lx} y={ly + 28} textAnchor={anchor} fill="var(--red)" fontSize={STATUS_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{statusLabel}</text>}
+        {node.stateReason && <text x={lx} y={ly + 42} textAnchor={anchor} fill="var(--orange)" fontSize={STATUS_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }} data-uplink-reason={node.stateReason}>{node.stateReason}</text>}
       </g>
     )
   }
@@ -128,14 +130,14 @@ function NodeShape({ node, onClick, onDragStart }: {
       <circle cx={node.x} cy={node.y} r={r} fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
         style={{ filter: `drop-shadow(${glow})` }} />
       <circle cx={node.x} cy={node.y} r={7} fill={color} fillOpacity={active ? 0.35 : 0.15} />
-      <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={11} style={{ fontFamily: 'var(--font-mono)' }}>{label}</text>
-      {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="var(--text-dim)" fontSize={9} style={{ fontFamily: 'var(--font-mono)' }}>{sub}</text>}
+      <text x={lx} y={ly} textAnchor={anchor} fill={color} fontSize={LABEL_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{label}</text>
+      {sub && <text x={lx} y={ly + 14} textAnchor={anchor} fill="var(--text-dim)" fontSize={SUB_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{sub}</text>}
       {/* P36-08: a client announced over another server's connection carries
           its origin under the label, so the graph says which link it came by. */}
       {node.origin && (
-        <text x={lx} y={ly + (sub ? 26 : 14)} textAnchor={anchor} fill="var(--text-dim)" fontSize={9} style={{ fontFamily: 'var(--font-mono)' }}>{`via ${node.originName || node.origin}`}</text>
+        <text x={lx} y={ly + (sub ? 26 : 14)} textAnchor={anchor} fill="var(--text-dim)" fontSize={SUB_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{`via ${node.originName || node.origin}`}</text>
       )}
-      {statusLabel && <text x={lx} y={ly + 40} textAnchor={anchor} fill="var(--red)" fontSize={8} style={{ fontFamily: 'var(--font-mono)' }}>{statusLabel}</text>}
+      {statusLabel && <text x={lx} y={ly + 40} textAnchor={anchor} fill="var(--red)" fontSize={STATUS_FONT_SIZE} style={{ fontFamily: 'var(--font-mono)' }}>{statusLabel}</text>}
     </g>
   )
 }
@@ -237,10 +239,8 @@ export function TopologyGraph({ data: externalData, zoom: zoomProp }: {
   // scaled so the outermost ring plus room for its radial labels stays inside
   // the viewport — a fleet that outgrows the canvas shrinks, it never clips.
   const fit = useMemo(() => {
-    if (!layout || !layout.outerRadius) return 1
-    const extent = 2 * (layout.outerRadius + RING_LABEL_ROOM)
-    const raw = Math.min((width - 2 * FIT_MARGIN) / extent, (height - 2 * FIT_MARGIN) / extent)
-    return Math.max(0.25, Math.min(1.4, raw))
+    if (!layout) return 1
+    return fitTopologyScale(layout, width, height)
   }, [layout, width, height])
 
   const scale = zoom * fit
@@ -465,7 +465,7 @@ export function TopologyGraph({ data: externalData, zoom: zoomProp }: {
                   y={Math.sin(ring.labelAngle) * ring.radius}
                   textAnchor="middle"
                   fill="var(--text-dim)"
-                  fontSize={9}
+                  fontSize={SUB_FONT_SIZE}
                   style={{ fontFamily: 'var(--font-mono)' }}
                 >
                   {ring.depth} hop{ring.depth === 1 ? '' : 's'}

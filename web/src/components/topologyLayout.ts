@@ -109,6 +109,34 @@ export interface Layout {
   outerRadius: number
 }
 
+// P41-12: the default view is a legibility decision, not just a fit. The
+// original fit used the max radius as if the cluster were a circle, so the
+// live six-node payload (one depth-2 child sticks 174 layout px from the root)
+// came out at 0.575 and rendered 11 px labels as 8 px. Fit the real per-axis
+// extents instead, and keep a floor so small graphs cannot collapse to a tiny
+// corner of the panel. Larger graphs keep their lower 0.6 floor.
+export const FIT_MARGIN = 24
+export const RING_LABEL_ROOM = 76
+const SMALL_GRAPH_NODE_LIMIT = 12
+const SMALL_GRAPH_FIT_FLOOR = 0.75
+const LARGE_GRAPH_FIT_FLOOR = 0.6
+const MAX_FIT_SCALE = 1.4
+
+export function fitTopologyScale(layout: Layout, width: number, height: number): number {
+  if (!layout.nodes.length || !layout.outerRadius) return 1
+  let maxAbsX = 0
+  let maxAbsY = 0
+  for (const n of layout.nodes) {
+    maxAbsX = Math.max(maxAbsX, Math.abs(n.x))
+    maxAbsY = Math.max(maxAbsY, Math.abs(n.y))
+  }
+  const extentW = 2 * (maxAbsX + RING_LABEL_ROOM)
+  const extentH = 2 * (maxAbsY + RING_LABEL_ROOM)
+  const raw = Math.min((width - 2 * FIT_MARGIN) / extentW, (height - 2 * FIT_MARGIN) / extentH)
+  const floor = layout.nodes.length <= SMALL_GRAPH_NODE_LIMIT ? SMALL_GRAPH_FIT_FLOOR : LARGE_GRAPH_FIT_FLOOR
+  return Math.max(floor, Math.min(MAX_FIT_SCALE, raw))
+}
+
 // Circumference budget per node. A relay box is 48px wide and an agent circle
 // 44px, plus breathing room for the radial label — 64px of arc keeps siblings
 // visually separate without inflating the ring.
