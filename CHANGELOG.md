@@ -40,7 +40,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
   `409 CAPABILITY_MISSING` instead of dispatching into a transport-level 501. The
   pure-Go X11 setup request now pads the auth protocol name and data to 4-byte
   boundaries as the X11 spec requires, so an existing Xwayland display answers
-  instead of hanging the capability probe.
+  instead of hanging the capability probe; if the display then refuses GetImage
+  on its rootless root drawable, screen/region capture falls back to a readable
+  framebuffer rather than returning a transport-shaped 500.
 - **PROBE favicon is the owner-supplied green broken-ring mark** (P42-01): the P41-10
   generated cyan P is retired. `web/public/favicon.svg` is now a clean vector redraw
   of the source image — a neon-green broken ring with an inner curved stroke, a soft

@@ -26,6 +26,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -312,9 +313,27 @@ func (a *Agent) handleCapture(env protocol.Envelope) protocol.Envelope {
 			seam, ref = s, pref
 		}
 	}
-	defer seam.Close()
+	defer func() {
+		if seam != nil {
+			seam.Close()
+		}
+	}()
 
 	frame, err := seam.Capture(capturePlan{Ref: ref, Kind: kind, Window: winID, Rect: rect})
+	if err != nil {
+		// P41-11: an X11 display can open and still refuse the root drawable
+		// (Xwayland returns BadMatch for GetImage on its rootless root). If a
+		// readable kernel framebuffer exists, use it for the default
+		// screen/region request instead of surfacing a transport-shaped 500.
+		var pe *capturePlatformError
+		if errors.As(err, &pe) && params.Context == nil && kind != "window" {
+			if fb, fbref, ok := a.framebufferCaptureBackend(params); ok {
+				seam.Close()
+				seam, ref = fb, fbref
+				frame, err = seam.Capture(capturePlan{Ref: ref, Kind: kind, Window: winID, Rect: rect})
+			}
+		}
+	}
 	if err != nil {
 		return captureBackendRefusal(env, ref, kind, params.Window, err)
 	}
