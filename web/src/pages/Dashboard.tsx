@@ -83,7 +83,7 @@ export default function Dashboard() {
                 {topo.crossServer.map(c => (
                   <tr key={c.id}>
                     <td>
-                      <Link to={`/agents/${encodeURIComponent(c.id)}`}>{clientDisplayName(c)}</Link>
+                      <Link to={`/agents/${encodeURIComponent(c.id)}`} title={c.id}>{clientDisplayName(c)}</Link>
                     </td>
                     <td className="mono">{c.originName || c.origin}</td>
                     <td><StatusBadge status={c.active ? 'active' : 'inactive'} /></td>

@@ -617,8 +617,14 @@ func (s *Server) handleV1ListAgents(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.v1CheckAuth(w, r, "list"); !ok {
 		return
 	}
+	names := s.relayedDisplayNames()
 	agents := s.registry.ListAgents()
 	s.decorateAgentListLiveness(agents)
+	for i := range agents {
+		if name, ok := names[agents[i].AgentID]; ok {
+			agents[i].Name = name
+		}
+	}
 	writeJSON(w, http.StatusOK, agents)
 }
 
@@ -634,6 +640,9 @@ func (s *Server) handleV1GetAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.decorateAgentLiveness(&rec)
+	if name, ok := s.relayedDisplayNames()[agentID]; ok {
+		rec.Name = name
+	}
 	writeJSON(w, http.StatusOK, rec)
 }
 

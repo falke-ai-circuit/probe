@@ -80,7 +80,7 @@ export default function AgentDetail() {
         <div className="breadcrumb">
           <Link to="/agents" className="breadcrumb-link">Agents</Link>
           <ChevronRight size={14} className="breadcrumb-sep" />
-          <span className="breadcrumb-current">{agent.name || agent.agent_id}</span>
+          <span className="breadcrumb-current" title={agent.agent_id}>{agent.name || agent.agent_id}</span>
           <ChevronRight size={14} className="breadcrumb-sep" />
           <span className="breadcrumb-tab">{activeTab}</span>
         </div>

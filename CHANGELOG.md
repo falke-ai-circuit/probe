@@ -32,6 +32,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 
 ### Fixed
 
+- **Relayed clients are named for their relay server, not the forwarder hash** (P41-04): a forwarded
+  client's display name is now `relay/<relay-server-name>/<agent>` (for example
+  `relay/radxa-e54c/dietpi-arr`) in topology nodes and agent list/detail responses. The composed id
+  stays `relay/<forwarder-link>/<agent>`, so routes, policies, deletion prefix scans, audit rows and
+  agent identities are unchanged; the id remains available on hover.
 - **Screen capture is honest about clients without a display** (P41-03): an agent only advertises
   `capture` when its display path can actually open — a headless Linux host drops the capability, so
   the server gate refuses in milliseconds (`409 CAPABILITY_MISSING`) instead of dispatching a call

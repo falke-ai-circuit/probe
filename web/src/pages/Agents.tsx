@@ -133,7 +133,7 @@ export default function Agents() {
          <thead><tr><th>Name</th><th>OS / Arch</th><th>Status</th><th>Health</th><th>Capabilities</th><th>Via relay</th><th>Connected</th><th>Actions</th></tr></thead>
          <tbody>{filteredAgents.map(a => (
            <tr key={a.agent_id}>
-             <td><Link to={`/agents/${encodeURIComponent(a.agent_id)}`}>{a.name || a.agent_id}</Link></td>
+             <td><Link to={`/agents/${encodeURIComponent(a.agent_id)}`} title={a.agent_id}>{a.name || a.agent_id}</Link></td>
              <td className="mono">{a.os}/{a.arch}</td>
              <td><StatusBadge status={a.status} /></td>
              <td><div className="flex gap-8" style={{ alignItems: 'center' }}>

@@ -62,6 +62,7 @@ function NodeShape({ node, onClick, onDragStart }: {
       .join(' ')
     return (
       <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart}>
+        <title>{node.id}</title>
         <polygon points={pts}
           fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
           style={{ filter: `drop-shadow(${glow})` }} />
@@ -79,6 +80,7 @@ function NodeShape({ node, onClick, onDragStart }: {
     const s = 24
     return (
       <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart}>
+        <title>{node.id}</title>
         <rect x={node.x - s} y={node.y - s} width={s * 2} height={s * 2} rx={4}
           fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
           style={{ filter: `drop-shadow(${glow})` }} />
@@ -98,6 +100,7 @@ function NodeShape({ node, onClick, onDragStart }: {
   const r = 22
   return (
     <g style={{ cursor: 'pointer', opacity }} onClick={onClick} onMouseDown={onDragStart} data-node-kind="client">
+      <title>{node.id}</title>
       <circle cx={node.x} cy={node.y} r={r} fill="var(--accent-a08)" stroke={color} strokeWidth={2} strokeDasharray={strokeDash}
         style={{ filter: `drop-shadow(${glow})` }} />
       <circle cx={node.x} cy={node.y} r={7} fill={color} fillOpacity={active ? 0.35 : 0.15} />

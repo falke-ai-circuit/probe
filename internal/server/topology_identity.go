@@ -94,8 +94,8 @@ type AdvertisedChild = relay.AdvertisedChild
 // (aliases, identity_confidence, advertises, advertised_children, forwarded)
 // are additive.
 type TopologyNode struct {
-	ID            string         `json:"id"`
-	Type          string         `json:"type"` // "server", "relay", "agent"
+	ID   string `json:"id"`
+	Type string `json:"type"` // "server", "relay", "agent"
 	// P33-19: an agent node that declared it runs on a probe-server host
 	// (`probe serve`). The graph paints it with the server glyph while its
 	// type stays "agent" — the edge/child contract is unchanged.
@@ -802,6 +802,17 @@ func (s *Server) relayNodeFor(rs *relaySession, existing []TopologyNode) (Topolo
 						break
 					}
 				}
+				// P41-04: display name follows the canonical parent, not the
+				// forwarder link id. The id stays composed (routes, policies,
+				// deletion and identity resolution are keyed on it); only the
+				// operator-facing name swaps the meaningless hash for the
+				// relay server's name.
+				parentName := firstNonEmpty(existing[i].Name, existing[i].ID)
+				for j := range children {
+					if name := relayChildDisplayName(children[j].ID, rs.relayID, parentName); name != "" {
+						children[j].Name = name
+					}
+				}
 				return node, children, i, confidence
 			}
 		}
@@ -825,6 +836,81 @@ func (s *Server) relayNodeFor(rs *relaySession, existing []TopologyNode) (Topolo
 // operator input, so "fwd-" is a name an operator can put on a real listener.
 func isForwarderStyleID(id string) bool {
 	return strings.HasPrefix(id, "fwd-")
+}
+
+// relayChildDisplayName rewrites a relayed child's display name onto its
+// canonical parent: relay/<link>/<agent> becomes relay/<parent>/<agent>.
+// The child ID is untouched; this is the operator-facing alias only.
+func relayChildDisplayName(childID, linkID, parentName string) string {
+	if childID == "" || parentName == "" {
+		return ""
+	}
+	prefixes := make([]string, 0, 2)
+	if linkID != "" {
+		prefixes = append(prefixes, "relay/"+linkID+"/")
+	}
+	prefixes = append(prefixes, "relay/"+parentName+"/")
+	for _, prefix := range prefixes {
+		if !strings.HasPrefix(childID, prefix) {
+			continue
+		}
+		bare := strings.TrimPrefix(childID, prefix)
+		if bare != "" {
+			return "relay/" + parentName + "/" + bare
+		}
+	}
+	return ""
+}
+
+// relayedDisplayNames returns the operator-facing display name for every
+// currently relayed child, following the same canonical-parent merge the
+// topology uses. The registry id is untouched; this is for response `name`.
+func (s *Server) relayedDisplayNames() map[string]string {
+	s.relayMu.RLock()
+	relays := make([]*relaySession, 0, len(s.relays))
+	for _, rs := range s.relays {
+		relays = append(relays, rs)
+	}
+	s.relayMu.RUnlock()
+
+	sort.Slice(relays, func(i, j int) bool {
+		li, lj := sessionListens(relays[i]), sessionListens(relays[j])
+		if li != lj {
+			return li
+		}
+		fi, fj := isForwarderStyleID(relays[i].relayID), isForwarderStyleID(relays[j].relayID)
+		if fi != fj {
+			return !fi
+		}
+		return relays[i].relayID < relays[j].relayID
+	})
+
+	names := make(map[string]string)
+	var nodes []TopologyNode
+	for _, rs := range relays {
+		relayNode, children, mergeInto, _ := s.relayNodeFor(rs, nodes)
+		parentName := firstNonEmpty(relayNode.Name, relayNode.ID)
+		if mergeInto >= 0 {
+			parentName = firstNonEmpty(nodes[mergeInto].Name, nodes[mergeInto].ID)
+		}
+		for _, c := range children {
+			if c.ID == "" {
+				continue
+			}
+			name := relayChildDisplayName(c.ID, rs.relayID, parentName)
+			if name == "" {
+				name = c.Name
+			}
+			if name != "" && name != c.ID {
+				names[c.ID] = name
+			}
+		}
+		if mergeInto < 0 {
+			relayNode.Children = appendUniqueChildren(nil, children)
+			nodes = append(nodes, relayNode)
+		}
+	}
+	return names
 }
 
 // appendUniqueChildren appends children whose ids are not already present in
