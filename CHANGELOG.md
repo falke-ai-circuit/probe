@@ -32,6 +32,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 
 ### Fixed
 
+- **PROBE has its own cyan-P favicon** (P41-10): the ANCHOR favicon set copied in P39-04 is
+  replaced by a PROBE-specific mark (`favicon.svg`, `favicon.ico`, 16/32/48 PNG, 180 px
+  apple-touch icon) in `web/public` and the rebuilt `web/dist`; `index.html` links all six
+  and no ANCHOR mark or aria-label remains. The dark outline keeps the cyan P legible at
+  16 px on light chrome, and the bright gradient carries it on dark chrome; the embedded
+  server serves `/favicon.ico` as `image/vnd.microsoft.icon`.
 - **Dashboard node menu is themed and offers open / remove / decommission** (P41-06): clicking a
   topology node opens an `ActionMenu`/`StyledSelect`-token popover (`--menu-*`, no native `<select>`)
   with actions by node type: peer servers open their window or remove the peer; relays can remove

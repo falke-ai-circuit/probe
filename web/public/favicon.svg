@@ -1,54 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="ANCHOR">
-  <!-- ANCHOR mark (M10-18; M12-22 transparent canvas): glowing green anchor on
-       no background plate. A soft green halo + blurred green under-stroke carry
-       the glow on dark chrome; a blurred dark-green under-stroke gives the mark
-       an edge on light chrome. The canvas outside the halo is fully transparent
-       (corner pixels alpha 0 in every raster). Solid silhouette — ring, shank,
-       stock (crossbar), curved arms, flukes — so it still reads as an anchor at
-       16 px on light or dark browser chrome. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="PROBE">
+  <!-- PROBE mark (P41-10): a bold cyan P on a transparent canvas. A dark
+       under-stroke gives the mark an edge on light browser chrome; the bright
+       cyan gradient carries it on dark chrome. Solid silhouette so the bowl
+       and stem still read at 16 px. -->
   <defs>
-    <radialGradient id="halo" cx="50%" cy="47%" r="50%">
-      <stop offset="0" stop-color="#3dff7a" stop-opacity="0.30"/>
-      <stop offset="0.55" stop-color="#00a52e" stop-opacity="0.10"/>
-      <stop offset="1" stop-color="#00a52e" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="mark" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#6cff9f"/>
-      <stop offset="0.55" stop-color="#1cc657"/>
-      <stop offset="1" stop-color="#008526"/>
+    <linearGradient id="probe-mark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7ceeff"/>
+      <stop offset="0.5" stop-color="#1cc8e6"/>
+      <stop offset="1" stop-color="#0b7f99"/>
     </linearGradient>
-    <filter id="glow" x="-25%" y="-25%" width="150%" height="150%">
-      <feGaussianBlur stdDeviation="1.7"/>
-    </filter>
-    <filter id="edge" x="-25%" y="-25%" width="150%" height="150%">
-      <feGaussianBlur stdDeviation="1.1"/>
-    </filter>
   </defs>
-
-  <circle cx="32" cy="30" r="29" fill="url(#halo)"/>
-
-  <g filter="url(#edge)" opacity="0.75" fill="none" stroke="#00250b" stroke-linecap="round" stroke-linejoin="round">
-    <circle cx="32" cy="14" r="6" stroke-width="7.6"/>
-    <path d="M32 21v31" stroke-width="9.6"/>
-    <path d="M18.5 27h27" stroke-width="8.1"/>
-    <path d="M13 38v2.5c0 8.4 8.6 13 19 13s19-4.6 19-13V38" stroke-width="9.1"/>
-  </g>
-
-  <g filter="url(#glow)" opacity="0.75" fill="none" stroke="#3dff7a" stroke-linecap="round" stroke-linejoin="round">
-    <circle cx="32" cy="14" r="6" stroke-width="5"/>
-    <path d="M32 21v31" stroke-width="7"/>
-    <path d="M18.5 27h27" stroke-width="5.5"/>
-    <path d="M13 38v2.5c0 8.4 8.6 13 19 13s19-4.6 19-13V38" stroke-width="6.5"/>
-  </g>
-
-  <g fill="none" stroke="url(#mark)" stroke-linecap="round" stroke-linejoin="round">
-    <circle cx="32" cy="14" r="6" stroke-width="5"/>
-    <path d="M32 21v31" stroke-width="7"/>
-    <path d="M18.5 27h27" stroke-width="5.5"/>
-    <path d="M13 38v2.5c0 8.4 8.6 13 19 13s19-4.6 19-13V38" stroke-width="6.5"/>
-  </g>
-  <g fill="url(#mark)">
-    <path d="M13.5 40 9.5 30.5l10.5 3z"/>
-    <path d="M50.5 40 54.5 30.5 44 33.5z"/>
-  </g>
+  <path d="M14 8H40C52.15 8 62 17.85 62 30C62 42.15 52.15 52 40 52H30V58H14V8Z M30 20H40C45.52 20 50 24.48 50 30C50 35.52 45.52 40 40 40H30V20Z"
+        fill="#042a36" stroke="#042a36" stroke-width="8" stroke-linejoin="round" fill-rule="evenodd"/>
+  <path d="M14 8H40C52.15 8 62 17.85 62 30C62 42.15 52.15 52 40 52H30V58H14V8Z M30 20H40C45.52 20 50 24.48 50 30C50 35.52 45.52 40 40 40H30V20Z"
+        fill="url(#probe-mark)" fill-rule="evenodd"/>
 </svg>
