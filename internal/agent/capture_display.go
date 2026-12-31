@@ -34,6 +34,25 @@ func (a *Agent) usesPlatformDisplayCapture() bool {
 	return runtime.GOOS != "linux"
 }
 
+// captureAvailable reports whether this host can actually produce a capture
+// frame. P41-03: the advertised capability list must be per-client truth, not
+// a static build claim — a headless Linux box has no X11 display to read and
+// must not advertise "capture" only for the server's gate to dispatch a call
+// that is refused every time. The probe is the same display-open path the
+// capture handler uses; the platform path is available when the platform
+// backend exists.
+func (a *Agent) captureAvailable() bool {
+	if a.usesPlatformDisplayCapture() {
+		return a.plat != nil
+	}
+	probe, _, refusal := a.openContextDisplay(protocol.Envelope{}, "capture", nil, "")
+	if refusal != nil || probe == nil {
+		return false
+	}
+	_ = probe.Close()
+	return true
+}
+
 // platformCaptureSeam adapts Platform.CaptureDisplay to captureSeam.
 type platformCaptureSeam struct {
 	plat    platform.Platform

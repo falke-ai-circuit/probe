@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -205,10 +206,10 @@ func (s *Server) handleV1VerifyTransfer(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"verified":     match,
-		"expected":     s.transferMgr.transfers[transferID].SHA256,
-		"actual":       actualHash,
-		"transfer_id":  transferID,
+		"verified":    match,
+		"expected":    s.transferMgr.transfers[transferID].SHA256,
+		"actual":      actualHash,
+		"transfer_id": transferID,
 	})
 }
 
@@ -295,6 +296,14 @@ func (s *Server) handleV1StreamStart(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.forwardToAgent(agentID, protocol.TypeStreamBegin, params)
 	if err != nil {
+		// P41-03: a client that does not advertise "capture" is refused by the
+		// gate; surface the typed capability refusal instead of "unreachable".
+		var refusal *ForwardRefusal
+		if errors.As(err, &refusal) && refusal.Code == RefusalCapabilityMissing {
+			writeErrorDetail(w, http.StatusConflict, refusal.Code, refusal.Message,
+				map[string]interface{}{"agent_id": agentID, "ran": false})
+			return
+		}
 		if strings.Contains(err.Error(), "timed out") {
 			writeError(w, http.StatusGatewayTimeout, "TIMEOUT", err.Error())
 		} else {
@@ -373,6 +382,12 @@ func (s *Server) handleV1StreamStop(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.forwardToAgent(agentID, protocol.TypeStreamEnd, params)
 	if err != nil {
+		var refusal *ForwardRefusal
+		if errors.As(err, &refusal) && refusal.Code == RefusalCapabilityMissing {
+			writeErrorDetail(w, http.StatusConflict, refusal.Code, refusal.Message,
+				map[string]interface{}{"agent_id": agentID, "ran": false})
+			return
+		}
 		if strings.Contains(err.Error(), "timed out") {
 			writeError(w, http.StatusGatewayTimeout, "TIMEOUT", err.Error())
 		} else {
@@ -468,9 +483,9 @@ func (s *Server) handleV1StreamFrameForStream(w http.ResponseWriter, r *http.Req
 		writeErrorDetail(w, http.StatusBadRequest, protocol.ErrInvalidParams,
 			"stream_id is required; a frame belongs to the stream that produced it",
 			map[string]interface{}{
-				"reason":  protocol.ReasonStreamIDRequired,
-				"field":   "stream_id",
-				"ran":     false,
+				"reason": protocol.ReasonStreamIDRequired,
+				"field":  "stream_id",
+				"ran":    false,
 			})
 		return
 	}

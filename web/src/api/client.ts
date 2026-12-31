@@ -153,22 +153,22 @@ export const api = {
 
   // Screen streaming
   streamStart: (id: string, display: number, fps: number, quality: number) =>
-    apiFetch<unknown>(`/api/v1/agents/${encodeURIComponent(id)}/stream-start`, {
+    apiFetch<unknown>(`/agents/${encodeURIComponent(id)}/stream-start`, {
       method: 'POST',
       body: JSON.stringify({ display, fps, quality }),
     }),
   streamStop: (id: string, streamId: string) =>
-    apiFetch<unknown>(`/api/v1/agents/${encodeURIComponent(id)}/stream-stop`, {
+    apiFetch<unknown>(`/agents/${encodeURIComponent(id)}/stream-stop`, {
       method: 'POST',
       body: JSON.stringify({ stream_id: streamId }),
     }),
   streamFrame: (id: string) =>
-    apiFetch<unknown>(`/api/v1/agents/${encodeURIComponent(id)}/stream-frame`),
+    apiFetch<unknown>(`/agents/${encodeURIComponent(id)}/stream-frame`),
   // P31-169: the stream-scoped read the UI pins to after a 409 AMBIGUOUS_STREAM
   // (the bare route refuses to guess when more than one stream is live).
   streamFrameForStream: (id: string, streamId: string) =>
     apiFetch<unknown>(
-      `/api/v1/agents/${encodeURIComponent(id)}/stream-frame/${encodeURIComponent(streamId)}`,
+      `/agents/${encodeURIComponent(id)}/stream-frame/${encodeURIComponent(streamId)}`,
     ),
 
   // Input (mouse/keyboard)

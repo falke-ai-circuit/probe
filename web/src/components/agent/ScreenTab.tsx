@@ -1,9 +1,9 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
-import { api, ApiError } from '../../api/client'
+import { api, ApiError, errorText } from '../../api/client'
 import { Camera, Video, Square, Monitor, MousePointer, Keyboard } from 'lucide-react'
 import { StyledSelect as Select } from '../StyledSelect'
 
-export function ScreenTab({ agentId }: { agentId: string }) {
+export function ScreenTab({ agentId, capabilities }: { agentId: string; capabilities?: string[] }) {
   const [screenshot, setScreenshot] = useState('')
   const [error, setError] = useState('')
   const [streaming, setStreaming] = useState(false)
@@ -21,6 +21,11 @@ export function ScreenTab({ agentId }: { agentId: string }) {
   // then on this tab polls its own stream id instead of the ambiguous bare
   // route, and it never answers a 409 by spawning a capture.
   const streamScopedRef = useRef(false)
+  // P41-03: a client that does not advertise "capture" cannot produce a frame
+  // (headless Linux). Show why the controls are disabled instead of offering a
+  // button whose every click is a typed refusal.
+  const captureUnavailable = capabilities !== undefined && !capabilities.includes('capture')
+  const unavailableReason = 'Screen capture is not available on this client: capability "capture" is not advertised'
 
   const parseFrame = (data: unknown): string => {
     if (typeof data === 'string') return data.startsWith('data:') ? data : `data:image/jpeg;base64,${data}`
@@ -36,6 +41,7 @@ export function ScreenTab({ agentId }: { agentId: string }) {
   }
 
   const capture = async () => {
+    if (captureUnavailable) { setError(unavailableReason); return }
     setError('')
     try {
       const res = await api.capture(agentId)
@@ -45,10 +51,11 @@ export function ScreenTab({ agentId }: { agentId: string }) {
         const d = res as { width?: number; height?: number }
         setFrameInfo(prev => ({ ...prev, w: d.width || 0, h: d.height || 0 }))
       }
-    } catch (e) { setError((e as Error).message) }
+    } catch (e) { setError(errorText(e)) }
   }
 
   const startStream = async () => {
+    if (captureUnavailable) { setError(unavailableReason); return }
     setError('')
     setStreaming(true)
     streamScopedRef.current = false
@@ -60,6 +67,11 @@ export function ScreenTab({ agentId }: { agentId: string }) {
       const d = res as { stream_id?: string }
       if (d.stream_id) streamIdRef.current = d.stream_id
     } catch (e) {
+      if (e instanceof ApiError && (e.code === 'CAPABILITY_MISSING' || e.code === 'PRIMITIVE_UNSUPPORTED')) {
+        setError(errorText(e))
+        setStreaming(false)
+        return
+      }
       // Fallback to HTTP polling capture if stream-start fails
       console.warn('stream-start failed, falling back to capture polling:', e)
     }
@@ -98,6 +110,13 @@ export function ScreenTab({ agentId }: { agentId: string }) {
           }
           return
         }
+        // P41-03: a missing capture capability is terminal, not a retry — stop
+        // the poll and show the typed code instead of looping a refusal.
+        if (e instanceof ApiError && (e.code === 'CAPABILITY_MISSING' || e.code === 'PRIMITIVE_UNSUPPORTED')) {
+          setError(errorText(e))
+          stopStream()
+          return
+        }
         // P31-169: NO_FRAME (404) while a stream is starting/stopped is not a
         // failure either — wait for the next tick rather than spawning captures.
         if (e instanceof ApiError && e.code === 'NO_FRAME') return
@@ -106,7 +125,7 @@ export function ScreenTab({ agentId }: { agentId: string }) {
           const res = await api.capture(agentId)
           const img = parseFrame(res)
           if (img) { setScreenshot(img); frameCountRef.current++ }
-        } catch (err) { setError((err as Error).message); stopStream() }
+        } catch (err) { setError(errorText(err)); stopStream() }
       }
     }
 
@@ -145,7 +164,7 @@ export function ScreenTab({ agentId }: { agentId: string }) {
     const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left'
     try {
       await api.pointerClick(agentId, x, y, button)
-    } catch (err) { setError(`Click failed: ${(err as Error).message}`) }
+    } catch (err) { setError(`Click failed: ${errorText(err)}`) }
   }
 
   // Keyboard input when screen area is focused
@@ -161,7 +180,7 @@ export function ScreenTab({ agentId }: { agentId: string }) {
       const keyName = e.key
       if (keyName !== 'Control' && keyName !== 'Alt' && keyName !== 'Shift') {
         keys.push(keyName)
-        try { await api.keyCombo(agentId, keys) } catch (err) { setError(`Key combo failed: ${(err as Error).message}`) }
+        try { await api.keyCombo(agentId, keys) } catch (err) { setError(`Key combo failed: ${errorText(err)}`) }
       }
       return
     }
@@ -176,13 +195,13 @@ export function ScreenTab({ agentId }: { agentId: string }) {
     }
     if (specialKeys[e.key]) {
       e.preventDefault()
-      try { await api.keyPress(agentId, specialKeys[e.key]) } catch (err) { setError(`Key press failed: ${(err as Error).message}`) }
+      try { await api.keyPress(agentId, specialKeys[e.key]) } catch (err) { setError(`Key press failed: ${errorText(err)}`) }
       return
     }
     // Regular character
     if (e.key.length === 1) {
       e.preventDefault()
-      try { await api.textInput(agentId, e.key) } catch (err) { setError(`Text input failed: ${(err as Error).message}`) }
+      try { await api.textInput(agentId, e.key) } catch (err) { setError(`Text input failed: ${errorText(err)}`) }
     }
   }
 
@@ -192,10 +211,10 @@ export function ScreenTab({ agentId }: { agentId: string }) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-      {error && <div className="error-msg">{error}</div>}
+      {(error || captureUnavailable) && <div className="error-msg">{error || unavailableReason}</div>}
       <div className="toolbar" style={{ flexShrink: 0 }}>
-        <button className={`btn btn-sm ${streamMode === 'screenshot' ? 'btn-primary' : ''}`} onClick={() => { stopStream(); setStreamMode('screenshot') }}><Camera size={14} /> Screenshot</button>
-        <button className={`btn btn-sm ${streamMode === 'stream' ? 'btn-primary' : ''}`} onClick={() => { stopStream(); setStreamMode('stream') }}><Video size={14} /> Stream</button>
+        <button className={`btn btn-sm ${streamMode === 'screenshot' ? 'btn-primary' : ''}`} onClick={() => { stopStream(); setStreamMode('screenshot') }} disabled={captureUnavailable}><Camera size={14} /> Screenshot</button>
+        <button className={`btn btn-sm ${streamMode === 'stream' ? 'btn-primary' : ''}`} onClick={() => { stopStream(); setStreamMode('stream') }} disabled={captureUnavailable}><Video size={14} /> Stream</button>
         <span className="toolbar-spacer" />
         {streamMode === 'stream' && (
           <>
@@ -221,15 +240,15 @@ export function ScreenTab({ agentId }: { agentId: string }) {
             </label>
           </>
         )}
-        <button className={`btn btn-sm ${interactive ? 'btn-primary' : ''}`} onClick={() => setInteractive(!interactive)} title="Toggle mouse/keyboard input">
+        <button className={`btn btn-sm ${interactive ? 'btn-primary' : ''}`} onClick={() => setInteractive(!interactive)} disabled={captureUnavailable} title="Toggle mouse/keyboard input">
           {interactive ? <MousePointer size={14} /> : <Keyboard size={14} />} {interactive ? 'Interactive' : 'View Only'}
         </button>
         {streamMode === 'screenshot' ? (
-          <button className="btn btn-primary btn-sm" onClick={capture} disabled={streaming}><Camera size={14} /> Capture</button>
+          <button className="btn btn-primary btn-sm" onClick={capture} disabled={streaming || captureUnavailable}><Camera size={14} /> Capture</button>
         ) : (
           <>
             <span className={`status-dot ${streaming ? 'active' : 'inactive'}`} />
-            {streaming ? <button className="btn btn-danger btn-sm" onClick={stopStream}><Square size={14} /> Stop</button> : <button className="btn btn-primary btn-sm" onClick={startStream}><Video size={14} /> Start</button>}
+            {streaming ? <button className="btn btn-danger btn-sm" onClick={stopStream}><Square size={14} /> Stop</button> : <button className="btn btn-primary btn-sm" onClick={startStream} disabled={captureUnavailable}><Video size={14} /> Start</button>}
             {streaming && <span className="dim" style={{ fontSize: 11 }}>{frameInfo.fpsActual} fps · {frameInfo.w}x{frameInfo.h}</span>}
           </>
         )}

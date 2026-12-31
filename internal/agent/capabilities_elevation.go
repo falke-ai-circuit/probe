@@ -36,18 +36,35 @@ var defaultCapabilities = []string{
 // server would refuse every elevated call from a correctly declared node.
 func (a *Agent) advertisedCapabilities() []string {
 	src := a.cfg.Capabilities
+	var out []string
 	if len(src) == 0 {
-		out := make([]string, len(defaultCapabilities))
-		copy(out, defaultCapabilities)
-		return out
-	}
-	for _, c := range src {
-		if c == CapExecSystem {
-			return src
+		out = append([]string(nil), defaultCapabilities...)
+	} else {
+		out = append([]string(nil), src...)
+		found := false
+		for _, c := range out {
+			if c == CapExecSystem {
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, CapExecSystem)
 		}
 	}
-	out := make([]string, 0, len(src)+1)
-	out = append(out, src...)
-	out = append(out, CapExecSystem)
+	// P41-03: "capture" is a host capability, not just a build capability. A
+	// headless Linux agent cannot read a display; advertising capture would let
+	// the server gate dispatch a call that is refused every time. The static
+	// list stays untouched; the availability answer filters what this host
+	// actually publishes.
+	if !a.captureAvailable() {
+		filtered := out[:0]
+		for _, c := range out {
+			if c != "capture" {
+				filtered = append(filtered, c)
+			}
+		}
+		out = filtered
+	}
 	return out
 }

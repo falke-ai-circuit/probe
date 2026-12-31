@@ -32,6 +32,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 
 ### Fixed
 
+- **Screen capture is honest about clients without a display** (P41-03): an agent only advertises
+  `capture` when its display path can actually open — a headless Linux host drops the capability, so
+  the server gate refuses in milliseconds (`409 CAPABILITY_MISSING`) instead of dispatching a call
+  that returns `PRIMITIVE_UNSUPPORTED` every time. The Screen tab disables its controls and states the
+  reason when `capture` is absent, shows the typed code for `CAPABILITY_MISSING` /
+  `PRIMITIVE_UNSUPPORTED` and stops polling on it, while `NO_FRAME` keeps polling. The web stream
+  client now calls `/agents/{id}/stream-*` through the v1 base instead of doubling `/api/v1`, so
+  streams work on display-capable clients and relayed capture frames return the whole image.
 - **Relayed clients are operable from their detail page** (P41-02): the detail route accepts both the
   percent-encoded form (`/agents/relay%2F<link>%2F<name>`) and the raw slash form (`/agents/relay/<link>/<name>`),
   and `useAgentId()` decodes the path remainder exactly once so Terminal and Files requests carry the composed

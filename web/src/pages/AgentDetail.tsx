@@ -107,7 +107,7 @@ export default function AgentDetail() {
         {activeTab === 'Tunnels' && id && <TunnelsTab agentId={id} />}
         {activeTab === 'MITM' && id && <MITMTab agentId={id} />}
         {activeTab === 'Debug' && id && <DebugTab agentId={id} />}
-        {activeTab === 'Screen' && id && <ScreenTab agentId={id} />}
+        {activeTab === 'Screen' && id && <ScreenTab agentId={id} capabilities={agent.capabilities} />}
         {activeTab === 'Modes' && id && <ModesTab agentId={id} />}
         {activeTab === 'Survey' && id && <SurveyTab agentId={id} />}
         {activeTab === 'Audit' && (
