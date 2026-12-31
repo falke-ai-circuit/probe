@@ -121,6 +121,9 @@ type Config struct {
 	MaxAgents   int    // max concurrent downstream agents (default 100)
 	MaxPerIP    int    // max connections per IP (default 10)
 	RelayID     string // relay identifier (auto-generated if empty)
+	// P41-13: display-only canonical server name advertised to the upstream
+	// (e.g. the server's TLS-host DNS name). Never used as an identity key.
+	ServerName string
 	// HostID is the host identity this relay DECLARES to its upstream for
 	// topology dedup (P30-01). Empty means os.Hostname() — the honest default,
 	// because the value is a claim about the box, not a fleet credential. Set
@@ -476,7 +479,8 @@ func (r *Relay) adoptUpstream(idx int, conn *websocket.Conn) error {
 			// This is the value relayID already resolved to above (generated
 			// if the config had none, then written back to cfg), so the name
 			// on the wire and the name on the session are one value.
-			ServerID: relayID,
+			ServerID:   relayID,
+			ServerName: r.cfg.ServerName,
 			// P39-01: a listener means this relay is a probe server; a pure
 			// forwarder link has no listener and makes no claim.
 			ServerRole: strings.TrimSpace(r.cfg.ListenAddr) != "",

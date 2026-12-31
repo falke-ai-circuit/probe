@@ -4,6 +4,7 @@ import {
   layoutForce,
   dataFromRaw,
   fitTopologyScale,
+  clientDisplayName,
   type Layout,
   type TopologyData,
   type TopologyNode,
@@ -355,5 +356,17 @@ describe('P39-01 — a peer server-typed node survives transform + layout', () =
     expect(radxa.depth).toBe(1)
     expect(dietpi.depth).toBe(2)
     expect(dist(radxa.x, radxa.y)).toBeLessThan(dist(dietpi.x, dietpi.y))
+  })
+})
+
+describe('P41-13 relayed client label', () => {
+  it('keeps the canonical relay name when origin is the short registration id', () => {
+    const label = clientDisplayName({
+      id: 'relay/fwd-srv-073dd2f8/dietpi-arr',
+      name: 'relay/radxa-e54c/dietpi-arr',
+      origin: 'radxa',
+    })
+    expect(label).toBe('relay/radxa-e54c/dietpi-arr')
+    expect(label).toContain('radxa-e54c')
   })
 })

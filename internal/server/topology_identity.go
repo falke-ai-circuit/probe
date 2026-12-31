@@ -328,6 +328,13 @@ func mergeProof(claim identityClaim, existing []TopologyNode) (canonical, confid
 		// removes: on a box with two listener servers the host-id guess
 		// credits the :443 server's forwarded client to the :7701 server —
 		// wrong, and invisible. Keeping its own node is the honest answer.
+		// P41-13: a server registration naming ITSELF is not an orphan
+		// attribution — its node is being built by this very call, and the
+		// upstream does not list it yet. Keep the own node silently; only a
+		// forwarder naming a MISSING server is the repeat-warning defect.
+		if claim.ServerID == claim.SelfID {
+			return "", "", false
+		}
 		log.Printf("[server] topology: %s declares server_id %q and no relay node carries that name — keeping its own node instead of merging on host_id %q",
 			claim.SelfID, claim.ServerID, claim.HostID)
 		return "", "", false
@@ -653,6 +660,12 @@ func (s *Server) relayNodeFor(rs *relaySession, existing []TopologyNode) (Topolo
 		Active: true, // relay is connected if session exists
 	}
 	if rs.metadata != nil {
+		// P41-13: the peer's canonical display name (e.g. its TLS-host DNS
+		// name) is the operator-facing node name; the id stays the
+		// registration key that children/routes/policies use.
+		if n := strings.TrimSpace(rs.metadata.ServerName); n != "" {
+			node.Name = n
+		}
 		node.Modes = fmt.Sprintf("listen=%s", rs.metadata.ListenAddr)
 		// P30-09: the declared listener also travels on the node, because
 		// mergeProof compares a later session against nodes built earlier

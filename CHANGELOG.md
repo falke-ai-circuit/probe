@@ -32,6 +32,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
 
 ### Fixed
 
+- **Relayed clients carry the relay server's canonical name** (P41-13): a relay
+  registration now advertises a display-only `server_name` (the server's
+  TLS-host DNS name, e.g. `radxa-e54c`) beside its unchanged `server_id`. The
+  topology node and its relayed children use that canonical name
+  (`relay/radxa-e54c/dietpi-arr`), while the composed child id
+  (`relay/<forwarder-link>/<agent>`) stays untouched for policies, routes,
+  relay_delete prefixes and existing rows. A server registration naming itself
+  no longer logs the orphan `server_id` warning on every topology poll; orphan
+  forwarder claims still warn.
 - **Small topology graphs default to a legible fit** (P41-12): `fitTopologyScale` now fits
   per-axis node extents (including label room) instead of a single bounding circle, and
   applies a 0.75 floor for graphs of 12 nodes or fewer (0.6 above) so the live 6-node fleet

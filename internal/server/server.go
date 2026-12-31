@@ -532,6 +532,21 @@ func (s *Server) SetTLSHosts(hosts []string) {
 	s.tlsHosts = append([]string(nil), hosts...)
 }
 
+// canonicalHostname is the server's operator-facing full name: the first
+// DNS name among --tls-host SAN values (P41-13). Empty when the server has
+// only IP SANs or none; callers then keep the registration id as the name.
+// Display alias only — never an identity key.
+func (s *Server) canonicalHostname() string {
+	for _, raw := range s.tlsHosts {
+		h := strings.TrimSpace(raw)
+		if h == "" || net.ParseIP(h) != nil {
+			continue
+		}
+		return h
+	}
+	return ""
+}
+
 // errBuildNoLeafAnchor is the named refusal for a build on a require server
 // served by an operator --cert-file/--key-file pair when the CA that would be
 // embedded does not verify the served leaf and the leaf is not self-signed

@@ -472,9 +472,14 @@ func (pm *peerManager) buildRelay(id string) (*relay.Relay, error) {
 	// allow-plaintext default every field below stays empty and no key file is
 	// opened — the same laziness rule P31-10 applied to secLedgerOf.
 	l1 := pm.l1ConfigFor(rec)
+	serverName := ""
+	if pm.srv != nil {
+		serverName = pm.srv.canonicalHostname()
+	}
 	return relay.New(relay.Config{
 		UpstreamURL: rec.Upstream,
 		RelayID:     rec.ID,
+		ServerName:  serverName,
 		Token:       raw,
 		MaxAgents:   rec.MaxAgents,
 		ListenAddr:  rec.Listen,

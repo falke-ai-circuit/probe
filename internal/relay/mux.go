@@ -158,6 +158,10 @@ type RelayMetadata struct {
 	// relay session. Absent on relays too old to send it — absence is "no
 	// claim", which the receiver answers with its guarded host-id path.
 	ServerID string `json:"server_id,omitempty"`
+	// P41-13: the operator-facing canonical name of this server (its TLS-host
+	// DNS name, e.g. radxa-e54c). Display only: ServerID/relay_id stay the
+	// identity that routes, policies and relay_delete are keyed on.
+	ServerName string `json:"server_name,omitempty"`
 	// P39-01: this relay IS a probe server — it serves its own downstream port.
 	// Set from cfg.ListenAddr != "" at registration. Absent on older relays:
 	// absence is "no claim" and the upstream keeps today's `relay` node type.
