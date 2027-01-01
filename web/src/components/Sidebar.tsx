@@ -2,6 +2,7 @@ import { NavLink } from 'react-router-dom'
 import { clearToken } from '../api/client'
 import { LayoutDashboard, Monitor, Wrench, Clock, Settings, LogOut, Radar, ArrowDownUp, KeyRound, GitBranch, Activity, Network, Menu, X } from 'lucide-react'
 import { useState } from 'react'
+import { useTransfersActivity } from '../transfers/activity'
 
 const navItems = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard },
@@ -18,6 +19,7 @@ const navItems = [
 
 export default function Sidebar() {
   const [open, setOpen] = useState(false)
+  const activity = useTransfersActivity()
   const handleLogout = () => { clearToken(); window.location.reload() }
   const close = () => setOpen(false)
 
@@ -39,6 +41,13 @@ export default function Sidebar() {
             const Icon = item.icon
             return (
               <NavLink key={item.to} to={item.to} end={item.to === '/'} onClick={close} className={({ isActive }) => isActive ? 'active' : ''}>
+                {item.to === '/transfers' && activity.state !== 'idle' && (
+                  <span
+                    className={`nav-activity-dot is-${activity.state}`}
+                    aria-label={`transfers ${activity.state}`}
+                    title={`${activity.active} active, ${activity.failed} failed`}
+                  />
+                )}
                 <span className="nav-icon"><Icon size={18} strokeWidth={1.5} /></span>
                 {item.label}
               </NavLink>

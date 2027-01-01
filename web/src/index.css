@@ -46,6 +46,8 @@
   --info: #3b82f6;
   --red: var(--danger);
   --yellow: var(--warning);
+  --activity-dot: var(--yellow);
+  --activity-dot-size: 6px;
   --cyan: var(--info);
   --blue: var(--info);
   --purple: #8b5cf6;
@@ -577,6 +579,19 @@ table tr.clickable { cursor: pointer; }
 @keyframes pulse-red {
   0%,100% { box-shadow: 0 0 4px var(--red); }
   50% { box-shadow: 0 0 10px var(--red), 0 0 18px var(--danger-a40); }
+}
+/* P43-03: transfers activity dot — first child of the /transfers nav row.
+   Tokens only (no raw colour literals); blink while active, pulse-red on error. */
+.nav-activity-dot {
+  display: inline-block; width: var(--activity-dot-size); height: var(--activity-dot-size);
+  border-radius: 50%; flex-shrink: 0; margin-right: 6px;
+  background: var(--activity-dot); box-shadow: var(--yellow-glow);
+}
+.nav-activity-dot.is-active { animation: transfer-blink 1.2s ease-in-out infinite; }
+.nav-activity-dot.is-error  { background: var(--red); animation: pulse-red 1s infinite; }
+@keyframes transfer-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.15; } }
+@media (prefers-reduced-motion: reduce) {
+  .nav-activity-dot.is-active, .nav-activity-dot.is-error { animation: none; }
 }
 @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 .spin { animation: spin 1s linear infinite; }

@@ -408,23 +408,35 @@ export const api = {
       body: JSON.stringify({ server_url: serverUrl, token: token || '' }),
     }),
 
-  // File transfers (global)
-  listTransfers: () => apiFetch<FileTransfer[]>('/transfers'),
+  // File transfers (global) — P43 canonical state + activity indicator
+  listTransfers: (state?: string, agentId?: string) => {
+    const q = new URLSearchParams()
+    if (state) q.set('state', state)
+    if (agentId) q.set('agent_id', agentId)
+    const qs = q.toString()
+    return apiFetch<FileTransfer[]>(`/transfers${qs ? '?' + qs : ''}`)
+  },
+  getTransfersActivity: () =>
+    apiFetch<{ active: number; interrupted: number; failed: number; updated_at: string }>('/transfers/activity'),
   getTransfer: (id: string) =>
     apiFetch<FileTransfer & { percent: number }>(`/transfers/${id}`),
+  interruptTransfer: (id: string) =>
+    apiFetch<{ interrupted: string; acked_offset: number }>(`/transfers/${id}/interrupt`, { method: 'POST', body: '{}' }),
   pauseTransfer: (id: string) =>
     apiFetch<{ paused: string }>(`/transfers/${id}/pause`, { method: 'POST', body: '{}' }),
   resumeTransfer: (id: string, localPath?: string) =>
     apiFetch<{ resumed: string }>(`/transfers/${id}/resume`, {
       method: 'POST',
-      body: JSON.stringify({ local_path: localPath || '' }),
+      body: localPath ? JSON.stringify({ local_path: localPath }) : '{}',
     }),
   cancelTransfer: (id: string) =>
     apiFetch<{ cancelled: string }>(`/transfers/${id}/cancel`, { method: 'POST', body: '{}' }),
-  verifyTransfer: (id: string, verifyPath: string) =>
+  deleteTransfer: (id: string) =>
+    apiFetch<{ deleted: string }>(`/transfers/${id}`, { method: 'DELETE' }),
+  verifyTransfer: (id: string, verifyPath?: string) =>
     apiFetch<{ verified: boolean; expected: string; actual: string }>(`/transfers/${id}/verify`, {
       method: 'POST',
-      body: JSON.stringify({ verify_path: verifyPath }),
+      body: verifyPath ? JSON.stringify({ verify_path: verifyPath }) : '{}',
     }),
 
   // Security management

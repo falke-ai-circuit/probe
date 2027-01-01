@@ -160,14 +160,27 @@ export interface FileTransfer {
   agent_id: string
   direction: string      // "upload" or "download"
   remote_path: string
+  local_path?: string
+  part_path?: string
   total_size: number
   offset: number
+  acked_offset?: number
   chunk_size: number
   sha256?: string
-  status: string         // "pending", "transferring", "completed", "failed", "paused"
-  created_at: string
-  updated_at: string
+  sha256_done?: string
+  state?: string         // P43 canonical: queued|active|interrupted|done|failed|cancelled
+  status: string         // legacy mirror of state
+  reason?: string
   error?: string
+  error_code?: string
+  source_size?: number
+  source_mtime?: number
+  idem_key?: string
+  attempt?: number
+  created_at: string
+  started_at?: string
+  updated_at: string
+  completed_at?: string
 }
 
 export interface CredentialMatch {
