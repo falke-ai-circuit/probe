@@ -30,6 +30,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
   skip-verify arm, and a missing CA keeps the P19-01 `wss upstream without CA` refusal. The CA PEM is
   never logged and does not appear in audit entries.
 
+### Changed
+
+- **Operator-grade PROBE theme + restored dashboard glows** (P42-02): P39-03's ANCHOR-derived
+  rounded/Inter look is replaced by a tighter operator theme — `--radius: 3px`, calmer
+  hover/focus tokens, near-black green surfaces and PROBE green `--accent: #2ed66a` — while
+  keeping the ONE `:root` token architecture (0 raw colour literals outside `:root`). Dashboard
+  `.stat-card` / `.card` and the topology panel gain token-driven `--dashboard-glow` /
+  `--dashboard-glow-strong` halos; active graph nodes and edges use `--graph-node-glow` /
+  `--graph-edge-glow`. Its MANTLE-derived font choice was superseded by P42-03 below. Deployed
+  in P42-04 at `b8849b0` (`assets/index-Booq8t7_.css`, `assets/index-C8s5wcH2.js`).
+- **Self-hosted Terminus UI font** (P42-03): replaces the Inter / JetBrains Mono / Orbitron web
+  fonts with Terminus embedded in the repo — `web/public/fonts/Terminus.woff2` (30,936 B) +
+  `Terminus.ttf` (118,548 B) + GPL-2.0 licence — loaded by a local `@font-face` with no Google
+  Fonts CDN `@import`. `--font-sans`, `--font-ui`, `--font-mono` and `--font-display` all resolve
+  to Terminus while `code`/`kbd` stay on the mono token; legacy Inter/JetBrains/Orbitron names
+  are gone from the stylesheet. Deployed in P42-04 at `b8849b0`; the embedded binary serves
+  `/fonts/Terminus.woff2`.
+
 ### Fixed
 
 - **Relayed Wayland capture returns the rendered frame, never an empty 200** (P41-15):
@@ -69,13 +87,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
   instead of hanging the capability probe; if the display then refuses GetImage
   on its rootless root drawable, screen/region capture falls back to a readable
   framebuffer rather than returning a transport-shaped 500.
-- **PROBE favicon is the owner-supplied green broken-ring mark** (P42-01): the P41-10
-  generated cyan P is retired. `web/public/favicon.svg` is now a clean vector redraw
-  of the source image — a neon-green broken ring with an inner curved stroke, a soft
-  SVG Gaussian glow and a near-black tile — and the matching ICO / 16 / 32 / 48 PNG /
-  180 px apple-touch set is in `web/public` and the rebuilt `web/dist`. `index.html`
-  links all six; the built binary serves `/favicon.ico` as
-  `image/vnd.microsoft.icon`.
+- **PROBE favicon is the owner-supplied green broken-ring mark** (P42-01, revised by P42-01R):
+  the P41-10 generated cyan P is retired. The initial P42-01 cut was revised by P42-01R — see the
+  P42-01R entry below for the shipped transparent green glowing set. `index.html` links all six
+  files; the built binary serves `/favicon.ico` as `image/vnd.microsoft.icon`.
+- **PROBE favicon reworked to a transparent green glowing radar mark** (P42-01R): supersedes the
+  initial P42-01 set. `web/public/favicon.svg` has no background rect or tile — a green (`#2dff70`)
+  broken ring plus inner curved stroke on a transparent canvas with a green glow; the matching
+  `favicon.ico` / 16 / 32 / 48 PNG / 180 px apple-touch set is byte-identical in `web/public` and
+  `web/dist`. Shipped `favicon.ico` 6225 B, `favicon.svg` 1424 B; `index.html` links all six; the
+  built binary serves `/favicon.ico` as `image/vnd.microsoft.icon`. Deployed in P42-04 at
+  `b8849b0`.
 - **PROBE has its own cyan-P favicon** (P41-10): the ANCHOR favicon set copied in P39-04 is
   replaced by a PROBE-specific mark (`favicon.svg`, `favicon.ico`, 16/32/48 PNG, 180 px
   apple-touch icon) in `web/public` and the rebuilt `web/dist`; `index.html` links all six
