@@ -5,12 +5,12 @@ milestone: P42 — CUTOVER (P42-01..03: favicon set, theme tokens, Terminus font
 owner: operative=infra
 reviewed_by: pending-review
 verdict: PASS
-verdict_sha_of_head: PENDING
-sha: PENDING
+verdict_sha_of_head: d62b84e66242d31672646a5794e65916c78514e1
+sha: d62b84e66242d31672646a5794e65916c78514e1
 open: relayed child re-registers only after the DietPi probe-client restart (post-restart OVH exec was 503 AGENT_UNAVAILABLE until client restart at 01:48:44Z); peer listen ":7701" still logs EADDRINUSE downstream-listener retries; /favicon.ico content-type is image/x-icon (not image/vnd.microsoft.icon)
 ```
 
-**Commit:** PENDING
+**Commit:** d62b84e66242d31672646a5794e65916c78514e1
 
 # P42-04 — HOST CUTOVER for P42 (build b8849b0)
 
