@@ -8,7 +8,7 @@ verdict: PASS
 review_status: pending-P43-05 (reviewer gate)
 head_at_spec: 0abe7d2 (P42-06 close; deployed build b8849b0)
 verdict_sha_of_head: 0abe7d2
-**Commit:** PENDING-RECORD
+**Commit:** db40d6daaab950a11eb265c828c0d3a5f7e40d05
 open: D1 resume needs LocalPath persisted (today it is never stored, so /resume requires the caller to re-send it — api_v1_transfer.go:150-165); D3-D4 auto-resume on agent reconnect is a knob, default off, so on_resume is operator action unless P43-02 enables it; test substrate is gorproxmox secondary container (production OVH/radxa untouched).
 ```
 
