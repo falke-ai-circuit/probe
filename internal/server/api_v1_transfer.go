@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/falke-ai-circuit/probe/internal/protocol"
 )
@@ -30,6 +31,7 @@ func (s *Server) handleV1CreateTransfer(w http.ResponseWriter, r *http.Request) 
 		RemotePath string `json:"remote_path"`
 		LocalPath  string `json:"local_path"`
 		ChunkSize  int    `json:"chunk_size"`
+		TransferID string `json:"transfer_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid JSON: "+err.Error())
@@ -51,29 +53,42 @@ func (s *Server) handleV1CreateTransfer(w http.ResponseWriter, r *http.Request) 
 		params.LocalPath = resolved
 	}
 
-	transfer, err := s.transferMgr.Create(agentID, params.Direction, params.RemotePath, params.LocalPath, params.ChunkSize)
+	opts := TransferCreateOptions{IdemKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")), TransferID: params.TransferID}
+	if opts.IdemKey == "" {
+		opts.IdemKey = strings.TrimSpace(params.TransferID)
+	}
+	// For downloads the source hash is measured at create (P43-01 §1).
+	if params.Direction == "download" {
+		if sum, size, herr := s.remoteHash(agentID, params.RemotePath); herr == nil {
+			opts.PrecomputedSHA, opts.PrecomputedSize = sum, size
+		}
+	}
+	transfer, existed, err := s.transferMgr.CreateWithOptions(agentID, params.Direction, params.RemotePath, params.LocalPath, params.ChunkSize, opts)
 	if err != nil {
+		if errors.Is(err, ErrIdempotencyConflict) {
+			writeError(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", err.Error())
+		return
+	}
+	if existed {
+		writeJSON(w, http.StatusOK, transfer)
 		return
 	}
 
 	// For upload, start the transfer in background
-	if params.Direction == "upload" && params.LocalPath != "" {
+	if params.Direction == "upload" && transfer.LocalPath != "" {
 		go func() {
-			if err := s.transferMgr.ExecuteUpload(transfer, params.LocalPath, s.forwardToAgent); err != nil {
-				// Error already recorded in transfer state
-				return
-			}
+			_ = s.transferMgr.ExecuteUpload(transfer, transfer.LocalPath, s.forwardToAgent)
 		}()
 	}
 
 	// For download, start in background — the caller provides local_path
 	// as where to save the downloaded file on the server.
-	if params.Direction == "download" && params.LocalPath != "" {
+	if params.Direction == "download" && transfer.LocalPath != "" {
 		go func() {
-			if err := s.transferMgr.ExecuteDownload(transfer, params.LocalPath, s.forwardToAgent); err != nil {
-				return
-			}
+			_ = s.transferMgr.ExecuteDownload(transfer, transfer.LocalPath, s.forwardToAgent)
 		}()
 	}
 
@@ -86,7 +101,7 @@ func (s *Server) handleV1ListTransfers(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.v1CheckAuth(w, r, "list"); !ok {
 		return
 	}
-	transfers := s.transferMgr.List()
+	transfers := s.transferMgr.ListFiltered(strings.TrimSpace(r.URL.Query().Get("state")), strings.TrimSpace(r.URL.Query().Get("agent_id")))
 	writeJSON(w, http.StatusOK, transfers)
 }
 
@@ -108,27 +123,48 @@ func (s *Server) handleV1GetTransfer(w http.ResponseWriter, r *http.Request) {
 		Percent float64 `json:"percent"`
 	}
 	pct := 0.0
+	acked := transfer.AckedOffset
+	if acked == 0 {
+		acked = transfer.Offset
+	}
 	if transfer.TotalSize > 0 {
-		pct = float64(transfer.Offset) / float64(transfer.TotalSize) * 100
+		pct = float64(acked) / float64(transfer.TotalSize) * 100
 	}
 	writeJSON(w, http.StatusOK, transferWithPercent{FileTransfer: transfer, Percent: pct})
 }
 
-// handleV1PauseTransfer pauses a transfer.
+// handleV1InterruptTransfer interrupts an active transfer (P43-01 §2.1).
+// POST /api/v1/transfers/{id}/interrupt
+func (s *Server) handleV1InterruptTransfer(w http.ResponseWriter, r *http.Request) {
+	transferID := r.PathValue("id")
+	if _, ok := s.v1CheckAuth(w, r, "fs-write"); !ok {
+		return
+	}
+	acked, err := s.transferMgr.Interrupt(transferID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"interrupted": transferID, "acked_offset": acked})
+}
+
+// handleV1PauseTransfer pauses a transfer (alias of interrupt).
 // POST /api/v1/transfers/{id}/pause
 func (s *Server) handleV1PauseTransfer(w http.ResponseWriter, r *http.Request) {
 	transferID := r.PathValue("id")
 	if _, ok := s.v1CheckAuth(w, r, "fs-write"); !ok {
 		return
 	}
-	if err := s.transferMgr.Pause(transferID); err != nil {
+	acked, err := s.transferMgr.Interrupt(transferID)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"paused": transferID})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"paused": transferID, "interrupted": transferID, "acked_offset": acked})
 }
 
-// handleV1ResumeTransfer resumes a paused transfer.
+// handleV1ResumeTransfer resumes an interrupted transfer. The body may be empty:
+// LocalPath comes from the durable record (P43-01 §2.1/A11).
 // POST /api/v1/transfers/{id}/resume
 func (s *Server) handleV1ResumeTransfer(w http.ResponseWriter, r *http.Request) {
 	transferID := r.PathValue("id")
@@ -140,31 +176,37 @@ func (s *Server) handleV1ResumeTransfer(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "transfer not found")
 		return
 	}
+	var params struct {
+		LocalPath string `json:"local_path"`
+	}
+	if r.Body != nil {
+		if derr := json.NewDecoder(r.Body).Decode(&params); derr != nil && !errors.Is(derr, io.EOF) {
+			writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid JSON: "+derr.Error())
+			return
+		}
+	}
+	localPath := transfer.LocalPath
+	if strings.TrimSpace(params.LocalPath) != "" {
+		localPath = params.LocalPath
+		s.transferMgr.SetLocalPath(transferID, localPath)
+	}
 	if err := s.transferMgr.Resume(transferID); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", err.Error())
 		return
 	}
 
-	// Restart the transfer execution in background
-	// For upload we need the local path — the caller must provide it in the body
-	var params struct {
-		LocalPath string `json:"local_path"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&params)
-
-	if transfer.Direction == "upload" && params.LocalPath != "" {
+	if localPath != "" && transfer.Direction == "upload" {
 		go func() {
-			_ = s.transferMgr.ExecuteUpload(transfer, params.LocalPath, s.forwardToAgent)
+			_ = s.transferMgr.ExecuteUpload(transfer, localPath, s.forwardToAgent)
 		}()
 	}
-	// For download, we need the local save path
-	if transfer.Direction == "download" && params.LocalPath != "" {
+	if localPath != "" && transfer.Direction == "download" {
 		go func() {
-			_ = s.transferMgr.ExecuteDownload(transfer, params.LocalPath, s.forwardToAgent)
+			_ = s.transferMgr.ExecuteDownload(transfer, localPath, s.forwardToAgent)
 		}()
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{"resumed": transferID})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"resumed": transferID, "state": TransferStateActive, "local_path": localPath})
 }
 
 // handleV1CancelTransfer cancels a transfer.
@@ -181,6 +223,39 @@ func (s *Server) handleV1CancelTransfer(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]interface{}{"cancelled": transferID})
 }
 
+// handleV1DeleteTransfer removes a terminal transfer row.
+// DELETE /api/v1/transfers/{id}
+func (s *Server) handleV1DeleteTransfer(w http.ResponseWriter, r *http.Request) {
+	transferID := r.PathValue("id")
+	if _, ok := s.v1CheckAuth(w, r, "fs-write"); !ok {
+		return
+	}
+	if err := s.transferMgr.DeleteTerminal(transferID); err != nil {
+		if errors.Is(err, ErrTransferTerminal) {
+			writeError(w, http.StatusConflict, "TRANSFER_ACTIVE", err.Error())
+			return
+		}
+		writeError(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"deleted": transferID})
+}
+
+// handleV1TransfersActivity returns the indicator counts without a list scan.
+// GET /api/v1/transfers/activity
+func (s *Server) handleV1TransfersActivity(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.v1CheckAuth(w, r, "list"); !ok {
+		return
+	}
+	active, interrupted, failed, updated := s.transferMgr.Activity()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"active":      active,
+		"interrupted": interrupted,
+		"failed":      failed,
+		"updated_at":  updated.UTC().Format(time.RFC3339),
+	})
+}
+
 // handleV1VerifyTransfer verifies the SHA256 of a transferred file.
 // POST /api/v1/transfers/{id}/verify
 // Body: {"verify_path": "/path/to/file"} — path to the file to verify
@@ -192,22 +267,37 @@ func (s *Server) handleV1VerifyTransfer(w http.ResponseWriter, r *http.Request) 
 	var params struct {
 		VerifyPath string `json:"verify_path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
-		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid JSON: "+err.Error())
+	if r.Body != nil {
+		if derr := json.NewDecoder(r.Body).Decode(&params); derr != nil && !errors.Is(derr, io.EOF) {
+			writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid JSON: "+derr.Error())
+			return
+		}
+	}
+	transfer, ok := s.transferMgr.Get(transferID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "transfer not found")
 		return
 	}
-	if params.VerifyPath == "" {
+	verifyPath := params.VerifyPath
+	if verifyPath == "" {
+		verifyPath = transfer.LocalPath
+	}
+	if verifyPath == "" {
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "verify_path is required")
 		return
 	}
-	match, actualHash, err := s.transferMgr.Verify(transferID, params.VerifyPath)
+	match, actualHash, err := s.transferMgr.Verify(transferID, verifyPath)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "VERIFY_FAILED", err.Error())
 		return
 	}
+	if !match {
+		s.transferMgr.MarkFailedCode(transferID, TransferErrSHAMismatch,
+			"verify mismatch: actual "+actualHash+" != expected "+transfer.SHA256)
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"verified":    match,
-		"expected":    s.transferMgr.transfers[transferID].SHA256,
+		"expected":    transfer.SHA256,
 		"actual":      actualHash,
 		"transfer_id": transferID,
 	})

@@ -102,14 +102,14 @@ func TestTransferManager_PauseResume(t *testing.T) {
 		t.Errorf("expected status=paused, got %q", tr.Status)
 	}
 
-	// Resume
+	// Resume (P43: interrupted -> active; legacy mirror is transferring)
 	if err := tm.Resume(transfer.ID); err != nil {
 		t.Fatalf("Resume failed: %v", err)
 	}
 
 	tr, _ = tm.Get(transfer.ID)
-	if tr.Status != "pending" {
-		t.Errorf("expected status=pending after resume, got %q", tr.Status)
+	if tr.Status != "transferring" || tr.State != TransferStateActive {
+		t.Errorf("expected status=transferring/state=active after resume, got %q/%q", tr.Status, tr.State)
 	}
 }
 
@@ -449,10 +449,10 @@ func TestV1_ResumeTransfer(t *testing.T) {
 		t.Error("expected ok=true")
 	}
 
-	// Verify it's pending again
+	// Verify it's active again (P43: interrupted -> active)
 	tr, _ := srv.transferMgr.Get(transfer.ID)
-	if tr.Status != "pending" {
-		t.Errorf("expected status=pending, got %q", tr.Status)
+	if tr.Status != "transferring" || tr.State != TransferStateActive {
+		t.Errorf("expected status=transferring/state=active, got %q/%q", tr.Status, tr.State)
 	}
 }
 

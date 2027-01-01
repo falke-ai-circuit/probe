@@ -239,7 +239,7 @@ func (s *Server) handleV1FSRawUpload(w http.ResponseWriter, r *http.Request) {
 	if total > 0 {
 		resp["total"] = total
 	}
-	resp["upload_id"] = s.transferMgr.TrackRawUpload(agentID, path, partPath, total, next).ID
+	resp["upload_id"] = s.transferMgr.TrackRawUpload(agentID, path, partPath, total, next, strings.TrimSpace(r.Header.Get("Idempotency-Key"))).ID
 
 	if total > 0 && next >= total {
 		whole, size, err := s.remoteHash(agentID, partPath)

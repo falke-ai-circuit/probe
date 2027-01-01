@@ -610,6 +610,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		s.connWriteMu[agentID] = writeMu
 		s.mu.Unlock()
 		s.noteForwardLink(agentID, link)
+		go s.autoResumeTransfers(agentID)
 		if s.tokenTTL > 0 {
 			s.SetTokenExpiry(agentID, time.Now().Add(s.tokenTTL))
 		}
@@ -652,6 +653,9 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// same defect from the other side.
 	s.connWriteMu[agentID] = writeMu
 	s.mu.Unlock()
+
+	// P43-01 D-4 (default off): resume agent_disconnect rows for this agent.
+	go s.autoResumeTransfers(agentID)
 
 	// Check if this agent was recently updated. If so, the old process is
 	// still running (with the old PID). We need to kill it via the new agent.

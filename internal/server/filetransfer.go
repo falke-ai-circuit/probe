@@ -5,11 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,26 +19,83 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Resumable file transfer manager
+// P43 — resumable, interruptible file transfer manager
 // ---------------------------------------------------------------------------
 
-// FileTransfer represents the state of a single file transfer operation.
+// Canonical transfer states (P43-01 §1). State is authoritative; Status is the
+// legacy mirror read by older callers.
+const (
+	TransferStateQueued      = "queued"
+	TransferStateActive      = "active"
+	TransferStateInterrupted = "interrupted"
+	TransferStateDone        = "done"
+	TransferStateFailed      = "failed"
+	TransferStateCancelled   = "cancelled"
+)
+
+// Interrupted reasons (P43-01 §1).
+const (
+	TransferReasonOperator        = "operator"
+	TransferReasonAgentDisconnect = "agent_disconnect"
+	TransferReasonServerRestart   = "server_restart"
+)
+
+// Transfer error codes (P43-01 §1/§3).
+const (
+	TransferErrSourceChanged = "SOURCE_CHANGED"
+	TransferErrSHAMismatch   = "SHA_MISMATCH"
+	TransferErrPartDiverged  = "PART_DIVERGED"
+)
+
+var (
+	// ErrIdempotencyConflict maps to HTTP 409 IDEMPOTENCY_CONFLICT.
+	ErrIdempotencyConflict = errors.New("IDEMPOTENCY_CONFLICT")
+	// ErrTransferTerminal reports an operation on a done/failed/cancelled row.
+	ErrTransferTerminal = errors.New("transfer is terminal")
+)
+
+const (
+	transferCheckpointBytes    = 1 << 20
+	transferCheckpointInterval = 500 * time.Millisecond
+)
+
+// FileTransfer represents the durable state of a single file transfer.
+// Existing JSON field names are kept; P43 adds the canonical State/AckedOffset
+// model while Offset and Status remain as legacy mirrors.
 type FileTransfer struct {
-	ID         string    `json:"id"`
-	AgentID    string    `json:"agent_id"`
-	Direction  string    `json:"direction"`   // "upload" (server→agent) or "download" (agent→server)
-	RemotePath string    `json:"remote_path"`
-	// PartPath is the "<path>.part" the raw upload writes into until the whole
-	// file is verified (P8-06 §5.1.3). Empty for legacy chunked transfers.
-	PartPath   string    `json:"part_path,omitempty"`
-	TotalSize  int64     `json:"total_size"`
-	Offset     int64     `json:"offset"`      // current offset (for resume)
-	ChunkSize  int       `json:"chunk_size"`
-	SHA256     string    `json:"sha256,omitempty"`
-	Status     string    `json:"status"`      // "pending", "transferring", "completed", "failed", "paused"
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
-	Error      string    `json:"error,omitempty"`
+	ID              string    `json:"id"`
+	AgentID         string    `json:"agent_id"`
+	Direction       string    `json:"direction"` // "upload" (server→agent) or "download" (agent→server)
+	RemotePath      string    `json:"remote_path"`
+	LocalPath       string    `json:"local_path"`
+	PartPath        string    `json:"part_path,omitempty"`
+	TotalSize       int64     `json:"total_size"`
+	AckedOffset     int64     `json:"acked_offset"`     // last chunk CONFIRMED by the peer
+	Offset          int64     `json:"offset,omitempty"` // legacy mirror of AckedOffset
+	ChunkSize       int       `json:"chunk_size"`
+	SHA256          string    `json:"sha256,omitempty"`
+	SHA256Done      string    `json:"sha256_done,omitempty"`
+	State           string    `json:"state"`
+	Status          string    `json:"status"` // legacy mirror of State, read-only
+	Reason          string    `json:"reason,omitempty"`
+	Error           string    `json:"error,omitempty"`
+	ErrorCode       string    `json:"error_code,omitempty"`
+	SourceSize      int64     `json:"source_size,omitempty"`
+	SourceMtimeUnix int64     `json:"source_mtime,omitempty"`
+	IdemKey         string    `json:"idem_key,omitempty"`
+	Attempt         int       `json:"attempt"`
+	CreatedAt       time.Time `json:"created_at"`
+	StartedAt       time.Time `json:"started_at,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at"`
+	CompletedAt     time.Time `json:"completed_at,omitempty"`
+}
+
+// TransferCreateOptions carries create-time options (P43-01 §1/§2.1).
+type TransferCreateOptions struct {
+	IdemKey         string
+	TransferID      string
+	PrecomputedSHA  string
+	PrecomputedSize int64
 }
 
 // transferStatePath is where transfer state is persisted.
@@ -44,17 +103,21 @@ const transferStatePath = "transfers.json"
 
 // TransferManager manages resumable file transfers between server and agents.
 type TransferManager struct {
-	mu        sync.Mutex
-	transfers map[string]*FileTransfer
-	savePath  string
+	mu               sync.Mutex
+	transfers        map[string]*FileTransfer
+	savePath         string
+	writeCount       int
+	lastCheckpointAt time.Time
+	persistedOffset  map[string]int64
 }
 
 // NewTransferManager creates a new transfer manager. If savePath is non-empty,
 // transfer state is loaded from and persisted to that file.
 func NewTransferManager(savePath string) *TransferManager {
 	tm := &TransferManager{
-		transfers: make(map[string]*FileTransfer),
-		savePath:  savePath,
+		transfers:       make(map[string]*FileTransfer),
+		savePath:        savePath,
+		persistedOffset: make(map[string]int64),
 	}
 	if savePath != "" {
 		tm.load()
@@ -62,103 +125,248 @@ func NewTransferManager(savePath string) *TransferManager {
 	return tm
 }
 
-// Create initiates a new file transfer. For "upload" direction, the server
-// reads the local file at localPath and sends chunks to the agent via fs-write.
-// For "download" direction, the server sends fs-read commands to the agent and
-// assembles the file locally.
+// legacyStatus maps a canonical State to the legacy Status vocabulary.
+func legacyStatus(state string) string {
+	switch state {
+	case TransferStateQueued:
+		return "pending"
+	case TransferStateActive:
+		return "transferring"
+	case TransferStateInterrupted:
+		return "paused"
+	case TransferStateDone:
+		return "completed"
+	case TransferStateFailed, TransferStateCancelled:
+		return state
+	}
+	return state
+}
+
+func stateFromLegacy(status string) string {
+	switch status {
+	case "pending", "":
+		return TransferStateQueued
+	case "transferring":
+		return TransferStateActive
+	case "paused":
+		return TransferStateInterrupted
+	case "completed":
+		return TransferStateDone
+	case "failed":
+		return TransferStateFailed
+	case "cancelled":
+		return TransferStateCancelled
+	}
+	return status
+}
+
+// canTransition reports whether P43-01 §1 permits from→to.
+func canTransition(from, to string) bool {
+	if from == "" {
+		return true
+	}
+	if from == to {
+		return true
+	}
+	switch from {
+	case TransferStateQueued:
+		return to == TransferStateActive || to == TransferStateInterrupted || to == TransferStateCancelled
+	case TransferStateActive:
+		return to == TransferStateInterrupted || to == TransferStateDone ||
+			to == TransferStateFailed || to == TransferStateCancelled
+	case TransferStateInterrupted:
+		return to == TransferStateActive || to == TransferStateFailed || to == TransferStateCancelled
+	}
+	return false
+}
+
+func isTerminalState(state string) bool {
+	return state == TransferStateDone || state == TransferStateFailed || state == TransferStateCancelled
+}
+
+func (tm *TransferManager) setStateLocked(t *FileTransfer, state, reason, code, msg string) {
+	t.State = state
+	t.Status = legacyStatus(state)
+	t.UpdatedAt = time.Now().UTC()
+	if state == TransferStateInterrupted {
+		t.Reason = reason
+	} else {
+		t.Reason = ""
+	}
+	if code != "" {
+		t.ErrorCode = code
+	}
+	if msg != "" {
+		t.Error = msg
+	}
+	if state == TransferStateDone {
+		t.CompletedAt = t.UpdatedAt
+	}
+}
+
+// Create initiates a new file transfer (legacy wrapper).
 func (tm *TransferManager) Create(agentID, direction, remotePath, localPath string, chunkSize int) (*FileTransfer, error) {
+	t, _, err := tm.CreateWithOptions(agentID, direction, remotePath, localPath, chunkSize, TransferCreateOptions{})
+	return t, err
+}
+
+// CreateWithOptions initiates a transfer, honouring Idempotency-Key semantics.
+// The bool is true when an existing matching record was returned.
+func (tm *TransferManager) CreateWithOptions(agentID, direction, remotePath, localPath string, chunkSize int, opts TransferCreateOptions) (*FileTransfer, bool, error) {
 	if agentID == "" {
-		return nil, fmt.Errorf("agent_id is required")
+		return nil, false, fmt.Errorf("agent_id is required")
 	}
 	if direction != "upload" && direction != "download" {
-		return nil, fmt.Errorf("direction must be 'upload' or 'download'")
+		return nil, false, fmt.Errorf("direction must be 'upload' or 'download'")
 	}
 	if remotePath == "" {
-		return nil, fmt.Errorf("remote_path is required")
+		return nil, false, fmt.Errorf("remote_path is required")
 	}
 	if chunkSize <= 0 {
-		chunkSize = 64 * 1024 // default 64KB
+		chunkSize = 64 * 1024
 	}
 	if chunkSize > 512*1024 {
-		chunkSize = 512 * 1024 // cap at 512KB
+		chunkSize = 512 * 1024
 	}
 
-	transfer := &FileTransfer{
-		ID:         generateTransferID(),
-		AgentID:    agentID,
-		Direction:  direction,
-		RemotePath: remotePath,
-		ChunkSize:  chunkSize,
-		Status:     "pending",
-		CreatedAt:  time.Now().UTC(),
-		UpdatedAt:  time.Now().UTC(),
-	}
-
-	// For upload, compute total size and SHA256 from local file.
+	var total, sourceSize, sourceMtime int64
+	var sum string
 	if direction == "upload" {
 		if localPath == "" {
-			return nil, fmt.Errorf("local_path is required for upload")
+			return nil, false, fmt.Errorf("local_path is required for upload")
 		}
 		info, err := os.Stat(localPath)
 		if err != nil {
-			return nil, fmt.Errorf("stat local file: %w", err)
+			return nil, false, fmt.Errorf("stat local file: %w", err)
 		}
-		transfer.TotalSize = info.Size()
-		hash, err := hashFileForTransfer(localPath)
+		total, sourceSize, sourceMtime = info.Size(), info.Size(), info.ModTime().Unix()
+		sum, err = hashFileForTransfer(localPath)
 		if err != nil {
-			return nil, fmt.Errorf("hash local file: %w", err)
+			return nil, false, fmt.Errorf("hash local file: %w", err)
 		}
-		transfer.SHA256 = hash
+	} else if opts.PrecomputedSHA != "" || opts.PrecomputedSize > 0 {
+		sum, total, sourceSize = opts.PrecomputedSHA, opts.PrecomputedSize, opts.PrecomputedSize
+	}
+
+	key := strings.TrimSpace(opts.IdemKey)
+	checkExisting := func() (*FileTransfer, bool, error) {
+		if key == "" {
+			return nil, false, nil
+		}
+		for _, ex := range tm.transfers {
+			if ex.IdemKey != key {
+				continue
+			}
+			if ex.AgentID == agentID && ex.Direction == direction && ex.RemotePath == remotePath &&
+				ex.TotalSize == total && ex.SHA256 == sum {
+				return ex, true, nil
+			}
+			return nil, false, fmt.Errorf("%w: idempotency key %q was used with a different payload", ErrIdempotencyConflict, key)
+		}
+		return nil, false, nil
 	}
 
 	tm.mu.Lock()
-	tm.transfers[transfer.ID] = transfer
-	tm.mu.Unlock()
-	tm.save()
+	defer tm.mu.Unlock()
+	if ex, found, err := checkExisting(); err != nil || found {
+		return ex, found, err
+	}
 
-	return transfer, nil
+	partPath := ""
+	if direction == "upload" {
+		partPath = remotePath + ".probe-part"
+	} else if localPath != "" {
+		partPath = localPath + ".probe-part"
+	}
+	now := time.Now().UTC()
+	transfer := &FileTransfer{
+		ID:              generateTransferID(),
+		AgentID:         agentID,
+		Direction:       direction,
+		RemotePath:      remotePath,
+		LocalPath:       localPath,
+		PartPath:        partPath,
+		TotalSize:       total,
+		ChunkSize:       chunkSize,
+		SHA256:          sum,
+		State:           TransferStateQueued,
+		Status:          legacyStatus(TransferStateQueued),
+		SourceSize:      sourceSize,
+		SourceMtimeUnix: sourceMtime,
+		IdemKey:         key,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	tm.transfers[transfer.ID] = transfer
+	tm.saveLocked()
+	return transfer, false, nil
+}
+
+// SetDownloadSource records the agent-side source digest/size captured at create.
+func (tm *TransferManager) SetDownloadSource(id, sum string, size int64) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if t, ok := tm.transfers[id]; ok {
+		if sum != "" {
+			t.SHA256 = sum
+		}
+		if size > 0 {
+			t.TotalSize = size
+			t.SourceSize = size
+		}
+		t.UpdatedAt = time.Now().UTC()
+		tm.saveLocked()
+	}
 }
 
 // TrackRawUpload registers (or advances) the session record for a raw-body
-// upload so GET /api/v1/transfers/{id} can report offset/percent for it. The
-// raw path is the §5.1 extension of this manager, not a second subsystem: the
-// bytes move through fs-write chunks, this only keeps the record.
-func (tm *TransferManager) TrackRawUpload(agentID, remotePath, partPath string, total, offset int64) *FileTransfer {
+// upload so GET /api/v1/transfers/{id} can report offset/percent for it.
+func (tm *TransferManager) TrackRawUpload(agentID, remotePath, partPath string, total, offset int64, idemKey ...string) *FileTransfer {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	for _, t := range tm.transfers {
 		if t.AgentID == agentID && t.RemotePath == remotePath && t.Direction == "upload" &&
-			t.Status != "completed" && t.Status != "failed" && t.Status != "cancelled" {
+			!isTerminalState(t.State) {
+			t.AckedOffset = offset
 			t.Offset = offset
 			if total > 0 {
 				t.TotalSize = total
 			}
 			t.PartPath = partPath
+			if len(idemKey) > 0 && t.IdemKey == "" {
+				t.IdemKey = idemKey[0]
+			}
 			t.UpdatedAt = time.Now().UTC()
 			if total > 0 && offset >= total {
-				t.Status = "completed"
+				tm.setStateLocked(t, TransferStateDone, "", "", "")
 			} else {
-				t.Status = "transferring"
+				tm.setStateLocked(t, TransferStateActive, "", "", "")
 			}
 			tm.saveLocked()
 			return t
 		}
 	}
 	t := &FileTransfer{
-		ID:         generateTransferID(),
-		AgentID:    agentID,
-		Direction:  "upload",
-		RemotePath: remotePath,
-		PartPath:   partPath,
-		TotalSize:  total,
-		Offset:     offset,
-		Status:     "transferring",
-		CreatedAt:  time.Now().UTC(),
-		UpdatedAt:  time.Now().UTC(),
+		ID:          generateTransferID(),
+		AgentID:     agentID,
+		Direction:   "upload",
+		RemotePath:  remotePath,
+		PartPath:    partPath,
+		TotalSize:   total,
+		AckedOffset: offset,
+		Offset:      offset,
+		State:       TransferStateActive,
+		CreatedAt:   time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
+	}
+	if len(idemKey) > 0 {
+		t.IdemKey = idemKey[0]
 	}
 	if total > 0 && offset >= total {
-		t.Status = "completed"
+		t.State = TransferStateDone
+		t.CompletedAt = time.Now().UTC()
 	}
+	t.Status = legacyStatus(t.State)
 	tm.transfers[t.ID] = t
 	tm.saveLocked()
 	return t
@@ -183,24 +391,67 @@ func (tm *TransferManager) List() []*FileTransfer {
 	return result
 }
 
-// Pause marks a transfer as paused.
+// ListFiltered returns transfers matching optional state and agent filters.
+func (tm *TransferManager) ListFiltered(state, agentID string) []*FileTransfer {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	result := make([]*FileTransfer, 0, len(tm.transfers))
+	for _, t := range tm.transfers {
+		if state != "" && t.State != state {
+			continue
+		}
+		if agentID != "" && t.AgentID != agentID {
+			continue
+		}
+		result = append(result, t)
+	}
+	return result
+}
+
+// Activity returns the three indicator counts without making the caller scan rows.
+func (tm *TransferManager) Activity() (active, interrupted, failed int, updated time.Time) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	for _, t := range tm.transfers {
+		switch t.State {
+		case TransferStateQueued, TransferStateActive:
+			active++
+		case TransferStateInterrupted:
+			interrupted++
+		case TransferStateFailed:
+			failed++
+		}
+		if t.UpdatedAt.After(updated) {
+			updated = t.UpdatedAt
+		}
+	}
+	return
+}
+
+// Pause is the legacy name for Interrupt.
 func (tm *TransferManager) Pause(id string) error {
+	_, err := tm.Interrupt(id)
+	return err
+}
+
+// Interrupt stops an active/queued transfer at the next chunk boundary.
+func (tm *TransferManager) Interrupt(id string) (int64, error) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	t, ok := tm.transfers[id]
 	if !ok {
-		return fmt.Errorf("transfer %s not found", id)
+		return 0, fmt.Errorf("transfer %s not found", id)
 	}
-	if t.Status != "transferring" && t.Status != "pending" {
-		return fmt.Errorf("cannot pause transfer in status %s", t.Status)
+	if !canTransition(t.State, TransferStateInterrupted) || t.State == TransferStateInterrupted {
+		return 0, fmt.Errorf("cannot interrupt transfer in state %s", t.State)
 	}
-	t.Status = "paused"
-	t.UpdatedAt = time.Now().UTC()
+	tm.setStateLocked(t, TransferStateInterrupted, TransferReasonOperator, "", "")
+	t.Offset = t.AckedOffset
 	tm.saveLocked()
-	return nil
+	return t.AckedOffset, nil
 }
 
-// Resume marks a paused transfer as pending (ready to resume from offset).
+// Resume moves an interrupted transfer back to active and increments Attempt.
 func (tm *TransferManager) Resume(id string) error {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
@@ -208,18 +459,24 @@ func (tm *TransferManager) Resume(id string) error {
 	if !ok {
 		return fmt.Errorf("transfer %s not found", id)
 	}
-	if t.Status != "paused" {
-		return fmt.Errorf("cannot resume transfer in status %s", t.Status)
+	if t.State != TransferStateInterrupted {
+		return fmt.Errorf("cannot resume transfer in state %s", t.State)
 	}
-	t.Status = "pending"
-	t.UpdatedAt = time.Now().UTC()
+	t.Error = ""
+	t.ErrorCode = ""
+	t.Reason = ""
+	tm.setStateLocked(t, TransferStateActive, "", "", "")
+	t.Error = ""
+	t.ErrorCode = ""
+	if t.StartedAt.IsZero() {
+		t.StartedAt = time.Now().UTC()
+	}
+	t.Attempt++
 	tm.saveLocked()
 	return nil
 }
 
-// Cancel marks a transfer as cancelled. The transfer is not deleted — its
-// status is set to "cancelled" so the UI can show it was stopped. The
-// background goroutine checks the status and will stop sending chunks.
+// Cancel marks a transfer as cancelled.
 func (tm *TransferManager) Cancel(id string) error {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
@@ -227,350 +484,722 @@ func (tm *TransferManager) Cancel(id string) error {
 	if !ok {
 		return fmt.Errorf("transfer %s not found", id)
 	}
-	if t.Status == "completed" || t.Status == "failed" || t.Status == "cancelled" {
-		return fmt.Errorf("cannot cancel transfer in status %s", t.Status)
+	if !canTransition(t.State, TransferStateCancelled) || isTerminalState(t.State) {
+		return fmt.Errorf("cannot cancel transfer in state %s", t.State)
 	}
-	t.Status = "cancelled"
-	t.UpdatedAt = time.Now().UTC()
+	tm.setStateLocked(t, TransferStateCancelled, "", "", "")
+	t.Offset = t.AckedOffset
 	tm.saveLocked()
 	return nil
 }
 
-// UpdateOffset updates the current offset of a transfer.
+// UpdateOffset is the legacy per-chunk offset updater used by old callers.
 func (tm *TransferManager) UpdateOffset(id string, offset int64) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	if t, ok := tm.transfers[id]; ok {
+		t.AckedOffset = offset
 		t.Offset = offset
 		t.UpdatedAt = time.Now().UTC()
 		if t.TotalSize > 0 && offset >= t.TotalSize {
-			t.Status = "completed"
-		} else if t.Status == "pending" {
-			t.Status = "transferring"
+			tm.setStateLocked(t, TransferStateDone, "", "", "")
+		} else if t.State == TransferStateQueued {
+			tm.setStateLocked(t, TransferStateActive, "", "", "")
 		}
 		tm.saveLocked()
 	}
 }
 
-// MarkFailed marks a transfer as failed with an error message.
-func (tm *TransferManager) MarkFailed(id string, errMsg string) {
+// AckOffset records a confirmed chunk offset; durable writes are throttled.
+func (tm *TransferManager) AckOffset(id string, offset int64) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	if t, ok := tm.transfers[id]; ok {
-		t.Status = "failed"
-		t.Error = errMsg
+		t.AckedOffset = offset
+		t.Offset = offset
 		t.UpdatedAt = time.Now().UTC()
+		if t.State == TransferStateInterrupted {
+			// An ack that lands after an interrupt is part of the interrupted
+			// record: it must be durable, not left in the throttled window.
+			tm.saveLocked()
+		} else {
+			tm.checkpointLocked(t)
+		}
+	}
+}
+
+// MarkFailed marks a transfer failed without a typed code.
+func (tm *TransferManager) MarkFailed(id string, errMsg string) {
+	tm.MarkFailedCode(id, "", errMsg)
+}
+
+// MarkFailedCode marks a transfer failed with a typed error code.
+func (tm *TransferManager) MarkFailedCode(id, code, errMsg string) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if t, ok := tm.transfers[id]; ok {
+		if isTerminalState(t.State) {
+			return
+		}
+		tm.setStateLocked(t, TransferStateFailed, "", code, errMsg)
+		t.Offset = t.AckedOffset
 		tm.saveLocked()
 	}
 }
 
-// MarkCompleted marks a transfer as completed.
+// MarkInterrupted marks a non-terminal transfer interrupted with a reason.
+func (tm *TransferManager) MarkInterrupted(id, reason string) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if t, ok := tm.transfers[id]; ok {
+		if isTerminalState(t.State) || t.State == TransferStateInterrupted {
+			return
+		}
+		tm.setStateLocked(t, TransferStateInterrupted, reason, "", "")
+		t.Offset = t.AckedOffset
+		tm.saveLocked()
+	}
+}
+
+// MarkCompleted marks a transfer done.
 func (tm *TransferManager) MarkCompleted(id string) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	if t, ok := tm.transfers[id]; ok {
-		t.Status = "completed"
-		t.Offset = t.TotalSize
-		t.UpdatedAt = time.Now().UTC()
+		if t.TotalSize > 0 {
+			t.AckedOffset = t.TotalSize
+			t.Offset = t.TotalSize
+		}
+		tm.setStateLocked(t, TransferStateDone, "", "", "")
 		tm.saveLocked()
 	}
 }
 
-// SetStatus sets the status of a transfer.
+// SetStatus is the legacy setter; it maps old vocabulary into State.
 func (tm *TransferManager) SetStatus(id, status string) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	if t, ok := tm.transfers[id]; ok {
-		t.Status = status
-		t.UpdatedAt = time.Now().UTC()
+		tm.setStateLocked(t, stateFromLegacy(status), "", "", "")
 		tm.saveLocked()
 	}
 }
 
 // Verify checks the SHA256 of the transferred file against the stored hash.
-// For upload direction, it verifies the local file. For download, it verifies
-// the locally assembled file at verifyPath.
 func (tm *TransferManager) Verify(id string, verifyPath string) (bool, string, error) {
 	tm.mu.Lock()
 	t, ok := tm.transfers[id]
+	var expected string
+	if ok {
+		expected = t.SHA256
+	}
 	tm.mu.Unlock()
 	if !ok {
 		return false, "", fmt.Errorf("transfer %s not found", id)
 	}
-	if t.SHA256 == "" {
+	if expected == "" {
 		return false, "", fmt.Errorf("no SHA256 stored for transfer %s", id)
 	}
 	actualHash, err := hashFileForTransfer(verifyPath)
 	if err != nil {
 		return false, actualHash, fmt.Errorf("hash failed: %w", err)
 	}
-	return actualHash == t.SHA256, actualHash, nil
+	return actualHash == expected, actualHash, nil
 }
 
-// Delete removes a transfer from the manager.
+// Delete removes a transfer unconditionally (legacy helper).
 func (tm *TransferManager) Delete(id string) {
 	tm.mu.Lock()
 	delete(tm.transfers, id)
+	delete(tm.persistedOffset, id)
 	tm.saveLocked()
 	tm.mu.Unlock()
 }
 
+// DeleteTerminal removes a transfer only when it is in a terminal state.
+func (tm *TransferManager) DeleteTerminal(id string) error {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	t, ok := tm.transfers[id]
+	if !ok {
+		return fmt.Errorf("transfer %s not found", id)
+	}
+	if !isTerminalState(t.State) {
+		return fmt.Errorf("%w: cannot delete transfer in state %s", ErrTransferTerminal, t.State)
+	}
+	delete(tm.transfers, id)
+	delete(tm.persistedOffset, id)
+	tm.saveLocked()
+	return nil
+}
+
 // ---------------------------------------------------------------------------
-// Upload execution — sends file chunks to agent via fs-write protocol
+// Execution — upload / download
 // ---------------------------------------------------------------------------
 
-// ExecuteUpload runs the actual chunked upload to the agent. It reads the local
-// file in chunks and sends each chunk via forwardToAgent using the file_save
-// protocol command. Supports resume from the current offset.
+func (tm *TransferManager) beginExecution(id string) (*FileTransfer, error) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	t, ok := tm.transfers[id]
+	if !ok {
+		return nil, fmt.Errorf("transfer %s not found", id)
+	}
+	switch t.State {
+	case TransferStateQueued:
+		tm.setStateLocked(t, TransferStateActive, "", "", "")
+		if t.StartedAt.IsZero() {
+			t.StartedAt = time.Now().UTC()
+		}
+		t.Attempt++
+		tm.saveLocked()
+	case TransferStateActive:
+		if t.StartedAt.IsZero() {
+			t.StartedAt = time.Now().UTC()
+		}
+	default:
+		return nil, fmt.Errorf("cannot execute transfer in state %s", t.State)
+	}
+	cp := *t
+	return &cp, nil
+}
+
+func isTransportTransferError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var fr *ForwardRefusal
+	if errors.As(err, &fr) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	for _, needle := range []string{"timed out", "timeout", "connection", "broken pipe", "eof",
+		"agent not connected", "unreachable", "route gone", "closed", "send to agent"} {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func retryForward(forwardFn func(string, string, interface{}) (interface{}, error), agentID, msgType string, params interface{}) (interface{}, error) {
+	var resp interface{}
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		resp, err = forwardFn(agentID, msgType, params)
+		if err == nil {
+			return resp, nil
+		}
+		log.Printf("[transfer] %s attempt %d failed: %v", msgType, attempt+1, err)
+		if attempt < 2 {
+			time.Sleep(time.Second)
+		}
+	}
+	return resp, err
+}
+
+func agentError(resp interface{}) (code, msg string, actual int64, has bool) {
+	m, ok := resp.(map[string]interface{})
+	if !ok {
+		return "", "", 0, false
+	}
+	raw, hasErr := m["error"]
+	if !hasErr {
+		return "", "", 0, false
+	}
+	msg = fmt.Sprint(raw)
+	code, _ = m["code"].(string)
+	if detail, ok := m["detail"].(map[string]interface{}); ok {
+		if v, ok := detail["actual_size"].(float64); ok {
+			actual = int64(v)
+		}
+	}
+	if v, ok := m["actual_size"].(float64); ok {
+		actual = int64(v)
+	}
+	return code, msg, actual, true
+}
+
+func remoteStatResp(resp interface{}) (size int64, exists bool) {
+	if m, ok := resp.(map[string]interface{}); ok {
+		if v, ok := m["size"].(float64); ok {
+			size = int64(v)
+		}
+		if v, ok := m["exists"].(bool); ok {
+			exists = v
+		}
+	}
+	return
+}
+
+func remoteHashResp(resp interface{}) (sum string, size int64, ok bool) {
+	m, ok := resp.(map[string]interface{})
+	if !ok {
+		return "", 0, false
+	}
+	sum, _ = m["sha256"].(string)
+	if v, ok := m["size"].(float64); ok {
+		size = int64(v)
+	}
+	return sum, size, true
+}
+
+// ExecuteUpload sends localPath to the agent in chunks through a part file.
 func (tm *TransferManager) ExecuteUpload(transfer *FileTransfer, localPath string, forwardFn func(agentID, msgType string, params interface{}) (interface{}, error)) error {
 	if transfer.Direction != "upload" {
 		return fmt.Errorf("ExecuteUpload called on non-upload transfer")
 	}
+	rec, err := tm.beginExecution(transfer.ID)
+	if err != nil {
+		return err
+	}
+	if localPath == "" {
+		localPath = rec.LocalPath
+	}
+	if localPath == "" {
+		tm.MarkFailedCode(rec.ID, "", "local_path is required for upload")
+		return fmt.Errorf("local_path is required for upload")
+	}
+	if rec.PartPath == "" {
+		rec.PartPath = rec.RemotePath + ".probe-part"
+	}
 
-	tm.SetStatus(transfer.ID, "transferring")
+	info, statErr := os.Stat(localPath)
+	if statErr != nil {
+		tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("stat local file: %v", statErr))
+		return statErr
+	}
+	srcHash, hashErr := hashFileForTransfer(localPath)
+	if hashErr != nil {
+		tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("hash local file: %v", hashErr))
+		return hashErr
+	}
+	if rec.SHA256 != "" && (srcHash != rec.SHA256 || (rec.SourceSize > 0 && info.Size() != rec.SourceSize)) {
+		tm.MarkFailedCode(rec.ID, TransferErrSourceChanged,
+			fmt.Sprintf("source changed: size %d (want %d), sha256 %s (want %s)", info.Size(), rec.SourceSize, srcHash, rec.SHA256))
+		return fmt.Errorf("source changed")
+	}
+	if rec.SHA256 == "" {
+		rec.SHA256 = srcHash
+		rec.TotalSize = info.Size()
+		rec.SourceSize = info.Size()
+		rec.SourceMtimeUnix = info.ModTime().Unix()
+	}
+
+	// Preflight agent part size: never guess bytes the agent has that we did not ack.
+	statResp, ferr := forwardFn(rec.AgentID, protocol.TypeFSStat, protocol.FSParams{Path: rec.PartPath})
+	if ferr != nil {
+		if isTransportTransferError(ferr) {
+			tm.MarkInterrupted(rec.ID, TransferReasonAgentDisconnect)
+		} else {
+			tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("stat part: %v", ferr))
+		}
+		return ferr
+	}
+	partSize, exists := remoteStatResp(statResp)
+	if !exists {
+		partSize = 0
+	}
+	acked := rec.AckedOffset
+	if partSize > acked {
+		tm.MarkFailedCode(rec.ID, TransferErrPartDiverged,
+			fmt.Sprintf("agent part holds %d bytes, acked offset is %d", partSize, acked))
+		return fmt.Errorf("part diverged")
+	}
+	if partSize < acked {
+		acked = partSize
+		tm.AckOffset(rec.ID, acked)
+		tm.forceCheckpoint(rec.ID, acked)
+	}
 
 	f, err := os.Open(localPath)
 	if err != nil {
-		tm.MarkFailed(transfer.ID, fmt.Sprintf("open local file: %v", err))
+		tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("open local file: %v", err))
 		return err
 	}
 	defer f.Close()
-
-	// Seek to offset for resume
-	if transfer.Offset > 0 {
-		if _, err := f.Seek(transfer.Offset, 0); err != nil {
-			tm.MarkFailed(transfer.ID, fmt.Sprintf("seek to offset: %v", err))
+	if acked > 0 {
+		if _, err := f.Seek(acked, 0); err != nil {
+			tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("seek to offset: %v", err))
 			return err
 		}
 	}
 
-	buf := make([]byte, transfer.ChunkSize)
-	offset := transfer.Offset
-	isFirstChunk := offset == 0
-
+	buf := make([]byte, rec.ChunkSize)
+	if rec.ChunkSize <= 0 {
+		buf = make([]byte, 64*1024)
+	}
+	offset := acked
+	conflicts := 0
 	for {
-		// Check if transfer was paused
-		t, ok := tm.Get(transfer.ID)
+		cur, ok := tm.Get(rec.ID)
 		if !ok {
-			return fmt.Errorf("transfer %s not found", transfer.ID)
+			return fmt.Errorf("transfer %s not found", rec.ID)
 		}
-		if t.Status == "paused" {
-			log.Printf("[transfer] %s paused at offset %d", transfer.ID, offset)
+		if cur.State != TransferStateActive {
+			if cur.State == TransferStateInterrupted {
+				log.Printf("[transfer] %s interrupted at offset %d", rec.ID, offset)
+			}
 			return nil
 		}
-		if t.Status == "failed" || t.Status == "completed" || t.Status == "cancelled" {
-			return nil
-		}
-
-		n, err := f.Read(buf)
+		n, rerr := f.Read(buf)
 		if n > 0 {
-			chunk := buf[:n]
 			mode := ""
-			if isFirstChunk {
+			if offset == 0 {
 				mode = "create"
 			}
 			params := protocol.FSParams{
-				Path:   transfer.RemotePath,
+				Path:   rec.PartPath,
 				Offset: int(offset),
-				Data:   base64.StdEncoding.EncodeToString(chunk),
+				Data:   base64.StdEncoding.EncodeToString(buf[:n]),
 				Mode:   mode,
 			}
-
-			// Retry up to 3 times on failure
-			var resp interface{}
-			var fwdErr error
-			for attempt := 0; attempt < 3; attempt++ {
-				resp, fwdErr = forwardFn(transfer.AgentID, protocol.TypeFileSave, params)
-				if fwdErr == nil {
-					break
-				}
-				log.Printf("[transfer] %s chunk at offset %d attempt %d failed: %v", transfer.ID, offset, attempt+1, fwdErr)
-				time.Sleep(time.Second)
-			}
+			resp, fwdErr := retryForward(forwardFn, rec.AgentID, protocol.TypeFileSave, params)
 			if fwdErr != nil {
-				tm.MarkFailed(transfer.ID, fmt.Sprintf("chunk write at offset %d: %v", offset, fwdErr))
+				if isTransportTransferError(fwdErr) {
+					tm.MarkInterrupted(rec.ID, TransferReasonAgentDisconnect)
+				} else {
+					tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("chunk write at offset %d: %v", offset, fwdErr))
+				}
 				return fwdErr
 			}
-
-			// Check for agent-side error
-			if m, ok := resp.(map[string]interface{}); ok {
-				if errMsg, hasErr := m["error"]; hasErr {
-					tm.MarkFailed(transfer.ID, fmt.Sprintf("agent error at offset %d: %v", offset, errMsg))
-					return fmt.Errorf("agent error: %v", errMsg)
+			if code, msg, actual, hasErr := agentError(resp); hasErr {
+				if code == "OFFSET_CONFLICT" && conflicts < 3 {
+					conflicts++
+					next := actual
+					if next > offset {
+						next = offset
+					}
+					if next < 0 {
+						next = 0
+					}
+					offset = next
+					tm.AckOffset(rec.ID, offset)
+					tm.forceCheckpoint(rec.ID, offset)
+					if _, serr := f.Seek(offset, 0); serr != nil {
+						tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("seek after offset conflict: %v", serr))
+						return serr
+					}
+					continue
 				}
+				tm.MarkFailedCode(rec.ID, code, fmt.Sprintf("agent error at offset %d: %s", offset, msg))
+				return fmt.Errorf("agent error: %s", msg)
 			}
-
 			offset += int64(n)
-			tm.UpdateOffset(transfer.ID, offset)
-			isFirstChunk = false
+			tm.AckOffset(rec.ID, offset)
 		}
-		if err == io.EOF {
+		if rerr == io.EOF {
 			break
 		}
-		if err != nil {
-			tm.MarkFailed(transfer.ID, fmt.Sprintf("read local file: %v", err))
-			return err
+		if rerr != nil {
+			tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("read local file: %v", rerr))
+			return rerr
 		}
 	}
 
-	tm.MarkCompleted(transfer.ID)
-	log.Printf("[transfer] %s upload completed: %d bytes to %s", transfer.ID, offset, transfer.RemotePath)
+	cur, ok := tm.Get(rec.ID)
+	if !ok || cur.State != TransferStateActive {
+		return nil
+	}
+
+	// Assembly: move part → final, then hash the final and compare.
+	moveResp, err := forwardFn(rec.AgentID, protocol.TypeFSMove, protocol.FSParams{From: rec.PartPath, To: rec.RemotePath})
+	if err != nil {
+		if isTransportTransferError(err) {
+			tm.MarkInterrupted(rec.ID, TransferReasonAgentDisconnect)
+		} else {
+			tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("move part to final: %v", err))
+		}
+		return err
+	}
+	if code, msg, _, hasErr := agentError(moveResp); hasErr {
+		tm.MarkFailedCode(rec.ID, code, fmt.Sprintf("move part to final: %s", msg))
+		return fmt.Errorf("agent error: %s", msg)
+	}
+	hashResp, err := forwardFn(rec.AgentID, protocol.TypeFSHash, protocol.FSParams{Path: rec.RemotePath})
+	if err != nil {
+		if isTransportTransferError(err) {
+			tm.MarkInterrupted(rec.ID, TransferReasonAgentDisconnect)
+		} else {
+			tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("hash final: %v", err))
+		}
+		return err
+	}
+	if code, msg, _, hasErr := agentError(hashResp); hasErr {
+		tm.MarkFailedCode(rec.ID, code, fmt.Sprintf("hash final: %s", msg))
+		return fmt.Errorf("agent error: %s", msg)
+	}
+	doneHash, _, _ := remoteHashResp(hashResp)
+	tm.setSHA256Done(rec.ID, doneHash)
+	if doneHash != rec.SHA256 {
+		tm.MarkFailedCode(rec.ID, TransferErrSHAMismatch,
+			fmt.Sprintf("assembled sha256 %s != source %s", doneHash, rec.SHA256))
+		return fmt.Errorf("sha mismatch")
+	}
+	tm.MarkCompleted(rec.ID)
+	log.Printf("[transfer] %s upload completed: %d bytes to %s", rec.ID, offset, rec.RemotePath)
 	return nil
 }
 
-// ExecuteDownload runs a chunked download from the agent. It sends fs-read
-// commands to read the remote file in chunks and assembles them locally.
+// ExecuteDownload reads remotePath from the agent into a local part file, then
+// renames the part to LocalPath and verifies the captured source digest.
 func (tm *TransferManager) ExecuteDownload(transfer *FileTransfer, localPath string, forwardFn func(agentID, msgType string, params interface{}) (interface{}, error)) error {
 	if transfer.Direction != "download" {
 		return fmt.Errorf("ExecuteDownload called on non-download transfer")
 	}
-
-	tm.SetStatus(transfer.ID, "transferring")
-
-	// First, get the file size via fs-stat if we don't have it
-	if transfer.TotalSize == 0 {
-		statResp, err := forwardFn(transfer.AgentID, protocol.TypeFSStat, protocol.FSParams{Path: transfer.RemotePath})
-		if err != nil {
-			tm.MarkFailed(transfer.ID, fmt.Sprintf("stat remote file: %v", err))
-			return err
-		}
-		if m, ok := statResp.(map[string]interface{}); ok {
-			if size, ok := m["size"].(float64); ok {
-				transfer.TotalSize = int64(size)
-				tm.mu.Lock()
-				tm.transfers[transfer.ID].TotalSize = transfer.TotalSize
-				tm.saveLocked()
-				tm.mu.Unlock()
-			}
-		}
+	rec, err := tm.beginExecution(transfer.ID)
+	if err != nil {
+		return err
+	}
+	if localPath == "" {
+		localPath = rec.LocalPath
+	}
+	if localPath == "" {
+		tm.MarkFailedCode(rec.ID, "", "local_path is required for download")
+		return fmt.Errorf("local_path is required for download")
+	}
+	if rec.PartPath == "" {
+		rec.PartPath = localPath + ".probe-part"
 	}
 
-	// Open or create local file for writing
-	var f *os.File
-	var err error
-	if transfer.Offset > 0 {
-		f, err = os.OpenFile(localPath, os.O_WRONLY, 0644)
-		if err != nil {
-			f, err = os.Create(localPath)
+	// Source hash: capture at first execution, compare on every later attempt.
+	hashResp, ferr := forwardFn(rec.AgentID, protocol.TypeFSHash, protocol.FSParams{Path: rec.RemotePath})
+	if ferr != nil {
+		if isTransportTransferError(ferr) {
+			tm.MarkInterrupted(rec.ID, TransferReasonAgentDisconnect)
+		} else {
+			tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("hash remote source: %v", ferr))
 		}
-		if _, err := f.Seek(transfer.Offset, 0); err != nil {
+		return ferr
+	}
+	if code, msg, _, hasErr := agentError(hashResp); hasErr {
+		tm.MarkFailedCode(rec.ID, code, fmt.Sprintf("hash remote source: %s", msg))
+		return fmt.Errorf("agent error: %s", msg)
+	}
+	srcHash, srcSize, _ := remoteHashResp(hashResp)
+	if rec.SHA256 == "" {
+		rec.SHA256 = srcHash
+		rec.TotalSize = srcSize
+		rec.SourceSize = srcSize
+		tm.SetDownloadSource(rec.ID, srcHash, srcSize)
+	} else if srcHash != rec.SHA256 || (rec.TotalSize > 0 && srcSize != rec.TotalSize) {
+		tm.MarkFailedCode(rec.ID, TransferErrSourceChanged,
+			fmt.Sprintf("remote source changed: size %d (want %d), sha256 %s (want %s)", srcSize, rec.TotalSize, srcHash, rec.SHA256))
+		return fmt.Errorf("source changed")
+	}
+	if rec.TotalSize == 0 && srcSize > 0 {
+		rec.TotalSize = srcSize
+	}
+
+	acked := rec.AckedOffset
+	if info, statErr := os.Stat(rec.PartPath); statErr == nil {
+		if info.Size() > acked {
+			tm.MarkFailedCode(rec.ID, TransferErrPartDiverged,
+				fmt.Sprintf("local part holds %d bytes, acked offset is %d", info.Size(), acked))
+			return fmt.Errorf("part diverged")
+		}
+		if info.Size() < acked {
+			acked = info.Size()
+			tm.AckOffset(rec.ID, acked)
+			tm.forceCheckpoint(rec.ID, acked)
+		}
+	} else if acked > 0 {
+		acked = 0
+		tm.AckOffset(rec.ID, 0)
+		tm.forceCheckpoint(rec.ID, 0)
+	}
+
+	flags := os.O_CREATE | os.O_WRONLY
+	if acked == 0 {
+		flags |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(rec.PartPath, flags, 0644)
+	if err != nil {
+		tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("open local part: %v", err))
+		return err
+	}
+	if acked > 0 {
+		if _, err := f.Seek(acked, 0); err != nil {
 			f.Close()
-			tm.MarkFailed(transfer.ID, fmt.Sprintf("seek local file: %v", err))
-			return err
-		}
-	} else {
-		f, err = os.Create(localPath)
-		if err != nil {
-			tm.MarkFailed(transfer.ID, fmt.Sprintf("create local file: %v", err))
+			tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("seek local part: %v", err))
 			return err
 		}
 	}
-	defer f.Close()
 
-	offset := transfer.Offset
-	chunkSize := transfer.ChunkSize
+	offset := acked
+	chunkSize := rec.ChunkSize
 	if chunkSize <= 0 {
 		chunkSize = 64 * 1024
 	}
-
+	closed := false
 	for {
-		// Check if transfer was paused
-		t, ok := tm.Get(transfer.ID)
+		cur, ok := tm.Get(rec.ID)
 		if !ok {
-			return fmt.Errorf("transfer %s not found", transfer.ID)
+			f.Close()
+			return fmt.Errorf("transfer %s not found", rec.ID)
 		}
-		if t.Status == "paused" {
-			log.Printf("[transfer] %s paused at offset %d", transfer.ID, offset)
+		if cur.State != TransferStateActive {
+			f.Close()
+			if cur.State == TransferStateInterrupted {
+				log.Printf("[transfer] %s interrupted at offset %d", rec.ID, offset)
+			}
 			return nil
 		}
-		if t.Status == "failed" || t.Status == "completed" || t.Status == "cancelled" {
-			return nil
+		params := protocol.FSParams{Path: rec.RemotePath, Offset: int(offset), Limit: chunkSize}
+		resp, rerr := retryForward(forwardFn, rec.AgentID, protocol.TypeFSRead, params)
+		if rerr != nil {
+			f.Close()
+			if isTransportTransferError(rerr) {
+				tm.MarkInterrupted(rec.ID, TransferReasonAgentDisconnect)
+			} else {
+				tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("chunk read at offset %d: %v", offset, rerr))
+			}
+			return rerr
 		}
-
-		// Read chunk from agent
-		params := protocol.FSParams{
-			Path:   transfer.RemotePath,
-			Offset: int(offset),
-			Limit:  chunkSize,
+		if code, msg, _, hasErr := agentError(resp); hasErr {
+			f.Close()
+			tm.MarkFailedCode(rec.ID, code, fmt.Sprintf("agent error at offset %d: %s", offset, msg))
+			return fmt.Errorf("agent error: %s", msg)
 		}
-
-		var resp interface{}
-		var fwdErr error
-		for attempt := 0; attempt < 3; attempt++ {
-			resp, fwdErr = forwardFn(transfer.AgentID, protocol.TypeFSRead, params)
-			if fwdErr == nil {
-				break
-			}
-			log.Printf("[transfer] %s read at offset %d attempt %d failed: %v", transfer.ID, offset, attempt+1, fwdErr)
-			time.Sleep(time.Second)
-		}
-		if fwdErr != nil {
-			tm.MarkFailed(transfer.ID, fmt.Sprintf("chunk read at offset %d: %v", offset, fwdErr))
-			return fwdErr
-		}
-
-		// Check for agent-side error
-		if m, ok := resp.(map[string]interface{}); ok {
-			if errMsg, hasErr := m["error"]; hasErr {
-				tm.MarkFailed(transfer.ID, fmt.Sprintf("agent error at offset %d: %v", offset, errMsg))
-				return fmt.Errorf("agent error: %v", errMsg)
-			}
-			// Extract base64 data
-			dataStr, _ := m["data"].(string)
-			if dataStr == "" {
-				// No more data
-				break
-			}
-			chunk, err := base64.StdEncoding.DecodeString(dataStr)
-			if err != nil {
-				tm.MarkFailed(transfer.ID, fmt.Sprintf("decode chunk at offset %d: %v", offset, err))
-				return err
-			}
-			if len(chunk) == 0 {
-				break
-			}
-
-			_, err = f.Write(chunk)
-			if err != nil {
-				tm.MarkFailed(transfer.ID, fmt.Sprintf("write local at offset %d: %v", offset, err))
-				return err
-			}
-
-			offset += int64(len(chunk))
-			tm.UpdateOffset(transfer.ID, offset)
-
-			// Check if we've read everything
-			if transfer.TotalSize > 0 && offset >= transfer.TotalSize {
-				break
-			}
-			if len(chunk) < chunkSize {
-				// Short read — end of file
-				break
-			}
-		} else {
-			tm.MarkFailed(transfer.ID, fmt.Sprintf("unexpected response type at offset %d", offset))
+		m, ok := resp.(map[string]interface{})
+		if !ok {
+			f.Close()
+			tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("unexpected fs-read response type at offset %d", offset))
 			return fmt.Errorf("unexpected response type")
 		}
-	}
-
-	// Compute SHA256 of the downloaded file
-	hash, err := hashFileForTransfer(localPath)
-	if err == nil && hash != "" {
-		tm.mu.Lock()
-		if t, ok := tm.transfers[transfer.ID]; ok {
-			t.SHA256 = hash
+		enc, _ := m["data"].(string)
+		chunk, derr := base64.StdEncoding.DecodeString(enc)
+		if derr != nil {
+			f.Close()
+			tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("decode chunk at offset %d: %v", offset, derr))
+			return derr
 		}
-		tm.mu.Unlock()
+		if len(chunk) == 0 {
+			break
+		}
+		if _, werr := f.Write(chunk); werr != nil {
+			f.Close()
+			tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("write local at offset %d: %v", offset, werr))
+			return werr
+		}
+		offset += int64(len(chunk))
+		tm.AckOffset(rec.ID, offset)
+		if rec.TotalSize > 0 && offset >= rec.TotalSize {
+			break
+		}
+		if len(chunk) < chunkSize {
+			break
+		}
 	}
+	if err := f.Close(); err != nil {
+		tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("close local part: %v", err))
+		return err
+	}
+	closed = true
+	_ = closed
 
-	tm.MarkCompleted(transfer.ID)
-	log.Printf("[transfer] %s download completed: %d bytes from %s", transfer.ID, offset, transfer.RemotePath)
+	cur, ok := tm.Get(rec.ID)
+	if !ok || cur.State != TransferStateActive {
+		return nil
+	}
+	if err := os.Rename(rec.PartPath, localPath); err != nil {
+		tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("rename local part: %v", err))
+		return err
+	}
+	doneHash, err := hashFileForTransfer(localPath)
+	if err != nil {
+		tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("hash result: %v", err))
+		return err
+	}
+	tm.setSHA256Done(rec.ID, doneHash)
+	if doneHash != rec.SHA256 {
+		tm.MarkFailedCode(rec.ID, TransferErrSHAMismatch,
+			fmt.Sprintf("downloaded sha256 %s != source %s", doneHash, rec.SHA256))
+		return fmt.Errorf("sha mismatch")
+	}
+	tm.MarkCompleted(rec.ID)
+	log.Printf("[transfer] %s download completed: %d bytes from %s", rec.ID, offset, rec.RemotePath)
 	return nil
 }
 
+func (tm *TransferManager) setSHA256Done(id, sum string) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if t, ok := tm.transfers[id]; ok {
+		t.SHA256Done = sum
+		t.UpdatedAt = time.Now().UTC()
+	}
+}
+
 // ---------------------------------------------------------------------------
-// Persistence
+// Persistence — atomic writes and throttled checkpoints
 // ---------------------------------------------------------------------------
+
+func (tm *TransferManager) forceCheckpoint(id string, offset int64) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if _, ok := tm.transfers[id]; ok {
+		tm.saveLocked()
+		tm.persistedOffset[id] = offset
+	}
+}
+
+func transferAutoResumeEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("PROBE_TRANSFER_AUTO_RESUME"))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
+}
+
+// autoResumeTransfers is the D-4 opt-in: on agent reconnect, resume at most
+// MaxAttempts (3) rows interrupted by agent_disconnect. Default off — operator
+// /resume is the normal verb.
+func (s *Server) autoResumeTransfers(agentID string) {
+	if !transferAutoResumeEnabled() {
+		return
+	}
+	for _, t := range s.transferMgr.ListFiltered(TransferStateInterrupted, agentID) {
+		if t.Reason != TransferReasonAgentDisconnect || t.Attempt >= 3 || t.LocalPath == "" {
+			continue
+		}
+		if err := s.transferMgr.Resume(t.ID); err != nil {
+			continue
+		}
+		switch t.Direction {
+		case "upload":
+			go func(rec *FileTransfer) { _ = s.transferMgr.ExecuteUpload(rec, rec.LocalPath, s.forwardToAgent) }(t)
+		case "download":
+			go func(rec *FileTransfer) { _ = s.transferMgr.ExecuteDownload(rec, rec.LocalPath, s.forwardToAgent) }(t)
+		}
+	}
+}
+
+// SetLocalPath updates the durable server-side path for a transfer.
+func (tm *TransferManager) SetLocalPath(id, localPath string) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if t, ok := tm.transfers[id]; ok {
+		t.LocalPath = localPath
+		if t.Direction == "download" {
+			t.PartPath = localPath + ".probe-part"
+		}
+		t.UpdatedAt = time.Now().UTC()
+		tm.saveLocked()
+	}
+}
+
+func (tm *TransferManager) checkpointLocked(t *FileTransfer) {
+	if tm.savePath == "" {
+		return
+	}
+	delta := t.AckedOffset - tm.persistedOffset[t.ID]
+	if delta < 0 {
+		delta = -delta
+	}
+	if delta >= transferCheckpointBytes || time.Since(tm.lastCheckpointAt) >= transferCheckpointInterval {
+		tm.saveLocked()
+	}
+}
 
 func (tm *TransferManager) save() {
 	if tm.savePath == "" {
@@ -581,7 +1210,8 @@ func (tm *TransferManager) save() {
 	tm.saveLocked()
 }
 
-// saveLocked persists state without acquiring the mutex. Caller must hold tm.mu.
+// saveLocked persists state atomically without acquiring the mutex. Caller
+// must hold tm.mu.
 func (tm *TransferManager) saveLocked() {
 	if tm.savePath == "" {
 		return
@@ -593,6 +1223,15 @@ func (tm *TransferManager) saveLocked() {
 	}
 	if err := writeFileAtomic(tm.savePath, data, 0644); err != nil {
 		log.Printf("[transfer] failed to persist state: %v", err)
+		return
+	}
+	tm.writeCount++
+	tm.lastCheckpointAt = time.Now()
+	if tm.persistedOffset == nil {
+		tm.persistedOffset = make(map[string]int64)
+	}
+	for id, t := range tm.transfers {
+		tm.persistedOffset[id] = t.AckedOffset
 	}
 }
 
@@ -612,7 +1251,41 @@ func (tm *TransferManager) load() {
 		log.Printf("[transfer] failed to unmarshal state: %v", err)
 		return
 	}
+	if transfers == nil {
+		transfers = make(map[string]*FileTransfer)
+	}
+	if tm.persistedOffset == nil {
+		tm.persistedOffset = make(map[string]int64)
+	}
+	changed := false
+	for id, t := range transfers {
+		if t.State == "" {
+			t.State = stateFromLegacy(t.Status)
+			changed = true
+		}
+		if t.AckedOffset == 0 && t.Offset > 0 {
+			t.AckedOffset = t.Offset
+			changed = true
+		}
+		if t.State == TransferStateActive {
+			// A restart cannot resume the goroutine; date the row when it was
+			// last alive, not when it was loaded (P43-01 §2.3).
+			t.State = TransferStateInterrupted
+			t.Status = legacyStatus(TransferStateInterrupted)
+			t.Reason = TransferReasonServerRestart
+			t.Offset = t.AckedOffset
+			changed = true
+		}
+		if t.Status != legacyStatus(t.State) {
+			t.Status = legacyStatus(t.State)
+			changed = true
+		}
+		tm.persistedOffset[id] = t.AckedOffset
+	}
 	tm.transfers = transfers
+	if changed {
+		tm.saveLocked()
+	}
 }
 
 // ---------------------------------------------------------------------------

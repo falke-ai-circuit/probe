@@ -47,6 +47,9 @@ type ServerConfig struct {
 	// P19-01: pointer so "e2e_enabled": false is honoured verbatim; absent
 	// resolves to default-on in applyDefaults.
 	E2EEnabled *bool `json:"e2e_enabled,omitempty"`
+	// P43-01 D-4: auto-resume interrupted(agent_disconnect) transfers on agent
+	// reconnect. Default off; operator /resume is the normal verb.
+	AutoResumeTransfers bool `json:"auto_resume_transfers,omitempty"`
 }
 
 // ClientConfig holds settings for connect mode.
@@ -305,6 +308,11 @@ func (uc *UnifiedConfig) applyDefaults() {
 		}
 		if uc.Server.OperatorPath == "" {
 			uc.Server.OperatorPath = "/tmp/probe-operators.json"
+		}
+		// P43-01 D-4: the config field maps onto the single runtime knob
+		// (PROBE_TRANSFER_AUTO_RESUME); default off.
+		if uc.Server.AutoResumeTransfers {
+			os.Setenv("PROBE_TRANSFER_AUTO_RESUME", "1")
 		}
 	}
 

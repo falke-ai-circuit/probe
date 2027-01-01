@@ -1485,6 +1485,11 @@ func (a *Agent) handleFSWrite(env protocol.Envelope) protocol.Envelope {
 		if errors.Is(err, ErrFSDeadline) {
 			return protocol.NewError(env.ID, protocol.ErrTimeout, err.Error())
 		}
+		var oce *fsOffsetConflictError
+		if errors.As(err, &oce) {
+			return protocol.NewErrorDetail(env.ID, "OFFSET_CONFLICT", err.Error(),
+				map[string]interface{}{"actual_size": oce.Actual, "path": params.Path, "offset": params.Offset})
+		}
 		return protocol.NewError(env.ID, protocol.ErrInternal, err.Error())
 	}
 	if len(data) > 0 && result.Written == 0 {
@@ -1523,20 +1528,37 @@ func (a *Agent) handleFSWrite(env protocol.Envelope) protocol.Envelope {
 	return protocol.NewResult(env.ID, protocol.TypeFileSaveResult, result)
 }
 
+// fsOffsetConflictError reports an fs_write offset past the current file size.
+// P43: the server aligns AckedOffset to the agent's actual size instead of
+// guessing (or silently creating a hole).
+type fsOffsetConflictError struct {
+	Actual int64
+}
+
+func (e *fsOffsetConflictError) Error() string {
+	return fmt.Sprintf("offset past current file size %d", e.Actual)
+}
+
 // writeFileChunk performs the actual write. Resumable chunked write:
 // - offset=0, mode="create": truncate/create file, write from beginning (first chunk)
 // - offset>0: open existing file (no truncate), seek to offset, write (subsequent chunk)
 // - offset=0, mode!="create": overwrite from beginning without truncate (retransmit first chunk)
 func (a *Agent) writeFileChunk(params protocol.FSParams, data []byte) (protocol.FSWriteResult, error) {
 	if params.Offset > 0 || (params.Offset == 0 && params.Mode != "" && params.Mode != "create") {
+		if params.Offset > 0 {
+			st, statErr := os.Stat(params.Path)
+			actual := int64(0)
+			if statErr == nil {
+				actual = st.Size()
+			}
+			if statErr != nil || int64(params.Offset) > actual {
+				return protocol.FSWriteResult{}, &fsOffsetConflictError{Actual: actual}
+			}
+		}
 		// Subsequent chunk: open existing file without truncating
 		f, err := os.OpenFile(params.Path, os.O_WRONLY, 0644)
 		if err != nil {
-			// File doesn't exist yet — create it
-			f, err = os.OpenFile(params.Path, os.O_WRONLY|os.O_CREATE, 0644)
-			if err != nil {
-				return protocol.FSWriteResult{}, err
-			}
+			return protocol.FSWriteResult{}, err
 		}
 		defer f.Close()
 		if _, err = f.Seek(int64(params.Offset), 0); err != nil {
