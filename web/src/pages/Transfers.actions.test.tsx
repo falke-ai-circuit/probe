@@ -21,6 +21,7 @@ const rows = [
   { id: 't-active', agent_id: 'agent-active-1', direction: 'upload', remote_path: '/r/a', total_size: 100, offset: 0, acked_offset: 40, chunk_size: 10, state: 'active', status: 'transferring', sha256: 'a'.repeat(64), created_at: '2027-01-01T00:00:00Z', updated_at: '2027-01-01T00:00:01Z' },
   { id: 't-interrupted', agent_id: 'agent-int-1', direction: 'upload', remote_path: '/r/i', total_size: 200, offset: 0, acked_offset: 20, chunk_size: 10, state: 'interrupted', status: 'paused', reason: 'operator', sha256: 'b'.repeat(64), created_at: '2027-01-01T00:00:00Z', updated_at: '2027-01-01T00:00:01Z' },
   { id: 't-failed', agent_id: 'agent-fail-1', direction: 'download', remote_path: '/r/f', total_size: 300, offset: 0, acked_offset: 30, chunk_size: 10, state: 'failed', status: 'failed', error_code: 'AGENT_GONE', sha256: 'c'.repeat(64), created_at: '2027-01-01T00:00:00Z', updated_at: '2027-01-01T00:00:01Z' },
+  { id: 't-failed-part-diverged', agent_id: 'agent-fail-2', direction: 'download', remote_path: '/r/diverge', total_size: 350, offset: 0, acked_offset: 35, chunk_size: 10, state: 'failed', status: 'failed', error_code: 'PART_DIVERGED', sha256: 'f'.repeat(64), created_at: '2027-01-01T00:00:00Z', updated_at: '2027-01-01T00:00:01Z' },
   { id: 't-done', agent_id: 'agent-done-1', direction: 'download', remote_path: '/r/d', total_size: 400, offset: 0, acked_offset: 400, chunk_size: 10, state: 'done', status: 'completed', sha256: 'd'.repeat(64), sha256_done: 'd'.repeat(64), created_at: '2027-01-01T00:00:00Z', updated_at: '2027-01-01T00:00:01Z' },
   { id: 't-cancelled', agent_id: 'agent-cancel-1', direction: 'upload', remote_path: '/r/c', total_size: 500, offset: 0, acked_offset: 0, chunk_size: 10, state: 'cancelled', status: 'cancelled', sha256: 'e'.repeat(64), created_at: '2027-01-01T00:00:00Z', updated_at: '2027-01-01T00:00:01Z' },
 ]
@@ -77,5 +78,14 @@ describe('W2 — Transfers list columns and per-state actions', () => {
     expect(actionsOf(el, 'failed')).toEqual(['resume', 'dismiss'])
     expect(actionsOf(el, 'done')).toEqual(['verify', 'dismiss'])
     expect(actionsOf(el, 'cancelled')).toEqual(['dismiss'])
+  })
+
+  it('non-retryable failed (PART_DIVERGED) renders Dismiss only', async () => {
+    vi.mocked(api.listTransfers).mockResolvedValue(rows as never)
+    const el = await renderPage()
+    const row = Array.from(el.querySelectorAll('tr[data-state="failed"]')).find(r => r.textContent?.includes('/r/diverge'))
+    expect(row).toBeTruthy()
+    const actions = Array.from(row!.querySelectorAll('button[data-action]')).map(b => b.getAttribute('data-action'))
+    expect(actions).toEqual(['dismiss'])
   })
 })

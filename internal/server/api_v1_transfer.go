@@ -191,7 +191,7 @@ func (s *Server) handleV1ResumeTransfer(w http.ResponseWriter, r *http.Request) 
 		s.transferMgr.SetLocalPath(transferID, localPath)
 	}
 	if err := s.transferMgr.Resume(transferID); err != nil {
-		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", err.Error())
+		writeError(w, http.StatusConflict, "INVALID_PARAMS", err.Error())
 		return
 	}
 

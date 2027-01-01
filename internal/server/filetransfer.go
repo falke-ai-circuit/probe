@@ -45,7 +45,14 @@ const (
 	TransferErrSourceChanged = "SOURCE_CHANGED"
 	TransferErrSHAMismatch   = "SHA_MISMATCH"
 	TransferErrPartDiverged  = "PART_DIVERGED"
+	TransferErrAgentGone     = "AGENT_GONE"
 )
+
+// isRetryableTransferError reports whether a failed transfer's error code is
+// transient and may be resumed by POST /transfers/{id}/resume (P43-03R).
+func isRetryableTransferError(code string) bool {
+	return code == TransferErrAgentGone
+}
 
 var (
 	// ErrIdempotencyConflict maps to HTTP 409 IDEMPOTENCY_CONFLICT.
@@ -451,7 +458,9 @@ func (tm *TransferManager) Interrupt(id string) (int64, error) {
 	return t.AckedOffset, nil
 }
 
-// Resume moves an interrupted transfer back to active and increments Attempt.
+// Resume moves an interrupted transfer, or a failed transfer whose error code
+// is retryable (AGENT_GONE), back to active and increments Attempt. Other
+// failed codes stay terminal; callers surface that as HTTP 409.
 func (tm *TransferManager) Resume(id string) error {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
@@ -459,7 +468,8 @@ func (tm *TransferManager) Resume(id string) error {
 	if !ok {
 		return fmt.Errorf("transfer %s not found", id)
 	}
-	if t.State != TransferStateInterrupted {
+	if t.State != TransferStateInterrupted &&
+		!(t.State == TransferStateFailed && isRetryableTransferError(t.ErrorCode)) {
 		return fmt.Errorf("cannot resume transfer in state %s", t.State)
 	}
 	t.Error = ""
