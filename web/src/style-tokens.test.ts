@@ -56,7 +56,7 @@ function cssRuleBlocks(text: string): { selector: string; body: string }[] {
 
 describe('P36-06 interaction tokens', () => {
   it('T1 defines the hover/dropdown/menu token set in :root', () => {
-    const root = css.slice(css.indexOf(':root'), css.indexOf('}'))
+    const root = css.slice(css.indexOf(':root'), css.indexOf('}', css.indexOf(':root')))
     for (const t of REQUIRED_TOKENS) {
       expect(root, `missing token ${t}`).toContain(t + ':')
     }

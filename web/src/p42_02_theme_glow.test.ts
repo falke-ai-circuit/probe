@@ -2,9 +2,9 @@
 //
 // Owner 2026-12-31: 'theme is too cartoonish also and we lost glows on dashboard'.
 // P39-03 imported ANCHOR M13-01 (6px radii, Inter, bright navy surfaces) and
-// rewrote the glow tokens to a dim accent-alpha shadow. This pins the P42-02
-// fix: tighter radii, MANTLE-reference type stack (JetBrains Mono + Orbitron),
-// calmer hover tokens, and dashboard-only glows built from PROBE's green tokens.
+// rewrote the glow tokens to a dim accent-alpha shadow. P42-02 fixed the radii,
+// hover tokens and dashboard glows; P42-03 superseded its MANTLE-derived web
+// fonts with the self-hosted Terminus face. Glows stay PROBE's green tokens.
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -36,16 +36,19 @@ describe('P42-02 operator theme + dashboard glow', () => {
     expect(rootBlock).toContain('--focus-ring: 0 0 0 1px var(--accent-a50), 0 0 8px var(--accent-a20);')
   })
 
-  it('T2 MANTLE-reference type stack: JetBrains Mono + Share Tech Mono + Orbitron', () => {
-    const importLine = css.slice(0, css.indexOf(':root'))
-    expect(importLine).toContain('JetBrains+Mono')
-    expect(importLine).toContain('Share+Tech+Mono')
-    expect(importLine).toContain('Orbitron')
-    expect(importLine).not.toContain('family=Inter')
-    expect(rootBlock).toContain("--font-mono: 'JetBrains Mono', 'Share Tech Mono', 'Consolas', monospace;")
-    expect(rootBlock).toContain("--font-ui: 'JetBrains Mono', -apple-system, sans-serif;")
-    expect(rootBlock).toContain("--font-display: 'Orbitron', 'Share Tech Mono', monospace;")
+  it('T2 self-hosted Terminus type stack across UI, mono and display (P42-03 supersedes MANTLE fonts)', () => {
+    const beforeRoot = css.slice(0, css.indexOf(':root'))
+    expect(beforeRoot).toContain('@font-face')
+    expect(beforeRoot).toContain("font-family: 'Terminus'")
+    expect(beforeRoot).toContain("url('/fonts/Terminus.woff2') format('woff2')")
+    expect(beforeRoot).toContain("url('/fonts/Terminus.ttf') format('truetype')")
+    expect(beforeRoot).not.toContain('fonts.googleapis')
+    expect(css).not.toContain('@import')
+    expect(rootBlock).toContain("--font-mono: 'Terminus', ui-monospace, 'Cascadia Mono', 'Consolas', monospace;")
+    expect(rootBlock).toContain("--font-ui: 'Terminus', ui-monospace, 'Cascadia Mono', 'Consolas', monospace;")
+    expect(rootBlock).toContain('--font-display: var(--font-ui);')
     expect(rootBlock).toContain('--font-sans: var(--font-ui);')
+    expect(rootBlock).not.toMatch(/JetBrains|Orbitron|Share Tech|'Inter'/)
   })
 
   it('T3 glow tokens live in :root and consume the green accent ramp', () => {

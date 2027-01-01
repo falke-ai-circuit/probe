@@ -1,11 +1,21 @@
-@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&family=Share+Tech+Mono&family=Orbitron:wght@500;700;900&display=swap');
+/* P42-03: self-hosted computer-system face — Terminus (woff2 + ttf in
+   web/public/fonts, no CDN). Terminus is the single UI + mono + display face;
+   code/kbd/pre stay on the mono token. */
+@font-face {
+  font-family: 'Terminus';
+  src: url('/fonts/Terminus.woff2') format('woff2'),
+       url('/fonts/Terminus.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
 
 :root {
-  /* P42-02: operator-grade token set. P39-03's ANCHOR style (6px radii,
-     Inter UI, bright navy panels) is replaced with the MANTLE reference feel:
-     JetBrains Mono UI + Orbitron display, tighter radii, calmer hover states,
-     and a green glow family that stays PROBE's own palette. Raw colours live
-     here only; every rule below consumes a token. */
+  /* P42-03: operator-grade token set on the P42-02 base. P39-03's ANCHOR
+     style and P42-02's MANTLE-derived web fonts are replaced by the
+     self-hosted Terminus face; tighter radii, calmer hover states, and the
+     green glow family stay PROBE's own palette. Raw colours live here only;
+     every rule below consumes a token. */
   --bg-primary: #070a08;
   --bg: var(--bg-primary);
   --bg-deep: #040605;
@@ -110,11 +120,11 @@
   --icon-hover-glow: 0 0 4px var(--accent-a50);
   --sidebar-width: 240px;
   --conn-bar-height: 48px;
-  /* P42-02: MANTLE reference type stack — JetBrains Mono technical UI,
-     Share Tech Mono fallback, Orbitron display. */
-  --font-mono: 'JetBrains Mono', 'Share Tech Mono', 'Consolas', monospace;
-  --font-ui: 'JetBrains Mono', -apple-system, sans-serif;
-  --font-display: 'Orbitron', 'Share Tech Mono', monospace;
+  /* P42-03: one self-hosted computer-system face across UI + mono + display.
+     Code/kbd/pre keep the mono token (also Terminus). */
+  --font-mono: 'Terminus', ui-monospace, 'Cascadia Mono', 'Consolas', monospace;
+  --font-ui: 'Terminus', ui-monospace, 'Cascadia Mono', 'Consolas', monospace;
+  --font-display: var(--font-ui);
   --font-sans: var(--font-ui);
 }
 
@@ -1071,8 +1081,8 @@ table .trigger-badge.once { color: var(--text-muted); border-color: var(--border
 }
 
 /* === P39-03 — UNIFIED FONT / COLOUR / HIGHLIGHT / DROPDOWN ===
-   Visual contract: ANCHOR M13-01 theme.css. Every rule below consumes :root
-   tokens only. One font stack (Inter UI + JetBrains Mono technical), one
+   Every rule below consumes :root tokens only. One font stack: the
+   self-hosted Terminus face (P42-03) across UI, mono and display; one
    dropdown component (.p39-select), one focus/hover/selection rule family. */
 html, body, button, input, textarea, select, table, th, td, label, h1, h2, h3,
 h4, h5, h6, .modal, .toast, .sidebar, .topbar, .card {

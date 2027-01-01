@@ -18,11 +18,11 @@ function walk(dir: string, out: string[] = []): string[] {
 }
 
 describe('P39-03 UI unification', () => {
-  it('U1 one font stack: JetBrains Mono UI/mono + Orbitron display, no competing literal', () => {
-    expect(rootBlock).toContain("--font-sans: var(--font-ui)")
-    expect(rootBlock).toContain("--font-ui: 'JetBrains Mono', -apple-system, sans-serif")
-    expect(rootBlock).toContain("--font-mono: 'JetBrains Mono', 'Share Tech Mono', 'Consolas', monospace")
-    expect(rootBlock).toContain("--font-display: 'Orbitron', 'Share Tech Mono', monospace")
+  it('U1 one font stack: self-hosted Terminus across UI, mono and display, no competing literal', () => {
+    expect(rootBlock).toContain('--font-sans: var(--font-ui)')
+    expect(rootBlock).toContain("--font-ui: 'Terminus', ui-monospace, 'Cascadia Mono', 'Consolas', monospace")
+    expect(rootBlock).toContain("--font-mono: 'Terminus', ui-monospace, 'Cascadia Mono', 'Consolas', monospace")
+    expect(rootBlock).toContain('--font-display: var(--font-ui)')
     const afterRoot = css.slice(css.indexOf('}', css.indexOf(':root')) + 1)
     const fontDecls = [...afterRoot.matchAll(/font-family\s*:([^;}]*)/g)].map(m => m[1].trim())
     const literalFonts = fontDecls.filter(v => !/^(var\(--font-(sans|mono|ui|display)\)|inherit)$/.test(v))
