@@ -435,6 +435,10 @@ type FSParams struct {
 	// explicit expected_size=0 (creating an empty file on purpose).
 	ExpectedSize   *int64 `json:"expected_size,omitempty"`
 	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	// P43-05S: resume preflight may truncate a part that ran ahead of the
+	// durable AckedOffset. Additive and optional; agents that do not know the
+	// field ignore it and the server falls back to file_remove + restart at 0.
+	TruncateTo *int64 `json:"truncate_to,omitempty"`
 	// DeadlineMs bounds the fs-* call on the agent (default 30000, cap 120000).
 	DeadlineMs int `json:"deadline_ms,omitempty"`
 }

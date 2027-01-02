@@ -1469,11 +1469,12 @@ func (a *Agent) handleFSWrite(env protocol.Envelope) protocol.Envelope {
 	// P8-05: a 0-byte write is never an "ok". Creating an empty file is still
 	// possible, but only as an explicit request: expected_size=0.
 	if len(data) == 0 {
-		if params.ExpectedSize == nil {
+		if params.TruncateTo != nil {
+			// P43-05S: a truncate-only resume preflight is not an empty write.
+		} else if params.ExpectedSize == nil {
 			return protocol.NewError(env.ID, protocol.ErrFSWriteEmptyData,
 				fmt.Sprintf("fs-write %s: refusing 0-byte write (no expected_size supplied)", params.Path))
-		}
-		if *params.ExpectedSize != 0 {
+		} else if *params.ExpectedSize != 0 {
 			return protocol.NewError(env.ID, protocol.ErrFSWriteSizeMismatch,
 				fmt.Sprintf("fs-write %s: empty data contradicts expected_size=%d", params.Path, *params.ExpectedSize))
 		}
@@ -1544,7 +1545,29 @@ func (e *fsOffsetConflictError) Error() string {
 // - offset>0: open existing file (no truncate), seek to offset, write (subsequent chunk)
 // - offset=0, mode!="create": overwrite from beginning without truncate (retransmit first chunk)
 func (a *Agent) writeFileChunk(params protocol.FSParams, data []byte) (protocol.FSWriteResult, error) {
-	if params.Offset > 0 || (params.Offset == 0 && params.Mode != "" && params.Mode != "create") {
+	truncated := false
+	if params.TruncateTo != nil {
+		n := *params.TruncateTo
+		if n < 0 {
+			return protocol.FSWriteResult{}, fmt.Errorf("truncate_to %d is negative", n)
+		}
+		f, err := os.OpenFile(params.Path, os.O_WRONLY, 0644)
+		if err != nil {
+			return protocol.FSWriteResult{}, err
+		}
+		if err := f.Truncate(n); err != nil {
+			f.Close()
+			return protocol.FSWriteResult{}, err
+		}
+		if err := f.Close(); err != nil {
+			return protocol.FSWriteResult{}, err
+		}
+		truncated = true
+		if len(data) == 0 {
+			return protocol.FSWriteResult{Path: params.Path}, nil
+		}
+	}
+	if truncated || params.Offset > 0 || (params.Offset == 0 && params.Mode != "" && params.Mode != "create") {
 		if params.Offset > 0 {
 			st, statErr := os.Stat(params.Path)
 			actual := int64(0)

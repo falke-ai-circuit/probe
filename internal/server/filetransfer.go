@@ -800,6 +800,155 @@ func remoteStatResp(resp interface{}) (size int64, exists bool) {
 	return
 }
 
+// remoteStatIsRegular rejects part paths that are not regular files (§1 P43-05S
+// terminal case ii): directory, socket, FIFO, device or symlink.
+func remoteStatIsRegular(resp interface{}) bool {
+	m, ok := resp.(map[string]interface{})
+	if !ok {
+		return true
+	}
+	if v, ok := m["is_dir"].(bool); ok && v {
+		return false
+	}
+	if mode, ok := m["mode"].(string); ok && mode != "" {
+		switch mode[0] {
+		case 'd', 'p', 'S', 'c', 'b', 'l', 'L':
+			return false
+		}
+	}
+	return true
+}
+
+// statUploadPart issues fs_stat for the agent part and applies the P43-05S §1
+// preflight error rules. Errors are marked on the transfer before returning:
+// transport failures interrupt, an fs_stat error other than not-exist while
+// AckedOffset>0 is terminal PART_DIVERGED (case i), and a non-regular part is
+// terminal PART_DIVERGED (case ii).
+func (tm *TransferManager) statUploadPart(rec *FileTransfer, forwardFn func(string, string, interface{}) (interface{}, error), acked int64) (int64, bool, error) {
+	statResp, ferr := forwardFn(rec.AgentID, protocol.TypeFSStat, protocol.FSParams{Path: rec.PartPath})
+	if ferr != nil {
+		if isTransportTransferError(ferr) {
+			tm.MarkInterrupted(rec.ID, TransferReasonAgentDisconnect)
+			return 0, false, ferr
+		}
+		if acked > 0 {
+			tm.MarkFailedCode(rec.ID, TransferErrPartDiverged, fmt.Sprintf("stat part: %v", ferr))
+			return 0, false, fmt.Errorf("part diverged")
+		}
+		tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("stat part: %v", ferr))
+		return 0, false, ferr
+	}
+	if code, msg, _, hasErr := agentError(statResp); hasErr {
+		if code == protocol.ErrNotFound {
+			return 0, false, nil
+		}
+		if acked > 0 {
+			tm.MarkFailedCode(rec.ID, TransferErrPartDiverged, fmt.Sprintf("stat part: %s", msg))
+			return 0, false, fmt.Errorf("part diverged")
+		}
+		tm.MarkFailedCode(rec.ID, code, fmt.Sprintf("stat part: %s", msg))
+		return 0, false, fmt.Errorf("agent error: %s", msg)
+	}
+	size, exists := remoteStatResp(statResp)
+	if !exists {
+		return 0, false, nil
+	}
+	if !remoteStatIsRegular(statResp) {
+		tm.MarkFailedCode(rec.ID, TransferErrPartDiverged,
+			fmt.Sprintf("part %s is not a regular file", rec.PartPath))
+		return 0, true, fmt.Errorf("part diverged")
+	}
+	return size, true, nil
+}
+
+// preflightUploadPart reconciles the agent part with the durable AckedOffset
+// (P43-05S §1/D-8). A part ahead of AckedOffset is truncated through the
+// additive FSParams.TruncateTo field; a pre-field agent that ignores it is
+// detected by re-fs_stat and repaired by remove + restart from 0. Only the
+// four §3 cases fail the transfer with PART_DIVERGED.
+func (tm *TransferManager) preflightUploadPart(rec *FileTransfer, forwardFn func(string, string, interface{}) (interface{}, error)) (int64, error) {
+	acked := rec.AckedOffset
+	partSize, exists, err := tm.statUploadPart(rec, forwardFn, acked)
+	if err != nil {
+		return acked, err
+	}
+	if !exists {
+		partSize = 0
+	}
+	if partSize > acked {
+		ahead := partSize - acked
+		target := acked
+		tparams := protocol.FSParams{
+			Path:         rec.PartPath,
+			TruncateTo:   &target,
+			ExpectedSize: &target,
+		}
+		truncResp, terr := forwardFn(rec.AgentID, protocol.TypeFileSave, tparams)
+		truncErr := false
+		if terr != nil {
+			if isTransportTransferError(terr) {
+				tm.MarkInterrupted(rec.ID, TransferReasonAgentDisconnect)
+				return acked, terr
+			}
+			truncErr = true
+		} else if _, _, _, hasErr := agentError(truncResp); hasErr {
+			truncErr = true
+		}
+
+		newSize, exists2, serr := tm.statUploadPart(rec, forwardFn, acked)
+		if serr != nil {
+			return acked, serr
+		}
+		if exists2 && newSize > acked {
+			// The truncate did not take (an old agent ignored TruncateTo, or
+			// the agent reported an error). Fall back to file_remove + restart.
+			remResp, rerr := forwardFn(rec.AgentID, protocol.TypeFileRemove, protocol.FSParams{Path: rec.PartPath})
+			if rerr != nil {
+				if isTransportTransferError(rerr) {
+					tm.MarkInterrupted(rec.ID, TransferReasonAgentDisconnect)
+					return acked, rerr
+				}
+				tm.MarkFailedCode(rec.ID, TransferErrPartDiverged,
+					fmt.Sprintf("part ahead: truncate did not take (%v) and file_remove failed: %v", truncErr, rerr))
+				return acked, fmt.Errorf("part diverged")
+			}
+			if _, msg, _, hasErr := agentError(remResp); hasErr {
+				tm.MarkFailedCode(rec.ID, TransferErrPartDiverged,
+					fmt.Sprintf("part ahead: truncate did not take (%v) and file_remove failed: %s", truncErr, msg))
+				return acked, fmt.Errorf("part diverged")
+			}
+			afterSize, exists3, serr3 := tm.statUploadPart(rec, forwardFn, acked)
+			if serr3 != nil {
+				return acked, serr3
+			}
+			if exists3 && afterSize > acked {
+				tm.MarkFailedCode(rec.ID, TransferErrPartDiverged,
+					fmt.Sprintf("part ahead: file_remove reported success but part still holds %d bytes, acked offset is %d", afterSize, acked))
+				return acked, fmt.Errorf("part diverged")
+			}
+			log.Printf("[transfer] %s: part ahead by %d bytes, truncate unsupported — restarting from 0", rec.ID, ahead)
+			tm.AckOffset(rec.ID, 0)
+			tm.forceCheckpoint(rec.ID, 0)
+			return 0, nil
+		}
+		if !exists2 {
+			tm.AckOffset(rec.ID, 0)
+			tm.forceCheckpoint(rec.ID, 0)
+			return 0, nil
+		}
+		if newSize < acked {
+			acked = newSize
+			tm.AckOffset(rec.ID, acked)
+			tm.forceCheckpoint(rec.ID, acked)
+		}
+	} else if partSize < acked {
+		acked = partSize
+		tm.AckOffset(rec.ID, acked)
+		tm.forceCheckpoint(rec.ID, acked)
+	}
+	return acked, nil
+}
+
 func remoteHashResp(resp interface{}) (sum string, size int64, ok bool) {
 	m, ok := resp.(map[string]interface{})
 	if !ok {
@@ -856,30 +1005,12 @@ func (tm *TransferManager) ExecuteUpload(transfer *FileTransfer, localPath strin
 		rec.SourceMtimeUnix = info.ModTime().Unix()
 	}
 
-	// Preflight agent part size: never guess bytes the agent has that we did not ack.
-	statResp, ferr := forwardFn(rec.AgentID, protocol.TypeFSStat, protocol.FSParams{Path: rec.PartPath})
-	if ferr != nil {
-		if isTransportTransferError(ferr) {
-			tm.MarkInterrupted(rec.ID, TransferReasonAgentDisconnect)
-		} else {
-			tm.MarkFailedCode(rec.ID, "", fmt.Sprintf("stat part: %v", ferr))
-		}
-		return ferr
-	}
-	partSize, exists := remoteStatResp(statResp)
-	if !exists {
-		partSize = 0
-	}
-	acked := rec.AckedOffset
-	if partSize > acked {
-		tm.MarkFailedCode(rec.ID, TransferErrPartDiverged,
-			fmt.Sprintf("agent part holds %d bytes, acked offset is %d", partSize, acked))
-		return fmt.Errorf("part diverged")
-	}
-	if partSize < acked {
-		acked = partSize
-		tm.AckOffset(rec.ID, acked)
-		tm.forceCheckpoint(rec.ID, acked)
+	// Preflight agent part size (P43-05S §1): the part may legitimately run
+	// ahead of the durable AckedOffset; reconcile it to AckedOffset before the
+	// first chunk is sent.
+	acked, preErr := tm.preflightUploadPart(rec, forwardFn)
+	if preErr != nil {
+		return preErr
 	}
 
 	f, err := os.Open(localPath)
@@ -1065,20 +1196,62 @@ func (tm *TransferManager) ExecuteDownload(transfer *FileTransfer, localPath str
 
 	acked := rec.AckedOffset
 	if info, statErr := os.Stat(rec.PartPath); statErr == nil {
-		if info.Size() > acked {
+		if !info.Mode().IsRegular() {
 			tm.MarkFailedCode(rec.ID, TransferErrPartDiverged,
-				fmt.Sprintf("local part holds %d bytes, acked offset is %d", info.Size(), acked))
+				fmt.Sprintf("local part %s is not a regular file", rec.PartPath))
 			return fmt.Errorf("part diverged")
 		}
-		if info.Size() < acked {
+		if info.Size() > acked {
+			// P43-05S §1 download leg: the part is server-local, so truncate
+			// it in place and re-fs_stat before continuing from AckedOffset.
+			if terr := os.Truncate(rec.PartPath, acked); terr != nil {
+				if rerr := os.Remove(rec.PartPath); rerr != nil {
+					tm.MarkFailedCode(rec.ID, TransferErrPartDiverged,
+						fmt.Sprintf("local part ahead: truncate failed (%v) and remove failed (%v)", terr, rerr))
+					return fmt.Errorf("part diverged")
+				}
+				acked = 0
+				tm.AckOffset(rec.ID, acked)
+				tm.forceCheckpoint(rec.ID, acked)
+			} else {
+				info2, statErr2 := os.Stat(rec.PartPath)
+				if statErr2 != nil {
+					if os.IsNotExist(statErr2) {
+						tm.AckOffset(rec.ID, 0)
+						tm.forceCheckpoint(rec.ID, 0)
+						acked = 0
+					} else if acked > 0 {
+						tm.MarkFailedCode(rec.ID, TransferErrPartDiverged,
+							fmt.Sprintf("stat local part after truncate: %v", statErr2))
+						return fmt.Errorf("part diverged")
+					} else {
+						acked = 0
+					}
+				} else if info2.Size() > acked {
+					tm.MarkFailedCode(rec.ID, TransferErrPartDiverged,
+						fmt.Sprintf("local part ahead: truncate reported success but part still holds %d bytes, acked offset is %d", info2.Size(), acked))
+					return fmt.Errorf("part diverged")
+				} else if info2.Size() < acked {
+					acked = info2.Size()
+					tm.AckOffset(rec.ID, acked)
+					tm.forceCheckpoint(rec.ID, acked)
+				}
+			}
+		} else if info.Size() < acked {
 			acked = info.Size()
 			tm.AckOffset(rec.ID, acked)
 			tm.forceCheckpoint(rec.ID, acked)
 		}
+	} else if os.IsNotExist(statErr) {
+		if acked > 0 {
+			acked = 0
+			tm.AckOffset(rec.ID, 0)
+			tm.forceCheckpoint(rec.ID, 0)
+		}
 	} else if acked > 0 {
-		acked = 0
-		tm.AckOffset(rec.ID, 0)
-		tm.forceCheckpoint(rec.ID, 0)
+		tm.MarkFailedCode(rec.ID, TransferErrPartDiverged,
+			fmt.Sprintf("stat local part: %v", statErr))
+		return fmt.Errorf("part diverged")
 	}
 
 	flags := os.O_CREATE | os.O_WRONLY
