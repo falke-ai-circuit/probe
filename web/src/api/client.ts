@@ -55,10 +55,13 @@ export class DownloadError extends Error {
 
 async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
   const token = getToken()
+  // FormData bodies carry their own multipart boundary: the browser must set
+  // Content-Type itself, so only JSON requests get the fixed header (P43-04).
+  const isFormData = typeof FormData !== 'undefined' && options?.body instanceof FormData
   const res = await fetch(`${BASE}${path}`, {
     ...options,
     headers: {
-      'Content-Type': 'application/json',
+      ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...options?.headers,
     },
@@ -259,6 +262,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ direction, remote_path: remotePath, local_path: localPath || '', chunk_size: chunkSize || 65536 }),
     }),
+
+  // P43-04: stage a browser-picked file into the managed artifacts directory
+  // (POST /api/v1/files, streamed multipart). The caller then creates the
+  // agent transfer with createTransfer('upload', remotePath, staged.path).
+  uploadArtifact: (file: File, name?: string) => {
+    const fd = new FormData()
+    fd.append('file', file, name || file.name)
+    if (name) fd.append('name', name)
+    return apiFetch<{ name: string; sha256: string; size: number; path: string }>('/files', {
+      method: 'POST',
+      body: fd,
+    })
+  },
 
   // Builds
   listBuilds: () => apiFetch<BuildConfig[]>('/builds'),

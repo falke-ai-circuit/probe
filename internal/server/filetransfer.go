@@ -331,6 +331,37 @@ func (tm *TransferManager) SetDownloadSource(id, sum string, size int64) {
 func (tm *TransferManager) TrackRawUpload(agentID, remotePath, partPath string, total, offset int64, idemKey ...string) *FileTransfer {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
+	key := ""
+	if len(idemKey) > 0 {
+		key = strings.TrimSpace(idemKey[0])
+	}
+	// P43-04: Idempotency-Key makes the browser raw-upload leg one record
+	// across retries/chunks. Same key -> same row; a later offset advances it.
+	if key != "" {
+		for _, t := range tm.transfers {
+			if t.AgentID != agentID || t.IdemKey != key {
+				continue
+			}
+			t.PartPath = partPath
+			if total > 0 {
+				t.TotalSize = total
+			}
+			if offset >= t.AckedOffset {
+				t.AckedOffset = offset
+				t.Offset = offset
+			}
+			t.UpdatedAt = time.Now().UTC()
+			if t.TotalSize > 0 && t.AckedOffset >= t.TotalSize {
+				if t.State != TransferStateDone {
+					tm.setStateLocked(t, TransferStateDone, "", "", "")
+				}
+			} else if !isTerminalState(t.State) {
+				tm.setStateLocked(t, TransferStateActive, "", "", "")
+			}
+			tm.saveLocked()
+			return t
+		}
+	}
 	for _, t := range tm.transfers {
 		if t.AgentID == agentID && t.RemotePath == remotePath && t.Direction == "upload" &&
 			!isTerminalState(t.State) {
@@ -340,8 +371,8 @@ func (tm *TransferManager) TrackRawUpload(agentID, remotePath, partPath string, 
 				t.TotalSize = total
 			}
 			t.PartPath = partPath
-			if len(idemKey) > 0 && t.IdemKey == "" {
-				t.IdemKey = idemKey[0]
+			if key != "" && t.IdemKey == "" {
+				t.IdemKey = key
 			}
 			t.UpdatedAt = time.Now().UTC()
 			if total > 0 && offset >= total {
@@ -366,8 +397,8 @@ func (tm *TransferManager) TrackRawUpload(agentID, remotePath, partPath string, 
 		CreatedAt:   time.Now().UTC(),
 		UpdatedAt:   time.Now().UTC(),
 	}
-	if len(idemKey) > 0 {
-		t.IdemKey = idemKey[0]
+	if key != "" {
+		t.IdemKey = key
 	}
 	if total > 0 && offset >= total {
 		t.State = TransferStateDone

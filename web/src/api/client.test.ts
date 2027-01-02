@@ -214,3 +214,33 @@ describe('agent id segment encoding (P31-157)', () => {
     ])
   })
 })
+
+describe('P43-04 api.uploadArtifact', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('POSTs multipart to /api/v1/files and lets the browser set Content-Type', async () => {
+    setToken('op-token-123')
+    const fetchMock = vi.fn(async (url: any, init: any) => {
+      expect(url).toBe('/api/v1/files')
+      expect(init.method).toBe('POST')
+      expect(init.body).toBeInstanceOf(FormData)
+      expect(init.body.get('file')).toBeInstanceOf(File)
+      expect(init.body.get('name')).toBe('target.txt')
+      expect(init.headers.Authorization).toBe('Bearer op-token-123')
+      expect(init.headers['Content-Type']).toBeUndefined()
+      return {
+        ok: true, status: 200,
+        json: async () => ({ ok: true, data: { name: 'target.txt', sha256: 'abc', size: 2, path: '/data/files/target.txt' } }),
+        headers: { get: () => null },
+      } as any
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const file = new File(['hi'], 'local.bin', { type: 'application/octet-stream' })
+    const res = await api.uploadArtifact(file, 'target.txt')
+    expect(res.path).toBe('/data/files/target.txt')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})

@@ -160,7 +160,8 @@ func (s *Server) remoteReadWindow(agentID, path string, offset, limit int64) ([]
 // Body: the chunk's raw bytes.
 //
 // Idempotence: a chunk re-sent at an offset already written is accepted and
-// rewrites the same region (same offset, same bytes ⇒ same file). An offset
+// rewrites the same region (same offset, same bytes ⇒ same file); an
+// Idempotency-Key keeps retries/chunks on one transfer record. An offset
 // beyond the part file's size is a gap and is refused, never guessed.
 func (s *Server) handleV1FSRawUpload(w http.ResponseWriter, r *http.Request) {
 	agentID := r.PathValue("id")

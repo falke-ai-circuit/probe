@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
+import type { ChangeEvent } from 'react'
 import { api, errorText } from '../../api/client'
 import { Folder, File, ArrowUp, RefreshCw, ChevronLeft, Download, Upload, Loader } from 'lucide-react'
 
@@ -22,6 +23,8 @@ export function FilesTab({ agentId, agentOS }: { agentId: string; agentOS?: stri
   const [viewingPath, setViewingPath] = useState('')
   const [showViewer, setShowViewer] = useState(false)
   const [transferMsg, setTransferMsg] = useState('')
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const uploadTargetRef = useRef<{ remotePath: string; explicitName: string } | null>(null)
 
   const listDir = useCallback(async (dir: string, setPath: (p: string) => void, setEntries: (e: FileEntry[]) => void) => {
     setLoading(true); setError(''); setSelected(null)
@@ -118,15 +121,27 @@ export function FilesTab({ agentId, agentOS }: { agentId: string; agentOS?: stri
     } catch (e) { setError(errorText(e)) }
   }
 
-  // Upload: push file from server to agent. The source is resolved inside the
-  // server's managed artifacts directory (upload it with POST /api/v1/files).
-  const uploadFile = async (entry: FileEntry, currentPath: string) => {
-    if (entry.is_dir) return
+  // Upload: push a browser-picked file to the agent. The file is staged into
+  // the server's managed artifacts directory (POST /api/v1/files) and then the
+  // transfer engine copies it to the agent (P43-04).
+  const openUploadPicker = (target?: { remotePath: string; explicitName: string }) => {
+    uploadTargetRef.current = target || null
+    fileInputRef.current?.click()
+  }
+
+  const onPickUpload = async (ev: ChangeEvent<HTMLInputElement>) => {
+    const file = ev.target.files?.[0]
+    ev.target.value = ''
+    const target = uploadTargetRef.current
+    uploadTargetRef.current = null
+    if (!file) return
     setError(''); setTransferMsg('')
     try {
-      const remotePath = joinPath(currentPath, entry.name)
-      const res = await api.createTransfer(agentId, 'upload', remotePath) as { id?: string }
-      setTransferMsg(`Upload started: ${entry.name} (ID: ${res?.id?.slice(0, 12) || '?'}) — check Transfers page for progress`)
+      const staged = await api.uploadArtifact(file, target?.explicitName) as { name?: string; path?: string }
+      const activeDir = activePane === 'left' ? leftPath : rightPath
+      const remotePath = target?.remotePath || joinPath(activeDir, staged?.name || file.name)
+      const res = await api.createTransfer(agentId, 'upload', remotePath, staged?.path) as { id?: string }
+      setTransferMsg(`Upload started: ${target?.explicitName || staged?.name || file.name} (ID: ${res?.id?.slice(0, 12) || '?'}) — check Transfers page for progress`)
     } catch (e) { setError(errorText(e)) }
   }
 
@@ -179,7 +194,7 @@ export function FilesTab({ agentId, agentOS }: { agentId: string; agentOS?: stri
                   {!e.is_dir && (
                     <>
                       <button className="btn btn-sm" style={{ padding: '2px 4px', fontSize: 10 }} onClick={(ev) => { ev.stopPropagation(); downloadFile(e, path) }} title="Download from agent"><Download size={12} /></button>
-                      <button className="btn btn-sm" style={{ padding: '2px 4px', fontSize: 10 }} onClick={(ev) => { ev.stopPropagation(); uploadFile(e, path) }} title="Upload to agent"><Upload size={12} /></button>
+                      <button className="btn btn-sm" style={{ padding: '2px 4px', fontSize: 10 }} onClick={(ev) => { ev.stopPropagation(); openUploadPicker({ remotePath: joinPath(path, e.name), explicitName: e.name }) }} title="Upload replacement to agent"><Upload size={12} /></button>
                     </>
                   )}
                 </span>
@@ -193,7 +208,9 @@ export function FilesTab({ agentId, agentOS }: { agentId: string; agentOS?: stri
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+      <input ref={fileInputRef} data-testid="files-upload-input" type="file" style={{ display: 'none' }} onChange={onPickUpload} />
       <div className="toolbar" style={{ flexShrink: 0 }}>
+        <button className="btn btn-sm" data-action="upload-picker" onClick={() => openUploadPicker()} title="Upload a file from this computer to the current directory"><Upload size={14} /> Upload</button>
         <button className="btn btn-sm" onClick={() => { listDir(goUp(activePane === 'left' ? leftPath : rightPath), activePane === 'left' ? setLeftPath : setRightPath, activePane === 'left' ? setLeftEntries : setRightEntries) }}><ArrowUp size={14} /> Up</button>
         <button className="btn btn-sm" onClick={() => { if (activePane === 'left') listDir(leftPath, setLeftPath, setLeftEntries); else listDir(rightPath, setRightPath, setRightEntries) }}><RefreshCw size={14} /> Refresh</button>
         <input type="text" value={activePane === 'left' ? leftPath : rightPath} onChange={e => { if (activePane === 'left') setLeftPath(e.target.value); else setRightPath(e.target.value) }} onKeyDown={e => { if (e.key === 'Enter') { const p = activePane === 'left' ? leftPath : rightPath; listDir(p, activePane === 'left' ? setLeftPath : setRightPath, activePane === 'left' ? setLeftEntries : setRightEntries) } }} className="mono" style={{ flex: 1, padding: '5px 10px', border: '1px solid var(--border-glow)', borderRadius: 'var(--radius)', background: 'var(--bg-input)', color: 'var(--green)', fontFamily: 'var(--font-mono)' }} />

@@ -88,4 +88,21 @@ describe('W2 — Transfers list columns and per-state actions', () => {
     const actions = Array.from(row!.querySelectorAll('button[data-action]')).map(b => b.getAttribute('data-action'))
     expect(actions).toEqual(['dismiss'])
   })
+
+  it('P43-04 routed copy paths each render one row with direction and remote path', async () => {
+    const routed = [
+      { id: 't-route-upload', agent_id: 'a1', direction: 'upload', remote_path: '/work/picked.txt', total_size: 5, offset: 0, acked_offset: 5, chunk_size: 10, state: 'active', status: 'transferring', sha256: '1'.repeat(64), created_at: '2027-01-01T00:00:00Z', updated_at: '2027-01-01T00:00:01Z' },
+      { id: 't-route-download', agent_id: 'a1', direction: 'download', remote_path: '/work/remote.txt', total_size: 12, offset: 0, acked_offset: 12, chunk_size: 10, state: 'done', status: 'completed', sha256: '2'.repeat(64), sha256_done: '2'.repeat(64), created_at: '2027-01-01T00:00:00Z', updated_at: '2027-01-01T00:00:01Z' },
+      { id: 't-route-raw', agent_id: 'a1', direction: 'upload', remote_path: '/remote/raw.bin', total_size: 6, offset: 0, acked_offset: 6, chunk_size: 10, state: 'active', status: 'transferring', sha256: '3'.repeat(64), created_at: '2027-01-01T00:00:00Z', updated_at: '2027-01-01T00:00:01Z' },
+    ]
+    vi.mocked(api.listTransfers).mockResolvedValue(routed as never)
+    const el = await renderPage()
+    const trs = Array.from(el.querySelectorAll('tbody tr'))
+    expect(trs.length).toBe(3)
+    for (const r of routed) {
+      const row = trs.find(x => x.textContent?.includes(r.remote_path))
+      expect(row, r.remote_path).toBeTruthy()
+      expect(row!.textContent).toContain(r.direction)
+    }
+  })
 })
