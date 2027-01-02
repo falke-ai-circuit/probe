@@ -2,7 +2,7 @@
 
 Remote agent for the Hermes ecosystem. Run Hermes natively on any remote machine using the main server's LLM infrastructure.
 
-**Version:** v1.20.16
+**Version:** v1.21.0
 **Repo:** `github.com/falke-ai-circuit/probe`
 **Go:** 1.22 (Go 1.23/1.25 crash on Valmet VM — pinned to 1.22)
 **Dependencies:** `gorilla/websocket` only (zero other external deps)
@@ -225,13 +225,26 @@ The embedded React WebUI (Vite + TypeScript) provides a full management interfac
 - **Dashboard** — agent overview, health status, quick actions; topology graph paints every client (direct or relay-carried) as a circle with a filled core (server = wide rect, relay = rounded square) and labels a client announced over another server's connection `via <origin>`; below the graph a **Clients via other servers** card lists those announced clients (client, origin server/connection, live status badge, `announced`/`forwarded` path), deduped by client id; hover/dropdown/menu states use one CSS token set in `web/src/index.css` (`--hover-bg*`, `--menu-*`, `--field-*`, `--option-*`, `--danger-hover-bg`, `--icon-hover-glow`); cross-server clients show their short name (`edge-1`) in the card's Client cell and the graph label — the `relay/<origin>/` prefix is stripped only when it matches the node's origin, while the client id link and the wire name stay composed; the sidebar toggle is mobile-only (`display: none` above 768px) on the same interaction token set
 - **Agents** — agent list with search, capabilities toggle, redeploy; Agent Detail with breadcrumb navigation (Agents > [Name] > [Tab]) and tabs: Terminal, Files, Processes, Tunnels, MITM, Debug, Screen, Audit
 - **Tasks** — scheduled task management (delayed, recurring, offline queue)
-- **Transfers** — global file transfer view across all agents with progress bars, status badges, pause/resume, filter by status
+- **Transfers** — durable, interruptible and resumable file transfers across all agents: canonical state (`queued`, `active`, `interrupted`, `done`, `failed`, `cancelled`), progress from `acked_offset/total_size`, state-filtered list, and per-state actions (interrupt/cancel, resume/cancel, retry only for retryable `AGENT_GONE`, verify/dismiss). A blinking dot on the **Transfers** sidebar entry shows while any transfer is active (red pulse when failed rows need attention); see [Transfers](docs/TRANSFERS.md)
 - **Credentials** — scan agents for passwords, hashes, API keys, tokens, connection strings, AWS keys, private keys via regex; manual text paste scanner; OS-specific gather commands (Windows/Linux/macOS)
 - **Builder** — 5-step agent build wizard with capability checkboxes (tooltips on all 9 capabilities), cross-compilation, VirusTotal scan integration
 - **Profiles** — build profile management
 - **Settings** — server configuration
 
 **Builder capability tooltips:** all 9 capability checkboxes have descriptive `title` attributes explaining what each capability does.
+
+## Transfers (v1.21.0+)
+
+Every file copy to or from an agent in the WebUI goes through the transfer engine; the **Transfers** page is the global view. Full behaviour and API reference: [docs/TRANSFERS.md](docs/TRANSFERS.md).
+
+- **Interruptible, resumable**: `POST /api/v1/transfers/{id}/interrupt` (alias `/pause`) stops at the next chunk boundary; `POST /api/v1/transfers/{id}/resume` continues from the durable `AckedOffset` (last chunk the agent confirmed), not from the part-file size.
+- **Disconnect or restart is never a failure**: an agent disconnect (`reason=agent_disconnect`) or a server restart (`reason=server_restart`, persisted `active` rows are loaded as `interrupted`) leaves the row `interrupted`; only `failed` rows carry `error_code`.
+- **Part file ahead of the checkpoint is repaired, not fatal**: on resume a part longer than `AckedOffset` is truncated to `AckedOffset` (upload: additive optional `FSParams.TruncateTo`, agent `f.Truncate(n)`; download: `os.Truncate`) and the transfer continues. An old agent that ignores the field falls back to `file_remove` + restart from 0 with the log line `[transfer] <id>: part ahead by <n> bytes, truncate unsupported — restarting from 0`. `PART_DIVERGED` is terminal only when the part cannot be reconciled (fs_stat error while acked > 0, non-regular part, truncate/remove reports success but the part is still ahead, or truncate and remove both error).
+- **Durability and safety**: `transfers.json` beside the server registry is written atomically (`tmp` + `fsync` + `rename`) with checkpoints at `max(1 MiB, 500 ms)` plus forced transition writes; per-transfer executors are serialized and `Attempt`-fenced; part files (`<path>.probe-part`) are assembled with `fs_move`/rename and the result hash is checked (`SHA256Done`; mismatch is `SHA_MISMATCH`). `SOURCE_CHANGED` catches a modified source. `AGENT_GONE` is the only retryable failed code.
+- **Auto-resume is opt-in**: `PROBE_TRANSFER_AUTO_RESUME=1` or `server.auto_resume_transfers: true` resumes `interrupted(agent_disconnect)` rows on agent reconnect, capped at 3 attempts (default off; operator clicks Resume).
+- **API**: `POST /api/v1/agents/{id}/transfer` (create, `Idempotency-Key` or body `transfer_id`; 201 new / 200 same id / 409 `IDEMPOTENCY_CONFLICT`), `GET /api/v1/transfers?state=&agent_id=`, `GET /api/v1/transfers/{id}`, `POST /api/v1/transfers/{id}/{interrupt|pause|resume|cancel|verify}`, `DELETE /api/v1/transfers/{id}` (terminal only), `GET /api/v1/transfers/activity` (`{active,interrupted,failed,updated_at}` for the sidebar dot).
+- **Copy path**: agent-detail Files Download creates a `download` transfer; Upload replacement and the toolbar picker stage the file with `POST /api/v1/files` then create an `upload` transfer. Read-only file viewer, screen streams, agent self-update and server-local Builder artifacts are not copy paths.
+- **Deployed**: v1.21.0 on OVH CT100 and radxa (build `46c4cd7`, `Semver=1.21.0`); live proof: a 24 MiB upload interrupted mid-flight and resumed to `done` with `sha256_done == source == remote`.
 
 ## Two Modes
 

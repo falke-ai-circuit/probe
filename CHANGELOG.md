@@ -151,6 +151,58 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
   and no longer re-fetches the audit on the 5 s poll: the agent row polls alone and the audit loads
   separately with `?limit=200` on mount and when the Audit tab is entered.
 
+## [1.21.0] - 2026-01-02
+
+### Added
+
+- **Interruptible, resumable transfer engine** (P43-02, `a2e9a24`): `FileTransfer` gains canonical
+  `state` (`queued|active|interrupted|done|failed|cancelled`, legacy `status` mirror kept),
+  `AckedOffset`, `SHA256Done`, `Reason`, `ErrorCode`, `SourceSize`/`SourceMtimeUnix`, `IdemKey`,
+  `Attempt`, `StartedAt`/`CompletedAt`. Upload writes `<remote>.probe-part` then `fs_move` to the
+  final path; download writes `<local>.probe-part` then renames; both hash the assembled result
+  (`SHA_MISMATCH` on mismatch, `SOURCE_CHANGED` on source drift). `transfers.json` is written
+  atomically (`tmp`+`fsync`+`rename`) with checkpoints at `max(1 MiB, 500 ms)` plus forced
+  transition writes; a persisted `active` row loads as `interrupted(server_restart)`. Agent
+  disconnect is `interrupted(agent_disconnect)`, never `failed`. Create is idempotent on
+  `Idempotency-Key` / body `transfer_id` (same payload 200 same id, different payload 409
+  `IDEMPOTENCY_CONFLICT`). Opt-in reconnect auto-resume via `PROBE_TRANSFER_AUTO_RESUME` /
+  `server.auto_resume_transfers` (default off, max 3 attempts).
+- **Transfers page + sidebar blinking activity dot** (P43-03, `0babd95`): global Transfers view with
+  canonical state, `acked_offset/total_size` progress, state filter and per-state actions; the
+  **Transfers** sidebar entry renders a blinking dot while any transfer is active and a red pulse
+  when failed rows need attention (one activity provider polling `GET /api/v1/transfers/activity`
+  at 2 s visible / 10 s hidden).
+- **Copy paths routed through transfers** (P43-04, `c63151f`): agent-detail Files Download creates
+  a `download` transfer; Upload replacement and the new toolbar upload picker stage the file with
+  `POST /api/v1/files` and create an `upload` transfer; raw chunk upload
+  `POST /api/v1/agents/{id}/fs/upload` dedupes one record per `Idempotency-Key`.
+- **Retryable failed resume** (P43-03R, `4e61773`): `failed` rows with `error_code=AGENT_GONE` are
+  resumable through `POST /api/v1/transfers/{id}/resume` (Attempt advanced, error cleared); other
+  failed codes stay terminal with `409`.
+- **Transfer API**: `POST /api/v1/agents/{id}/transfer`, `GET /api/v1/transfers` (`?state=`,
+  `?agent_id=`), `GET /api/v1/transfers/{id}`, `POST /api/v1/transfers/{id}/interrupt`
+  (`/pause` alias), `POST /api/v1/transfers/{id}/resume` (empty body uses persisted `local_path`),
+  `POST /api/v1/transfers/{id}/cancel`, `POST /api/v1/transfers/{id}/verify`,
+  `DELETE /api/v1/transfers/{id}` (terminal only), `GET /api/v1/transfers/activity`.
+
+### Changed
+
+- **`transfers.json` is wired beside the data dir** (P43-05R, `be9d101`): `probe-server` and
+  `probe serve` call `SetTransferPath(<dataDir>/transfers.json)` before start; per-transfer executors
+  are serialized and `Attempt`-fenced so an immediate interrupt/resume cannot run a stale executor.
+- **Resume preflight truncates a part ahead of the durable offset** (P43-05H, `aceba0c`): `AckedOffset`
+  is the durable resume point; an upload part longer than `AckedOffset` is truncated via the additive
+  optional `FSParams.TruncateTo` (agent `f.Truncate(n)` before the chunk loop, re-`fs_stat`), with a
+  `file_remove` + restart-from-0 fallback for old agents (log
+  `[transfer] <id>: part ahead by <n> bytes, truncate unsupported — restarting from 0`). The download
+  leg uses `os.Truncate(localPart, AckedOffset)`. `PART_DIVERGED` remains terminal only for the four
+  unrepairable cases (fs_stat error while acked > 0, non-regular part, truncate/remove success but
+  part still ahead, truncate and remove both error).
+- **Deploy v1.21.0** (P43-06, `46c4cd7`, deployed `6332f69` record): OVH CT100 and radxa updated to
+  `PROBE v1.21.0` (ldflags `Semver=1.21.0`); live 24 MiB upload interrupted mid-flight and resumed to
+  `done` with matching SHA-256 on the deployed OVH server. Docs: `README.md` transfers section +
+  `docs/TRANSFERS.md`; source `Semver` and Makefile `VERSION` bumped to `1.21.0` (P43-08).
+
 ## [1.20.18] — 2026-12-29
 
 Folds the P36 dashboard/topology/relay items and the P33 TLS/wss + CA distribution items. The earlier cuts
