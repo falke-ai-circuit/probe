@@ -5,12 +5,13 @@ workflow: wf_probe1
 owner: coder=build
 reviewed_by: pending-review
 verdict: PASS
-verdict_sha_of_head: 8d09feb089346d2a31e798567a490a169586ee23
+verdict_sha_of_head: a517197a9f7471338c8ef0f5ff6de91ec6bd042f
 sha: c63151fbfbe5c6b15ffdee8ac4cf5984bebc6c50
 
-**Commit:** 8d09feb089346d2a31e798567a490a169586ee23
+**Commit:** a517197a9f7471338c8ef0f5ff6de91ec6bd042f
 code_commit: c63151fbfbe5c6b15ffdee8ac4cf5984bebc6c50
 
+rebind2: head binding advanced to the sync-record commit a517197a9f7471338c8ef0f5ff6de91ec6bd042f; code_commit c63151f unchanged; only verdict_sha_of_head/Commit lines changed.
 record sync: repo copy re-synced to /opt/data/tmp/probe123/P43/P43-04_COPY_PATH.md after the rebound head binding; the record commit that first shipped this file is 8d09feb (code_commit c63151f); later sync commits carry the same body.
 rebind: parent (orch lane) rebound the head binding to the record commit 8d09feb089346d2a31e798567a490a169586ee23 (P43-04: record P43-04_COPY_PATH.md, .workflow/coder/P43-04_COPY_PATH.md); code_commit c63151f unchanged; the artefact on disk was byte-identical to `git show 8d09feb:.workflow/coder/P43-04_COPY_PATH.md` before this edit; only verdict_sha_of_head/Commit and this note changed.
 
