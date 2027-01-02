@@ -5,14 +5,17 @@ workflow: wf_probe1
 owner: coder=build
 reviewed_by: pending-review
 verdict: PASS
-verdict_sha_of_head: c63151fbfbe5c6b15ffdee8ac4cf5984bebc6c50
+verdict_sha_of_head: 8d09feb089346d2a31e798567a490a169586ee23
 sha: c63151fbfbe5c6b15ffdee8ac4cf5984bebc6c50
 
-**Commit:** c63151fbfbe5c6b15ffdee8ac4cf5984bebc6c50
+**Commit:** 8d09feb089346d2a31e798567a490a169586ee23
 code_commit: c63151fbfbe5c6b15ffdee8ac4cf5984bebc6c50
 
+record sync: repo copy re-synced to /opt/data/tmp/probe123/P43/P43-04_COPY_PATH.md after the rebound head binding; the record commit that first shipped this file is 8d09feb (code_commit c63151f); later sync commits carry the same body.
+rebind: parent (orch lane) rebound the head binding to the record commit 8d09feb089346d2a31e798567a490a169586ee23 (P43-04: record P43-04_COPY_PATH.md, .workflow/coder/P43-04_COPY_PATH.md); code_commit c63151f unchanged; the artefact on disk was byte-identical to `git show 8d09feb:.workflow/coder/P43-04_COPY_PATH.md` before this edit; only verdict_sha_of_head/Commit and this note changed.
+
 Repo: `/opt/data/workspace-operative/probe`, branch `main`, pushed
-`52d6fc7..c63151f`. Started at `52d6fc7` (P43-03R record). Deployed build
+`52d6fc7..c63151f` (code), `c63151f..8d09feb` (record). Started at `52d6fc7` (P43-03R record). Deployed build
 stays `b8849b0`; no deploy in this unit (P43-06).
 
 ## Re-measure vs `0abe7d2` (the §5 inventory baseline)
