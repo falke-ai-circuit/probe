@@ -244,7 +244,7 @@ Every file copy to or from an agent in the WebUI goes through the transfer engin
 - **Auto-resume is opt-in**: `PROBE_TRANSFER_AUTO_RESUME=1` or `server.auto_resume_transfers: true` resumes `interrupted(agent_disconnect)` rows on agent reconnect, capped at 3 attempts (default off; operator clicks Resume).
 - **API**: `POST /api/v1/agents/{id}/transfer` (create, `Idempotency-Key` or body `transfer_id`; 201 new / 200 same id / 409 `IDEMPOTENCY_CONFLICT`), `GET /api/v1/transfers?state=&agent_id=`, `GET /api/v1/transfers/{id}`, `POST /api/v1/transfers/{id}/{interrupt|pause|resume|cancel|verify}`, `DELETE /api/v1/transfers/{id}` (terminal only), `GET /api/v1/transfers/activity` (`{active,interrupted,failed,updated_at}` for the sidebar dot).
 - **Copy path**: agent-detail Files Download creates a `download` transfer; Upload replacement and the toolbar picker stage the file with `POST /api/v1/files` then create an `upload` transfer. Read-only file viewer, screen streams, agent self-update and server-local Builder artifacts are not copy paths.
-- **Deployed**: v1.21.0 on OVH CT100 and radxa (build `46c4cd7`, `Semver=1.21.0`); live proof: a 24 MiB upload interrupted mid-flight and resumed to `done` with `sha256_done == source == remote`.
+- **Deployed**: v1.21.1 on OVH CT100 and radxa (build `5894f27`; OVH binary sha256 `5e0fdeb6…`, radxa binary sha256 `ea038520…`, both `--version` PROBE v1.21.1). Live proof: a radxa container restart under `--tls-posture require` re-dialled its persisted default peers (`ovh`, `radxa` → `link_state connected`) with no PUT; the v1.21.0 transfer proof (a 24 MiB upload interrupted mid-flight and resumed to `done` with `sha256_done == source == remote`) remains in [docs/TRANSFERS.md](docs/TRANSFERS.md).
 
 ## Two Modes
 
@@ -268,6 +268,8 @@ Server (LLM proxy + session manager + relay + builder) ← WebSocket → Agent (
 ```
 
 Remote machines never get API keys. LLM inference happens on the server. Tools (terminal, file, screen, input, tunnel, MITM, debug) execute locally on the remote machine.
+
+Startup parity and peer-listener validation invariants: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ### Packages
 
