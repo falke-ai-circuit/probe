@@ -151,6 +151,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning follo
   and no longer re-fetches the audit on the 5 s poll: the agent row polls alone and the audit loads
   separately with `?limit=200` on mount and when the Audit tab is entered.
 
+## [1.21.1] - 2026-01-02
+
+### Fixed
+
+- **TLS-mode restarts now bootstrap persisted peers** (P48-01): `StartTLS` now calls
+  `go s.bootstrapPeers()` exactly like `Start`, so a server running under `--tls-posture
+  require` reloads `default_peers` from `servers.json` on restart and dials every enabled
+  peer instead of coming up with `{"peers":[]}`. The TLS startup path also registers the
+  same flow-store shutdown hook and resolves the server identity before the handler wrap
+  as `Start` does.
+- **Peer listen addresses are validated against the server's own listeners** (P48-01):
+  `POST`/`PUT /api/v1/peers` reject a `listen` that collides with `--addr` or `--tls-addr`
+  with `400 PEER_LISTEN_CONFLICT` (malformed listens answer `400 PEER_LISTEN_INVALID`).
+  Collision comparison normalises host:port first, so `:7701`, `0.0.0.0:7701` and
+  `localhost:7701` are recognised as the same bind where applicable. A persisted default
+  peer that collides at boot logs one `fatal config error` line and is not spawned, instead
+  of entering the 35-attempt downstream bind retry loop.
+
 ## [1.21.0] - 2026-01-02
 
 ### Added

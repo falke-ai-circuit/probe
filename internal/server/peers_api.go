@@ -11,10 +11,12 @@ package server
 //
 // Errors are the typed envelope: PEER_EXISTS 409, PEER_NOT_FOUND 404,
 // PEER_UPSTREAM_INVALID 400, PEER_ID_INVALID 400, PEER_TOKEN_REQUIRED 400,
+// PEER_LISTEN_INVALID 400, PEER_LISTEN_CONFLICT 400,
 // PEER_STORE_INIT_FAILED 500.
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -111,6 +113,15 @@ func (s *Server) handleV1CreatePeer(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := validatePeerUpstream(body.Upstream); err != nil {
 		writeError(w, http.StatusBadRequest, "PEER_UPSTREAM_INVALID", err.Error())
+		return
+	}
+	if err := s.validatePeerListen(body.Listen); err != nil {
+		code := "PEER_LISTEN_INVALID"
+		var ple *peerListenError
+		if errors.As(err, &ple) {
+			code = ple.Code
+		}
+		writeError(w, http.StatusBadRequest, code, err.Error())
 		return
 	}
 	if strings.TrimSpace(body.Token) == "" {
@@ -213,6 +224,16 @@ func (s *Server) handleV1PutPeer(w http.ResponseWriter, r *http.Request) {
 	if err := validatePeerUpstream(body.Upstream); err != nil {
 		st.mu.Unlock()
 		writeError(w, http.StatusBadRequest, "PEER_UPSTREAM_INVALID", err.Error())
+		return
+	}
+	if err := s.validatePeerListen(body.Listen); err != nil {
+		st.mu.Unlock()
+		code := "PEER_LISTEN_INVALID"
+		var ple *peerListenError
+		if errors.As(err, &ple) {
+			code = ple.Code
+		}
+		writeError(w, http.StatusBadRequest, code, err.Error())
 		return
 	}
 	if body.CAPEM != nil {

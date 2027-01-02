@@ -1185,6 +1185,10 @@ func (s *Server) StartTLS(certFile, keyFile string) error {
 
 	s.registerRoutes()
 
+	// P31-07: same init-time resolution as Start, before the handler wrap and
+	// the TLS listener (ordering parity with Start).
+	s.ensureServerIdentity()
+
 	// Wrap mux with UI handler if the frontend was embedded, then apply
 	// middleware layers: security headers → blacklist → IP filter → handler.
 	handler := http.Handler(s.mux)
@@ -1194,9 +1198,6 @@ func (s *Server) StartTLS(certFile, keyFile string) error {
 	handler = s.ipFilterMiddleware(handler)
 	handler = s.blacklistMiddleware(handler)
 	handler = s.securityHeadersMiddleware(handler)
-
-	// P31-07: same init-time resolution as Start, before the TLS listener.
-	s.ensureServerIdentity()
 
 	// P33-04: under --tls-posture require the TLS listener is s.tlsAddr when
 	// --tls-addr was given, else --addr. --tls-addr NEVER binds a plaintext
@@ -1220,6 +1221,23 @@ func (s *Server) StartTLS(certFile, keyFile string) error {
 	// P12-03: ask the agents, do not assume. The ping probe is what turns
 	// "the socket exists" into "the agent answers".
 	s.StartAgentPingProbe()
+
+	// P17-02: peer backend bootstrap (spec §5) — parity with Start. A TLS
+	// server restart must dial its persisted default_peers exactly like a
+	// plaintext one; skipping this left the field server with no peers after
+	// a restart. Spawns are staggered goroutines; this call never blocks.
+	go s.bootstrapPeers()
+
+	// Shutdown hook parity with Start: drain the flow event store and stop
+	// the flow scheduler when the TLS http server returns.
+	s.srv.RegisterOnShutdown(func() {
+		if s.flowEvents != nil {
+			s.flowEvents.Stop()
+		}
+		if s.flows != nil {
+			s.flows.Stop()
+		}
+	})
 
 	// P33-04: transition mode keeps the plaintext listener on --addr open
 	// beside TLS (design §2, the T1 rollout window). The warning names both

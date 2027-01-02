@@ -39,9 +39,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -172,6 +174,100 @@ func validatePeerUpstream(raw string) error {
 	return nil
 }
 
+// peerListenError carries the stable API error code alongside the human
+// detail so handlers can reject an invalid listen with a named error.
+type peerListenError struct {
+	Code   string
+	Detail string
+}
+
+func (e *peerListenError) Error() string { return e.Detail }
+
+// normalizePeerListen canonicalises a peer/server listen host:port for
+// collision checks. Bind aliases are compared by their semantics, not their
+// spelling: "" / 0.0.0.0 / :: are the wildcard bind ("*"), localhost and the
+// loopback IPs collapse to "loopback", and numeric ports are rendered in
+// decimal. Empty input returns "" (no listen configured).
+func normalizePeerListen(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil {
+		return "", fmt.Errorf("listen %q must be host:port", raw)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return "", fmt.Errorf("listen %q has invalid port %q (want 0..65535)", raw, portStr)
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	switch host {
+	case "", "0.0.0.0", "::":
+		host = "*"
+	case "localhost":
+		host = "loopback"
+	default:
+		if ip := net.ParseIP(host); ip != nil {
+			switch {
+			case ip.IsUnspecified():
+				host = "*"
+			case ip.IsLoopback():
+				host = "loopback"
+			default:
+				host = ip.String()
+			}
+		}
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
+// peerListenCollides reports whether two normalised listen endpoints cannot
+// both bind: same port and (wildcard on either side, or the same host bucket).
+// Port 0 asks the OS for an ephemeral port and is never a configured
+// collision.
+func peerListenCollides(a, b string) bool {
+	ah, ap, aerr := net.SplitHostPort(a)
+	bh, bp, berr := net.SplitHostPort(b)
+	if aerr != nil || berr != nil || ap != bp || ap == "0" {
+		return false
+	}
+	return ah == "*" || bh == "*" || ah == bh
+}
+
+// validatePeerListen rejects a peer downstream listen address that is
+// malformed or collides with one of this server's own listeners (--addr or
+// --tls-addr). The comparison runs through normalizePeerListen, so ":7701",
+// "0.0.0.0:7701" and "localhost:7701" are recognised as the same bind where
+// the server owns that port.
+func (s *Server) validatePeerListen(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	got, err := normalizePeerListen(raw)
+	if err != nil {
+		return &peerListenError{Code: "PEER_LISTEN_INVALID", Detail: err.Error()}
+	}
+	for _, ownRaw := range []string{s.addr, s.tlsAddr} {
+		ownRaw = strings.TrimSpace(ownRaw)
+		if ownRaw == "" {
+			continue
+		}
+		own, err := normalizePeerListen(ownRaw)
+		if err != nil {
+			continue // an unparseable server addr cannot be compared
+		}
+		if peerListenCollides(got, own) {
+			return &peerListenError{
+				Code:   "PEER_LISTEN_CONFLICT",
+				Detail: fmt.Sprintf("peer listen %q conflicts with server listen %q", raw, ownRaw),
+			}
+		}
+	}
+	return nil
+}
+
 // validatePeerCAPEM refuses a ca_pem that carries no parseable CERTIFICATE
 // block or that carries key material. Empty is valid (no CA configured: the
 // relay then keeps the P19-01 wss-without-CA refusal). A self-signed leaf is
@@ -230,8 +326,8 @@ func (s *Server) existingPeerManager() *peerManager {
 }
 
 // bootstrapPeers reads the persisted default_peers and spawns every enabled
-// entry, staggered (spec §5). Called from Start; never blocks the caller
-// (FM-1.4).
+// entry, staggered (spec §5). Called from Start and StartTLS; never blocks the
+// caller (FM-1.4).
 func (s *Server) bootstrapPeers() {
 	pm := s.peerManagerFor()
 	st := s.inventory()
@@ -270,6 +366,13 @@ func (s *Server) bootstrapPeers() {
 	}
 	for i, id := range ids {
 		if !records[id].Enabled {
+			continue
+		}
+		if err := s.validatePeerListen(records[id].Listen); err != nil {
+			// P48-01: a persisted listen that collides with this server's own
+			// listener is a config-time fatal error, not a bind retry loop.
+			// Name it once and do not spawn the peer.
+			log.Printf("[peers] %s: fatal config error: %v — peer not started", id, err)
 			continue
 		}
 		if i > 0 {
