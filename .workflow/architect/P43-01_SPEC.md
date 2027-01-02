@@ -7,8 +7,11 @@ reviewed_by: reviewer
 verdict: PASS
 review_status: pending-P43-05 (reviewer gate)
 head_at_spec: 0abe7d2 (P42-06 close; deployed build b8849b0)
-verdict_sha_of_head: 0abe7d2
-**Commit:** db40d6daaab950a11eb265c828c0d3a5f7e40d05
+verdict_sha_of_head: 706417abaaabd8e063536cc0aad096d8806a40b7
+content_commit: db40d6daaab950a11eb265c828c0d3a5f7e40d05
+rebind: parent header repair — 706417a is the record commit for this spec (.workflow/architect/P43-01_SPEC.md, 1 insertion: header sha line). Byte-identity proven before rebind: sha256 33ee82b28160… of the artefact on disk equals git show 706417a:.workflow/architect/P43-01_SPEC.md. Spec content commit db40d6d unchanged.
+**Commit:** 706417abaaabd8e063536cc0aad096d8806a40b7
+amended_by: P43-05S (2027-01-02) — gate P43-05G F3 at 740f036: §1 resume-preflight invariant added, §3 failure-table row for agent/server kill rewritten (truncate the agent part to AckedOffset instead of terminal PART_DIVERGED); acceptance L2/L3 stay PASS-required as written
 open: D1 resume needs LocalPath persisted (today it is never stored, so /resume requires the caller to re-send it — api_v1_transfer.go:150-165); D3-D4 auto-resume on agent reconnect is a knob, default off, so on_resume is operator action unless P43-02 enables it; test substrate is gorproxmox secondary container (production OVH/radxa untouched).
 ```
 
@@ -100,6 +103,18 @@ type FileTransfer struct {
 Legacy `Status` mirrors: `queued→pending, active→transferring, interrupted→paused, done→completed`, `failed`, `cancelled` unchanged —
 so `filetransfer_test.go:280-470` and `Transfers.tsx:51-57` (stats) keep reading a field that still exists. `Transfers.tsx` moves to `state`.
 
+**Resume-preflight invariant (P43-05S, gate P43-05G F3 at `740f036`):** `AckedOffset` is the durable resume
+point. The peer's part file may legitimately run ahead of it by the in-flight chunk(s) whose ack has not been
+checkpointed yet (§2.3 checkpoint cadence). Resume starts at `AckedOffset`, **never** at the part size, and the
+preflight reconciles the part to `AckedOffset` before the first chunk is sent:
+
+| preflight observation (`fs_stat` part / local stat) | action |
+|---|---|
+| `part == AckedOffset` | continue from `AckedOffset` |
+| `part > AckedOffset` | **truncate the part to `AckedOffset`**, re-`fs_stat` to confirm, continue from `AckedOffset`. The bytes past the ack are re-sent and the final hash is checked on assembly either way. Upload leg: `file_save` gains the additive optional `TruncateTo *int64` (`FSParams`, same style as the P8-05 `ExpectedSize`/`ExpectedSHA256` fields, `messages.go:423-438`); the agent `f.Truncate(n)` before the chunk loop. An agent that predates the field ignores it (JSON) — the re-`fs_stat` catches that, and the server falls back to `file_remove` the part + `AckedOffset = 0` + log `[transfer] %s: part ahead by %d bytes, truncate unsupported — restarting from 0`. Download leg: the part is server-local — `os.Truncate(localPart, AckedOffset)`, no protocol involved. |
+| `part < AckedOffset` | `AckedOffset = part` (bytes acknowledged then lost on the peer are re-sent), persist, continue |
+| `part` missing/unreadable or not a regular file while `AckedOffset > 0`, or truncate + `file_remove` both fail | **`failed PART_DIVERGED`** — terminal; this is the only case (see §3) |
+
 **Idempotent create:** `POST /api/v1/agents/{id}/transfer` honours `Idempotency-Key: <opaque>` (header) or
 `transfer_id` in the body. Server matches on `IdemKey` + `(AgentID, Direction, RemotePath, TotalSize, SHA256)`:
 match → `200` with the existing record; new → `201`. Same key, different payload → `409 IDEMPOTENCY_CONFLICT`.
@@ -163,10 +178,16 @@ One JSON document: `transfers.json` (path = `NewTransferManager(savePath)` argum
 
 | failure | what happened | resume behaviour |
 |---|---|---|
-| **agent restarts mid-transfer** | the relay/agent socket dies; `fs_write` fails | state `interrupted(agent_disconnect)`; on `/resume` the server first `fs_stat`s the part on the agent — `size == AckedOffset` → continue from `AckedOffset`; `size < AckedOffset` → `AckedOffset = size`, continue; `size > AckedOffset` → `failed PART_DIVERGED` (the agent has bytes we never acked — do not guess) |
+| **agent restarts mid-transfer** | the relay/agent socket dies; `fs_write` fails | state `interrupted(agent_disconnect)`; on `/resume` the server runs the §1 preflight — `size == AckedOffset` → continue from `AckedOffset`; `size < AckedOffset` → `AckedOffset = size`, continue; **`size > AckedOffset` → truncate the agent part to `AckedOffset` and continue from there (P43-05S; the excess is the uncheckpointed in-flight chunk(s), re-sent and hash-checked on assembly) — NOT terminal**; `PART_DIVERGED` only when the preflight cannot repair the part (§1 last row) |
 | **client reconnects** | browser/API session ends | nothing to resume: the goroutine is server-side; the browser re-`GET`s `/transfers` and sees the live `state`. A retried create with the same `Idempotency-Key` returns the same record (§1). |
 | **source file changed** | upload source edited, or download source edited on the agent | `upload`: on resume re-stat + re-hash `LocalPath`; `size != SourceSize` or `sha256 != SHA256` → `failed SOURCE_CHANGED`. `download`: `fs_hash(RemotePath)` on the agent vs stored `SHA256` → mismatch → `failed SOURCE_CHANGED`. Never resumes a different file into an old part. |
-| **server restart** | goroutine gone | `load()` marks it `interrupted(server_restart)` (§2.3); `/resume` runs the same 3 checks. |
+| **server restart** | goroutine gone | `load()` marks it `interrupted(server_restart)` (§2.3); `/resume` runs the same §1 preflight — including the `part > AckedOffset` truncate (the durable offset is behind the agent part by the last uncheckpointed chunk(s), measured at `740f036`: durable 3145728 vs part 4194304). **This is the row the P43-05G gate failed on (`740f036`); it now resumes → `done`.** |
+
+**`PART_DIVERGED` is terminal only when the preflight cannot repair the part** — exact list: (i) `fs_stat` on the
+part returns an error other than "does not exist" while `AckedOffset > 0`; (ii) the part path is not a regular file
+(directory, socket, dangling link); (iii) the truncate (or the `file_remove` fallback) reports success but a re-`fs_stat`
+still shows `size > AckedOffset`; (iv) the truncate and the remove both error. Everything else the preflight repairs.
+An assembly hash mismatch is **`SHA_MISMATCH`**, not `PART_DIVERGED` (§ below).
 
 **Assembly verification (both directions):** last chunk ack → `fs_move part → RemotePath` (upload) / rename the local
 part (download) → hash the result and compare to `SHA256` (upload: the source hash; download: the agent's
@@ -294,7 +315,7 @@ Row ids `A1..A12`; `G1..G3` are grep cells; `W1..W3` web cells; `L1..L3` live ce
 | W3 | one poller for the app, 2 s active / 10 s hidden | `web/src/transfers/activity.test.tsx` ok (fake timers, assert single `fetch` per tick) |
 | L1 | interrupt + resume on a live agent (substrate) | curl: create → wait 2 s → `/interrupt` → `GET` shows `interrupted` + `acked_offset>0` → `/resume` → `done`, `sha256_done == sha256`; log quoted |
 | L2 | kill the agent container mid-transfer → `interrupted(agent_disconnect)`; restart, resume → `done` | same as L1 with `docker restart probe-p43-agent` between steps; `GET /transfers/activity` `active:0 interrupted:1` |
-| L3 | kill the SERVER mid-transfer → after restart `interrupted(server_restart)`, resume → `done` | `docker restart probe-p43-server`; `GET /transfers/{id}` shows reason; resume completes |
+| L3 | kill the SERVER mid-transfer → after restart `interrupted(server_restart)`, resume → `done` | `docker restart probe-p43-server`; `GET /transfers/{id}` shows reason; resume completes. **L2 and L3 stay PASS-required as written (P43-05S)** — no relaxation: the resume must reach `done` after the §1 preflight truncates the part to `AckedOffset` |
 | S1 | indicator proof | screenshot of the sidebar with an active transfer (`p4305_sidebar_blink.png`), one row per state |
 
 ---
@@ -339,5 +360,8 @@ certs             # openssl req -x509 -newkey rsa:2048 -nodes -subj "/CN=probe-p
 - **D-5** exclusions X1-X4 are the only ones; each has an inventory row (§5). (G3)
 - **D-6** the indicator lives in the sidebar nav row for `/transfers`, tokens only. (G1/G2/W1)
 - **D-7** all testing on the gorproxmox secondary container, reserved port 17701, prefix `probe-p43-`. (§7)
+- **D-8** (P43-05S, gate P43-05G F3) the part may run ahead of the durable `AckedOffset`; resume truncates the part to
+  `AckedOffset` and continues (`FSParams.TruncateTo` additive, `file_remove`+restart-from-0 fallback for old agents);
+  `PART_DIVERGED` is terminal only in the four §3 cases. (§1 preflight, §3)
 
 P43-01 — design only · reviewed_by reviewer · gate P43-05 pending
