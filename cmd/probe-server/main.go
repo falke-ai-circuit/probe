@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -365,6 +366,10 @@ func main() {
 		log.Fatalf("artifacts dir: %v", err)
 	}
 	srv.SetFilesKeep(*filesKeep)
+	// P43-05R F1: transfer durability lives beside the registry in the data dir.
+	// Without this line NewTransferManager("") discards every checkpoint and
+	// cannot mark active rows interrupted(server_restart) after a restart.
+	srv.SetTransferPath(filepath.Join(filepath.Dir(*registryPath), "transfers.json"))
 	srv.SetProfilesPath(*profilesPath)
 	srv.SetOperatorPath(*operatorPath)
 	srv.SetAllowedCIDR(*allowedCIDR)

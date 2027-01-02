@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -343,6 +344,10 @@ func runServe(args []string) {
 	}
 	srv.SetProfilesPath(*profilesPath)
 	srv.SetOperatorPath(*operatorPath)
+	// P43-05R F1: transfer durability lives beside the registry in the data dir.
+	// Without this line NewTransferManager("") discards every checkpoint and
+	// cannot mark active rows interrupted(server_restart) after a restart.
+	srv.SetTransferPath(filepath.Join(filepath.Dir(*registryPath), "transfers.json"))
 	srv.SetAllowedCIDR(*allowedCIDR)
 	srv.SetTrustedProxyCIDR(*trustedProxyCIDR)
 

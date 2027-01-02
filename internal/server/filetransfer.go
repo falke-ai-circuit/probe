@@ -112,6 +112,7 @@ const transferStatePath = "transfers.json"
 type TransferManager struct {
 	mu               sync.Mutex
 	transfers        map[string]*FileTransfer
+	execDone         map[string]chan struct{}
 	savePath         string
 	writeCount       int
 	lastCheckpointAt time.Time
@@ -123,6 +124,7 @@ type TransferManager struct {
 func NewTransferManager(savePath string) *TransferManager {
 	tm := &TransferManager{
 		transfers:       make(map[string]*FileTransfer),
+		execDone:        make(map[string]chan struct{}),
 		savePath:        savePath,
 		persistedOffset: make(map[string]int64),
 	}
@@ -678,6 +680,32 @@ func (tm *TransferManager) DeleteTerminal(id string) error {
 // Execution — upload / download
 // ---------------------------------------------------------------------------
 
+// acquireExecution serializes executors for one transfer. An interrupt followed
+// by an immediate resume must not start a second executor while the old one is
+// still finishing an in-flight chunk: wait for it to exit, then snapshot the
+// acked offset it persisted.
+func (tm *TransferManager) acquireExecution(id string) func() {
+	for {
+		tm.mu.Lock()
+		ch, busy := tm.execDone[id]
+		if !busy {
+			ch = make(chan struct{})
+			tm.execDone[id] = ch
+			tm.mu.Unlock()
+			return func() {
+				tm.mu.Lock()
+				if tm.execDone[id] == ch {
+					delete(tm.execDone, id)
+				}
+				tm.mu.Unlock()
+				close(ch)
+			}
+		}
+		tm.mu.Unlock()
+		<-ch
+	}
+}
+
 func (tm *TransferManager) beginExecution(id string) (*FileTransfer, error) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
@@ -789,6 +817,8 @@ func (tm *TransferManager) ExecuteUpload(transfer *FileTransfer, localPath strin
 	if transfer.Direction != "upload" {
 		return fmt.Errorf("ExecuteUpload called on non-upload transfer")
 	}
+	releaseExec := tm.acquireExecution(transfer.ID)
+	defer releaseExec()
 	rec, err := tm.beginExecution(transfer.ID)
 	if err != nil {
 		return err
@@ -876,7 +906,7 @@ func (tm *TransferManager) ExecuteUpload(transfer *FileTransfer, localPath strin
 		if !ok {
 			return fmt.Errorf("transfer %s not found", rec.ID)
 		}
-		if cur.State != TransferStateActive {
+		if cur.State != TransferStateActive || cur.Attempt != rec.Attempt {
 			if cur.State == TransferStateInterrupted {
 				log.Printf("[transfer] %s interrupted at offset %d", rec.ID, offset)
 			}
@@ -938,7 +968,7 @@ func (tm *TransferManager) ExecuteUpload(transfer *FileTransfer, localPath strin
 	}
 
 	cur, ok := tm.Get(rec.ID)
-	if !ok || cur.State != TransferStateActive {
+	if !ok || cur.State != TransferStateActive || cur.Attempt != rec.Attempt {
 		return nil
 	}
 
@@ -987,6 +1017,8 @@ func (tm *TransferManager) ExecuteDownload(transfer *FileTransfer, localPath str
 	if transfer.Direction != "download" {
 		return fmt.Errorf("ExecuteDownload called on non-download transfer")
 	}
+	releaseExec := tm.acquireExecution(transfer.ID)
+	defer releaseExec()
 	rec, err := tm.beginExecution(transfer.ID)
 	if err != nil {
 		return err
@@ -1078,7 +1110,7 @@ func (tm *TransferManager) ExecuteDownload(transfer *FileTransfer, localPath str
 			f.Close()
 			return fmt.Errorf("transfer %s not found", rec.ID)
 		}
-		if cur.State != TransferStateActive {
+		if cur.State != TransferStateActive || cur.Attempt != rec.Attempt {
 			f.Close()
 			if cur.State == TransferStateInterrupted {
 				log.Printf("[transfer] %s interrupted at offset %d", rec.ID, offset)
@@ -1139,7 +1171,7 @@ func (tm *TransferManager) ExecuteDownload(transfer *FileTransfer, localPath str
 	_ = closed
 
 	cur, ok := tm.Get(rec.ID)
-	if !ok || cur.State != TransferStateActive {
+	if !ok || cur.State != TransferStateActive || cur.Attempt != rec.Attempt {
 		return nil
 	}
 	if err := os.Rename(rec.PartPath, localPath); err != nil {
